@@ -202,6 +202,10 @@ def imageTextureSelfTest : IO Unit := do
             let (rb', res) ← Vk.renderOffscreenInstanced (← rbRef.get) vw vh 0 atlas sc
               (images := if modifier == 1 then #[] else #[dm])
             rbRef.set rb'
+            -- Zero-copy, not the CPU read of a LINEAR buffer: only the importable cases import.
+            let wantImported := label == "AB24" || label == "XB24" || label == "AB24 again"
+            check (rb'.pipe.imageImported == wantImported)
+              s!"DMA-BUF {label}: imported {rb'.pipe.imageImported}, expected {wantImported}"
             match res with
             | .error e => throw (IO.userError s!"image texture: DMA-BUF render failed ({label}): {e}")
             | .ok gpuFb =>
@@ -216,6 +220,8 @@ def imageTextureSelfTest : IO Unit := do
           finally
             FFI.fdClose fd
         IO.println "lean-ui self-test: image texture: DMA-BUF imports match the CPU frame (6 cases)"
+      else if (← IO.getEnv "LEANUI_REQUIRE_DMABUF") == some "1" then
+        throw (IO.userError "image texture: DMA-BUF import unavailable on this Vulkan device")
       else
         IO.println "lean-ui self-test: image texture: DMA-BUF import unavailable on this Vulkan device, skipped"
     finally
@@ -229,6 +235,14 @@ end LeanUI.SelfTest
 
 def main : IO UInt32 := do
   try
+    -- Plane fds of one DMA-BUF are the same file; another buffer is not.
+    let a ← LeanUI.FFI.memfdFromBytes (ByteArray.mk #[1, 2, 3, 4])
+    let b ← LeanUI.FFI.memfdFromBytes (ByteArray.mk #[1, 2, 3, 4])
+    let a2 ← LeanUI.FFI.fdDup a
+    let same ← LeanUI.FFI.fdSameFile a a2
+    let other ← LeanUI.FFI.fdSameFile a b
+    for fd in [a, b, a2] do LeanUI.FFI.fdClose fd
+    unless same && !other do throw (IO.userError s!"fdSameFile: dup {same}, other buffer {other}")
     LeanUI.SelfTest.imageTextureSelfTest
     IO.println "lean-ui self-test: ok"
     return 0
