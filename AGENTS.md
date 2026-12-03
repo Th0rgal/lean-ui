@@ -24,6 +24,7 @@ Its flagship production consumer is **`orb-desktop`** ([`Th0rgal/orb`](https://g
    - Interface directly with stable C-ABI system libraries via thin `dlopen` / `@[extern]` C11 leaf shims (`<= 220` LOC each, `-std=gnu11 -O2 -Wall -Wextra -Werror`, matching `orb`'s CI invariant):
      - `c/lean_ui_wayland.c`: `libwayland-client`, `xdg-shell`, `wp-fractional-scale-v1`, `wp-viewporter`, `zwp-text-input-v3` (fcitx5 dead-key/IME), `libxkbcommon`, Wayland clipboard/data-device, cursor shapes, and XDG Desktop Portal D-Bus file chooser (`flea`).
      - `c/lean_ui_vulkan.c`: Vulkan 1.3 (`libvulkan.so.1`) swapchain, dynamic rendering, push descriptors, instanced 2D SDF uber-pipeline, plus deterministic offscreen headless RGBA/PNG readback (`--headless-golden`) for automated pixel-diff verification. Keep `LeanUI.Scene` backend-agnostic so Apple Metal (`LeanNative/Backend/MetalLower.lean`) plugs into the exact same `SceneBatch` IR.
+     - `c/lean_ui_vk_bridge.c`: 8-argument Vulkan call trampolines, bounds-checked strided staging/readback copies, and DMA-BUF fd helpers (`dup`/`close`, memfd test buffers, `DMA_BUF_IOCTL_SYNC`-bracketed LINEAR reads).
      - `c/lean_ui_text.c`: HarfBuzz (`libharfbuzz`) + FreeType 2 (`libfreetype`) + Fontconfig (`libfontconfig`) glyph shaping & rasterization into a shelf-packed R8/RGBA8 GPU glyph & color-emoji atlas with subpixel positioning.
    - Reuse `Th0rgal/lean-sys` (`LeanSys.{Par,Db,Os,Web,Scan,Gate}`) for event loops, epoll/timers, POSIX sockets, concurrency, and shared Layer-0 contracts.
 
@@ -57,26 +58,36 @@ lean-ui/
 ├── turbo-lean.toml            # Fail-closed audit-spec anti-reward-hacking policy
 ├── c/                         # C11 leaf shims (<= 220 LOC each, 0 C++/Rust)
 │   ├── lean_ui_wayland.c      # Wayland + xdg-shell + fractional-scale + text-input-v3 + xkbcommon
-│   ├── lean_ui_vulkan.c       # Vulkan 1.3 swapchain + 2D SDF instanced pipeline + offscreen PNG dump
+│   ├── lean_ui_vulkan.c       # dlopen/dlsym + 6-arg call bridge, scratch memory, CPU raster helpers
+│   ├── lean_ui_vk_bridge.c    # 8-arg Vulkan trampolines, strided staging/readback, DMA-BUF fd helpers
 │   └── lean_ui_text.c         # HarfBuzz + FreeType + Fontconfig shaping & atlas upload
 ├── shaders/
-│   └── scene_sdf.glsl         # Compiled to SPIR-V: rounded rects, 1px borders, shadows, clips, glyphs
+│   ├── scene_sdf.glsl         # Compiled to SPIR-V: rounded rects, borders, shadows, clips, glyphs, images
+│   └── blur_box.comp.glsl     # Separable box blur for backdrop effects
 ├── lean/
 │   ├── lean-toolchain         # leanprover/lean4:v4.35.0 (aligned with orb & lean-sys)
-│   ├── lakefile.lean          # Single-line moreLinkArgs, warningAsError := true
+│   ├── lakefile.lean          # Single-line moreLinkArgs, warningAsError := true, C shim targets, exes
+│   ├── turbo-lean.toml        # [ffi] allowlist of every @[extern] (scripts/gen_turbo_lean_ffi.py)
 │   └── LeanUI/
 │       ├── Defs.lean          # Frozen core geometry, style, scene, event & entity types (0 import Lean)
 │       ├── Kernel.lean        # Unboxed @[inline, export] layout, hit-test, scroll & damage kernels
 │       ├── Spec/              # Disjoint formal proof shards (1 owner per shard during Maxwell waves)
 │       │   ├── LayoutSpec.lean    # Flexbox conservation, min/max clamping, device-pixel rounding
 │       │   ├── DamageSpec.lean    # Dirty-rect union soundness & unfocused 0-redraw quiescence
+│       │   ├── SceneDamageSpec.lean # Stable-node scene diff damage
 │       │   ├── FocusSpec.lean     # Single focus owner, modal trap confinement, quiet 1px border step
 │       │   ├── AtlasSpec.lean     # Shelf-allocator non-overlap & per-trace CollisionFreeOn cache soundness
+│       │   ├── SwapchainSpec.lean # Swapchain acquire/present/recreate state machine
 │       │   └── MutantSuite.lean   # Two-sided negative witnesses & executable regression suite
 │       ├── Style.lean         # Tailwind/Cursor-style declarative builders & light/dark theme tokens
 │       ├── Layout.lean        # Flexbox + inline text run breaker + content-hashed LayoutCache
 │       ├── Scene.lean         # Z-ordered primitive batching & scissor stack
 │       ├── Runtime.lean       # Single-owner state store, Wayland frame scheduler, portal/clipboard I/O
+│       ├── Vulkan.lean        # CPU rasterizer (parity reference), render-path selection, PNG encoder
+│       ├── Vulkan{Structs,Device,Swapchain,Pipeline}.lean # Vulkan structs, device + DMA-BUF import, swapchain, instanced pipeline
+│       ├── Swapchain.lean     # Pure swapchain state machine (shared with SwapchainSpec)
+│       ├── Shaders.lean       # Embedded SPIR-V (scripts/gen_leanui_shaders.py)
+│       ├── SelfTest.lean      # `lean-ui-selftest`: Prim.image CPU vs GPU parity + DMA-BUF import
 │       └── Widgets/           # Disjoint reusable widget modules
 │           ├── VirtualList.lean   # Variable-height virtualized list anchored via Orb/Scroll
 │           ├── RichText.lean      # Markdown, syntax-highlighted CodeBlock, inline copy, KaTeX math boxes
@@ -87,7 +98,9 @@ lean-ui/
 └── scripts/
     ├── capture_orb_goldens.sh # Captures reference PNGs + baseline metrics from WebKitGTK orb-desktop in VM
     ├── diff_goldens.py        # Computes pixel-diff heatmaps, layout box deltas & SSIM (>= 0.985 gate)
-    └── bench_desktop.sh       # N >= 20 runs emitting (work_units, error_count, cold_ms, rss_mib, p50_ms, p99_ms)
+    ├── bench_desktop.sh       # N >= 20 runs emitting (work_units, error_count, cold_ms, rss_mib, p50_ms, p99_ms)
+    ├── gen_leanui_shaders.py  # GLSL -> embedded SPIR-V in lean/LeanUI/Shaders.lean (`--check` verifies)
+    └── gen_turbo_lean_ffi.py  # Regenerates lean/turbo-lean.toml's [ffi] allowlist (`--check` verifies)
 ```
 
 ---
