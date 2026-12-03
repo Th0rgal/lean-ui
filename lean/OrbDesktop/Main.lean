@@ -119,8 +119,7 @@ def shapeDesktopRuns (ac : Text.GlyphAtlasCache) (font : Text.FontHandle)
 
 /-- Render one frame of `DesktopState` via `OrbDesktop.buildDesktopScreen`, `Layout.layoutNode`,
 `Scene.buildSceneFromLayout`, and HarfBuzz/FreeType glyph shaping (`shapeDesktopRuns` + `Text.layoutTextRun`). -/
-def renderDesktopFrame (rt : Runtime.RuntimeState DesktopState) :
-    IO (Text.GlyphAtlasCache × Color × Scene × List (EntityId × Rect)) := do
+def renderDesktopFrame (rt : Runtime.RuntimeState DesktopState) : IO Runtime.FrameView := do
   let st := rt.app
   let theme := st.theme
   let pal := theme.palette
@@ -153,7 +152,6 @@ def renderDesktopFrame (rt : Runtime.RuntimeState DesktopState) :
   let layoutRoot := widgetRoot.toLayoutNode
   let rootBox := layoutNode sc rt.focus.owner pal.focusRing 0 0 availW availH layoutRoot
   let sceneOut := buildSceneFromLayout sc rt.focus theme widgetRoot rootBox
-  let _tabOrder := sceneOut.focusableOrder
 
   let mut ac := ac4
   let mut prims := sceneOut.prims
@@ -184,7 +182,7 @@ def renderDesktopFrame (rt : Runtime.RuntimeState DesktopState) :
     let focusRectDev := roundRect sc focusRectSub
     prims := prims.push (focusBorder true focusRectDev pal.focusRing)
 
-  return (ac, pal.canvas, prims, sceneOut.hitRegionsSub)
+  return (ac, pal.canvas, prims, sceneOut.hitRegionsSub, sceneOut.focusableOrder)
 
 /-- Render one `(ScreenId, isDark, scale120)` configuration to `outFile`, verifying that
 Frame 1 renders (`framesRendered == 1`) and Frame 2 skips redraw when quiescent (`quiescentSkips >= 1`). -/
@@ -320,7 +318,7 @@ def runDesktopBench (width height : Nat) (iterations : Nat) : IO UInt32 := do
     damage := initDmg
   }
   -- Frame 0 cold start: pump Wayland, build layout/scene/shaping, and stage Vulkan SSBO instances
-  let (ac0, _, scene0, regions0) ← renderDesktopFrame rt
+  let (ac0, _, scene0, regions0, _) ← renderDesktopFrame rt
   let _ ← packAndStageDesktopScene rt.vulkan width height scene0
   rt := { rt with atlas := ac0, hitRegions := regions0, damage := none, framesRendered := 1 }
   let tFirstFrameNs ← IO.monoNanosNow
@@ -338,7 +336,7 @@ def runDesktopBench (width height : Nat) (iterations : Nat) : IO UInt32 := do
     for ev in evs do
       rt := rt.stepEvent stepDesktopEvent ev
     if needsRedraw rt.damage then
-      let (ac', _, scene', regions') ← renderDesktopFrame rt
+      let (ac', _, scene', regions', _) ← renderDesktopFrame rt
       let _ ← packAndStageDesktopScene rt.vulkan width height scene'
       rt := {
         rt with

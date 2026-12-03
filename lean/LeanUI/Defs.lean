@@ -51,14 +51,20 @@ structure FlexItem where
 /-- Stable identity of a UI entity (focus target, hit region, cache owner). -/
 abbrev EntityId := Nat
 
+/-- Widget IDs that host editable text and Wayland `zwp-text-input-v3` IME sessions:
+    composer / inline rename / directory editor (`1`), search palette input (`701`),
+    and settings URL input (`604`). -/
+@[inline] def isTextInputEntity (id : EntityId) : Bool :=
+  id == 1 || id == 701 || id == 604
+
 /-- Backend-agnostic scene primitive, already in device pixels. Paint order is array order. -/
 inductive Prim where
   /-- SDF rounded rect with optional inner border. -/
   | quad (rect : Rect) (fill : Color) (radius : Nat) (borderWidth : Nat) (border : Color)
   /-- SDF drop shadow under `rect`. -/
   | shadow (rect : Rect) (color : Color) (radius : Nat) (blur : Nat)
-  /-- Atlas-textured glyph: `src` in atlas texels, `dst` in device pixels. -/
-  | glyph (src : Rect) (dst : Rect) (color : Color) (isColor : Bool)
+  /-- Atlas-textured glyph: `src` in atlas texels, `dst` in device pixels, on `page`. -/
+  | glyph (src : Rect) (dst : Rect) (color : Color) (isColor : Bool) (page : Nat := 0)
   /-- Push a scissor rect (intersected with the current one). -/
   | clipPush (rect : Rect)
   | clipPop
@@ -69,16 +75,117 @@ inductive Prim where
   | linear (rect : Rect) (c0 c1 : Color) (angleDeg : Nat) (radius : Nat)
   /-- Coverage mask from atlas page `page` (CPU-rasterised vector paths, math, icons). -/
   | mask (page : Nat) (src : Rect) (dst : Rect) (color : Color)
-  /-- RGBA image from texture `tex`. -/
-  | image (tex : Nat) (src : Rect) (dst : Rect) (radius : Nat)
+  /-- Premultiplied RGBA image `tex` of the frame's `ImageStore`: `src` in texels (empty for the
+      whole image), `dst` in device pixels, rounded by `radius`. `gen` is the image's generation:
+      a new frame of the same texture changes the prim, so damage tracking repaints it. Without an
+      image in the store the prim draws a neutral placeholder. -/
+  | image (tex : Nat) (src : Rect) (dst : Rect) (radius : Nat) (gen : Nat := 0)
   /-- Scissor with rounded corners (radii tl tr br bl). -/
   | clipPushRounded (rect : Rect) (radii : Nat × Nat × Nat × Nat)
   /-- Group opacity (0..255) for everything until the matching `layerPop`. -/
   | layerPush (opacity : Nat)
   | layerPop
+  /-- Blur the accumulated backdrop, sigma in device pixels (three separable box passes). -/
+  | backdropBlur (sigma : Nat)
   deriving DecidableEq, Repr
 
+namespace Prim
+
+/-- Conservative device-pixel bounds for damage culling. Structural commands return `none` because
+    they must remain in the scene to preserve clip/layer nesting. -/
+def bounds : Prim → Option Rect
+  | .quad r _ _ _ _ => some r
+  | .shadow r _ _ blur =>
+    let pad : Int := (blur * 2 : Int)
+    some { x := r.x - pad, y := r.y - pad, w := r.w + 2 * pad, h := r.h + 2 * pad }
+  | .glyph _ dst _ _ _ => some dst
+  | .clipPush _ => none
+  | .clipPop => none
+  | .rrect r _ _ _ _ => some r
+  | .linear r _ _ _ _ => some r
+  | .mask _ _ dst _ => some dst
+  | .image _ _ dst _ _ => some dst
+  | .clipPushRounded _ _ => none
+  | .layerPush _ => none
+  | .layerPop => none
+  | .backdropBlur _ => none
+
+def intersects (p : Prim) (dirty : Rect) : Bool :=
+  match p.bounds with
+  | none => true
+  | some r =>
+    !(r.right ≤ dirty.x || dirty.right ≤ r.x || r.bottom ≤ dirty.y || dirty.bottom ≤ r.y)
+
+end Prim
+
 abbrev Scene := Array Prim
+
+/-- A Linux DMA-BUF shared by another process (the web view host): DRM `fourcc` and `modifier`,
+    and per plane `(fd, offset, stride)`. The fds belong to whoever built the value. -/
+structure DmabufImage where
+  fourcc : UInt32
+  modifier : UInt64
+  planes : Array (UInt32 × UInt32 × UInt32)
+  deriving Inhabited, BEq
+
+/-- An image drawn by `Prim.image`: premultiplied RGBA8 `rgba` (rows of `width * 4` bytes), and/or
+    a premultiplied `dmabuf` the GPU path imports without a copy (the CPU path needs `rgba`).
+    `generation` changes whenever the content does, so renderers upload or import only new frames. -/
+structure RasterImage where
+  width : Nat
+  height : Nat
+  rgba : ByteArray
+  generation : Nat := 0
+  dmabuf : Option DmabufImage := none
+  deriving Inhabited
+
+namespace RasterImage
+
+/-- `true` when `rgba` holds every row the size promises. -/
+def hasPixels (img : RasterImage) : Bool :=
+  img.width > 0 && img.height > 0 && img.rgba.size ≥ img.width * img.height * 4
+
+/-- Drawable by some path: pixels, or a DMA-BUF for the GPU. -/
+def isValid (img : RasterImage) : Bool :=
+  img.hasPixels || (img.width > 0 && img.height > 0 && img.dmabuf.isSome)
+
+/-- The texel rectangle `Prim.image` samples: the whole image when `src` is empty, else `src`
+    clipped to the image; `none` when that clip is empty (the prim then draws the placeholder). -/
+def sourceRect (img : RasterImage) (src : Rect) : Option Rect :=
+  let full : Rect := ⟨0, 0, (img.width : Int), (img.height : Int)⟩
+  if src.w ≤ 0 || src.h ≤ 0 then some full
+  else
+    let x0 := max 0 src.x
+    let y0 := max 0 src.y
+    let x1 := min full.w (src.x + src.w)
+    let y1 := min full.h (src.y + src.h)
+    if x1 ≤ x0 || y1 ≤ y0 then none else some ⟨x0, y0, x1 - x0, y1 - y0⟩
+
+/-- `true` when nearest sampling from `src` into `dst` stays within the shader's 32-bit integer
+    arithmetic: `(2 d + 1) n` with `d < dst size` must be below `2^31` on both axes. Beyond it (for
+    example a 16384-texel image enlarged 8× and clipped) both renderers draw the placeholder. -/
+def scaleFits (src dst : Rect) : Bool :=
+  2 * dst.w.toNat * src.w.toNat < 2 ^ 31 && 2 * dst.h.toNat * src.h.toNat < 2 ^ 31
+
+/-- `true` when the GPU computes `dst` exactly in float32: every edge and both dimensions within
+    `2^22`, so edges, sums and the half-integer centres of the rounded-corner coverage are all
+    exact (float32 holds every integer up to `2^24` and every half-integer up to `2^23`). A
+    `Prim.image` whose `dst` does not fit is drawn by neither renderer (4.2 million device pixels
+    is far beyond any window). -/
+def dstFits (dst : Rect) : Bool :=
+  let ok (v : Int) : Bool := v.natAbs ≤ 2 ^ 22
+  ok dst.x && ok dst.y && ok dst.right && ok dst.bottom && ok dst.w && ok dst.h
+
+/-- Largest corner radius `Prim.image` honours (device px; larger radii are clamped by both
+    renderers). The GPU's rounded-rect SDF keeps 1/16-px corner offsets (≤ 32783 at this radius) in
+    32-bit integers: their squares fit `uint`, and the fourth-power branch sums those squared with
+    `umulExtended`/`uaddCarry` into 64 bits. -/
+def maxRadius : Nat := 2048
+
+end RasterImage
+
+/-- Images available to one frame, indexed by `Prim.image`'s `tex`. -/
+abbrev ImageStore := Array RasterImage
 
 /-- Accumulated damage: `none` means nothing to redraw. -/
 abbrev Damage := Option Rect
@@ -92,6 +199,8 @@ inductive Event where
   | pointerMove (x y : Int)
   | pointerButton (x y : Int) (button : Nat) (down : Bool)
   | scroll (x y : Int) (dx dy : Int)
+  /-- Absolute vertical scroll offset (in logical `SubPx`) emitted during scrollbar thumb drag / track jump. -/
+  | scrollTo (regionId : EntityId) (offsetY : Nat)
   | key (keysym : UInt32) (mods : UInt32) (state : KeyState)
   /-- Committed text (plain key text or IME commit). -/
   | text (utf8 : String)
@@ -103,6 +212,10 @@ inductive Event where
   | closeRequested
   /-- Pointer left the surface (clears hover). -/
   | pointerLeave
+  /-- Activation emitted by the runtime after a pointer release or keyboard accept. -/
+  | activate (entityId : EntityId)
+  /-- Enter in the focused editor. Shift requests a line break. -/
+  | composerReturn (shift : Bool)
   /-- One atomic text-input-v3 `done` batch, applied in protocol order: delete
   `delBefore`/`delAfter` bytes around the cursor, insert `commit`, then show `preedit`. -/
   | imeBatch (delBefore delAfter : Nat) (commit : String) (preedit : String)

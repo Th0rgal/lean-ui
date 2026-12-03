@@ -7,8 +7,9 @@ import LeanUI.FFI
 Wraps `LeanUI.FFI` (`c/lean_ui_wayland.c`) with binary `wl_interface` descriptor builders
 for `xdg-shell`, `wp-fractional-scale-v1`, `wp-viewporter`, and `zwp-text-input-v3`,
 request marshaling helpers, `wlPump` binary event record decoding, XKB key translation,
-IME preedit/commit/surrounding-text batching, and graceful headless fallback when
-`$WAYLAND_DISPLAY` is absent or unavailable.
+IME preedit/commit/surrounding-text batching, and the `xdg_toplevel` window: `openWindow` binds
+the globals and creates the surface, `present` copies a rendered frame into a `wl_shm` buffer,
+and `waitEvents` blocks until the compositor sends something.
 -/
 namespace LeanUI.Wayland
 
@@ -252,6 +253,8 @@ def tagTextInput : UInt64 := 10
 def tagDataDevice : UInt64 := 11
 def tagDataOffer : UInt64 := 12
 def tagFrameCallback : UInt64 := 13
+def tagShmBufferA : UInt64 := 14
+def tagShmBufferB : UInt64 := 15
 
 /-- Registered core + extension `wl_interface*` pointers for a Wayland session. -/
 structure ProtocolInterfaces where
@@ -263,12 +266,16 @@ structure ProtocolInterfaces where
   wlPointer : USize := 0
   wlKeyboard : USize := 0
   wlCallback : USize := 0
+  wlShmPool : USize := 0
+  wlBuffer : USize := 0
   xdgWmBase : USize := 0
   xdgSurface : USize := 0
   xdgToplevel : USize := 0
   wpFractionalScaleManager : USize := 0
   wpFractionalScale : USize := 0
   wpViewporter : USize := 0
+  wpCursorShapeManager : USize := 0
+  wpCursorShapeDevice : USize := 0
   wpViewport : USize := 0
   zwpTextInputManager : USize := 0
   zwpTextInput : USize := 0
@@ -289,6 +296,24 @@ def initProtocolInterfaces (loadCore : Bool := true) : IO ProtocolInterfaces := 
   let wlPointer ← core "wl_pointer_interface"
   let wlKeyboard ← core "wl_keyboard_interface"
   let wlCallback ← core "wl_callback_interface"
+  let wlShmPool ← core "wl_shm_pool_interface"
+  let wlBuffer ← core "wl_buffer_interface"
+  let wpCursorShapeDevice ← makeInterface {
+    name := "wp_cursor_shape_device_v1"
+    version := 1
+    methods := #[{ name := "destroy", signature := "" }, { name := "set_shape", signature := "uu" }]
+    events := #[]
+  }
+  let wpCursorShapeManager ← makeInterface {
+    name := "wp_cursor_shape_manager_v1"
+    version := 1
+    methods := #[
+      { name := "destroy", signature := "" },
+      { name := "get_pointer", signature := "no", types := #[wpCursorShapeDevice, wlPointer] },
+      { name := "get_tablet_tool_v2", signature := "no", types := #[wpCursorShapeDevice, 0] }
+    ]
+    events := #[]
+  }
   let xdgToplevel ← makeInterface {
     name := "xdg_toplevel"
     version := 4
@@ -403,6 +428,7 @@ def initProtocolInterfaces (loadCore : Bool := true) : IO ProtocolInterfaces := 
   }
   return {
     wlRegistry, wlCompositor, wlSurface, wlShm, wlSeat, wlPointer, wlKeyboard, wlCallback,
+    wlShmPool, wlBuffer, wpCursorShapeManager, wpCursorShapeDevice,
     xdgWmBase, xdgSurface, xdgToplevel, wpFractionalScaleManager, wpFractionalScale,
     wpViewporter, wpViewport, zwpTextInputManager, zwpTextInput
   }
@@ -442,18 +468,78 @@ structure ImePending where
   cursorEnd : Int := 0
   deriving Repr, Inhabited
 
+/-- The two `wl_shm` buffers a window presents from, in one pool mapped at `ptr`. -/
+structure ShmBuffers where
+  fd : UInt32 := 0
+  ptr : USize := 0
+  bytes : Nat := 0
+  pool : USize := 0
+  bufA : USize := 0
+  bufB : USize := 0
+  w : Nat := 0
+  h : Nat := 0
+  /-- `true` when `bufB` is the buffer the compositor currently shows. -/
+  frontIsB : Bool := true
+  bufABusy : Bool := false
+  bufBBusy : Bool := false
+  /-- Unsynced damage accumulated against `bufA` / `bufB` while it was the off-screen buffer. -/
+  bufADirty : Option Rect := none
+  bufBDirty : Option Rect := none
+  deriving Repr, Inhabited
+
+/-- Proxies and native entry points of an open window. All zero when headless. -/
+structure WindowHandles where
+  surface : USize := 0
+  viewport : USize := 0
+  shmGlobal : USize := 0
+  cursorManager : USize := 0
+  cursorDevice : USize := 0
+  seatVersion : UInt32 := 1
+  pointer : USize := 0
+  keyboard : USize := 0
+  textInput : USize := 0
+  fnFlush : USize := 0
+  fnDispatch : USize := 0
+  fnMmap : USize := 0
+  fnMunmap : USize := 0
+  fnClose : USize := 0
+  fnDisconnect : USize := 0
+  fnProxyDestroy : USize := 0
+  deriving Repr, Inhabited
+
 /-- Mutable state of a Wayland client session (or headless fallback). -/
 structure WaylandClient where
   headless : Bool := true
   display : USize := 0
   ifaces : ProtocolInterfaces := {}
+  window : WindowHandles := {}
+  shm : ShmBuffers := {}
+  /-- Set by the first `xdg_surface.configure`; no buffer may be attached before it. -/
+  configured : Bool := false
+  /-- True when the Wayland compositor advertises `zwp_linux_dmabuf_v1` or `wl_drm`. -/
+  hasLinuxDmabuf : Bool := false
+  /-- Active `wl_surface.frame` callback proxy (`0` = none). Always destroyed with `wl_proxy_destroy`. -/
+  frameCallbackProxy : USize := 0
+  /-- Invariant: `frameCallbackPending == (frameCallbackProxy != 0)`. -/
+  frameCallbackPending : Bool := false
+  /-- Set on `xdg_surface.configure` so an acked configure bypasses frame-callback deferral once. -/
+  configurePendingCommit : Bool := false
+  lastViewportW : Nat := 0
+  lastViewportH : Nat := 0
   xkbState : USize := 0
+  pressedKeysyms : List (UInt32 × UInt32) := []
+  enterSerial : Option UInt32 := none
+  appliedCursor : Option UInt32 := none
   pointerXSub : Int := 0
   pointerYSub : Int := 0
   pendingW : Nat := 1470
   pendingH : Nat := 923
   scale120 : Nat := 120
   ime : ImePending := {}
+  imeEntered : Bool := false
+  imeEnabled : Bool := false
+  imeCommitSerial : UInt32 := 0
+  imeEnableSerial : UInt32 := 0
   deriving Repr, Inhabited
 
 /-- Compute the device buffer dimensions `(bufW, bufH)` using `Kernel.bufferSize`. -/
@@ -481,15 +567,283 @@ def connectOrHeadless (forceHeadless : Bool := false) (initW : Nat := 1470) (ini
 @[inline] private def WlWireEvent.arg? (ev : WlWireEvent) (i : Nat) : Option WlWireArg :=
   ev.args[i]?
 
+/-- Whether the text XKB produced for a key press is typed text: no Ctrl, Alt or Logo
+(bits 1-3 of `mods`) held and no control character (Return, BackSpace, Escape, Tab, Delete). -/
+def isPrintableKeyText (mods : UInt32) (utf8 : String) : Bool :=
+  mods &&& 0xE == 0 && utf8.all (fun ch => ch.toNat ≥ 0x20 && ch.toNat != 0x7f)
+
+/-- Call a native function of up to six integer or pointer arguments. -/
+private def nativeCall (fn : USize) (a0 a1 a2 a3 a4 a5 : UInt64 := 0) : IO UInt64 :=
+  FFI.call fn (pushU64LE (pushU64LE (pushU64LE (pushU64LE (pushU64LE (pushU64LE ByteArray.empty a0) a1) a2) a3) a4) a5)
+
+private def requireSym (lib sym : String) : IO USize := do
+  let fn ← FFI.dlSym lib sym
+  if fn == 0 then throw (IO.userError s!"symbol {sym} not found")
+  return fn
+
+/-- Open an `xdg_toplevel` window on `$WAYLAND_DISPLAY`. Fails when there is no compositor or
+it lacks `wl_compositor` v4, `wl_shm`, `xdg_wm_base` or `wp_viewporter`. The surface is committed
+without a buffer; the caller waits for `configured` before the first `present`. -/
+def openWindow (title appId : String) (initW initH initScale120 : Nat) : IO WaylandClient := do
+  let ifaces ← initProtocolInterfaces true
+  let disp ← FFI.wlConnect
+  let wl := "libwayland-client.so.0"
+  let fnRoundtrip ← requireSym wl "wl_display_roundtrip"
+  let fnFlush ← requireSym wl "wl_display_flush"
+  let fnDispatch ← requireSym wl "wl_display_dispatch"
+  let fnDisconnect ← requireSym wl "wl_display_disconnect"
+  let fnProxyDestroy ← requireSym wl "wl_proxy_destroy"
+  let fnMmap ← requireSym "" "mmap"
+  let fnMunmap ← requireSym "" "munmap"
+  let fnClose ← requireSym "" "close"
+  let registry ← marshalRequest disp 1 ifaces.wlRegistry 1 0 tagRegistry #[.newId]
+  let _ ← nativeCall fnRoundtrip disp.toUInt64
+  let mut globals : Array (String × UInt32 × UInt32) := #[]
+  for ev in decodeWireEvents (← FFI.wlPump disp) do
+    if ev.tag == tagRegistry && ev.opcode == (0 : UInt32) then
+      if let (some (WlWireArg.uint name), some (WlWireArg.str (some iface)), some (WlWireArg.uint ver)) :=
+          (ev.arg? 0, ev.arg? 1, ev.arg? 2) then
+        globals := globals.push (iface, name, ver)
+  let bind (name : String) (iface : USize) (maxVer minVer : UInt32) (tag : UInt64) (required : Bool) :
+      IO (USize × UInt32) := do
+    match globals.find? (·.1 == name) with
+    | some (_, id, ver) =>
+      if ver < minVer then throw (IO.userError s!"compositor offers {name} v{ver}, v{minVer} is required")
+      let v := min ver maxVer
+      return (← marshalRequest registry 0 iface v 0 tag #[.uint id, .str (some name), .uint v, .newId], v)
+    | none =>
+      if required then throw (IO.userError s!"compositor does not offer {name}")
+      return (0, 0)
+  let hasLinuxDmabuf : Bool :=
+    globals.any fun g => g.1 == "zwp_linux_dmabuf_v1" || g.1 == "wl_drm"
+  let (compositor, _) ← bind "wl_compositor" ifaces.wlCompositor 4 4 0 true
+  let (shmGlobal, _) ← bind "wl_shm" ifaces.wlShm 1 1 0 true
+  let (wmBase, xdgVersion) ← bind "xdg_wm_base" ifaces.xdgWmBase 4 1 tagXdgWmBase true
+  let (viewporter, _) ← bind "wp_viewporter" ifaces.wpViewporter 1 1 0 true
+  let (scaleMgr, _) ← bind "wp_fractional_scale_manager_v1" ifaces.wpFractionalScaleManager 1 1 0 false
+  let (cursorManager, _) ← bind "wp_cursor_shape_manager_v1" ifaces.wpCursorShapeManager 1 1 0 false
+  let (seat, seatVersion) ← bind "wl_seat" ifaces.wlSeat 5 1 tagSeat false
+  let (manager, _) ← bind "zwp_text_input_manager_v3" ifaces.zwpTextInputManager 1 1 0 false
+  let textInput ← if seat != 0 && manager != 0 then
+    marshalRequest manager 1 ifaces.zwpTextInput 1 0 tagTextInput #[.newId, .obj seat]
+    else pure 0
+  let surface ← marshalRequest compositor 0 ifaces.wlSurface 4 0 tagSurface #[.newId]
+  let viewport ← marshalRequest viewporter 1 ifaces.wpViewport 1 0 0 #[.newId, .obj surface]
+  if scaleMgr != 0 then
+    let _ ← marshalRequest scaleMgr 1 ifaces.wpFractionalScale 1 0 tagFractionalScale #[.newId, .obj surface]
+  let xdgSurface ← marshalRequest wmBase 2 ifaces.xdgSurface xdgVersion 0 tagXdgSurface #[.newId, .obj surface]
+  let toplevel ← marshalRequest xdgSurface 1 ifaces.xdgToplevel xdgVersion 0 tagXdgToplevel #[.newId]
+  let _ ← marshalRequest toplevel 2 0 xdgVersion 0 0 #[.str (some title)]
+  let _ ← marshalRequest toplevel 3 0 xdgVersion 0 0 #[.str (some appId)]
+  let _ ← marshalRequest surface 6 0 4 0 0 #[]
+  return {
+    headless := false, display := disp, ifaces, hasLinuxDmabuf
+    window := { surface, viewport, shmGlobal, cursorManager, seatVersion, textInput, fnFlush, fnDispatch, fnMmap, fnMunmap, fnClose, fnDisconnect, fnProxyDestroy }
+    pendingW := initW, pendingH := initH, scale120 := initScale120 }
+
+/-- Destroy any live `wl_callback` proxy via `wl_proxy_destroy` (NEVER `WL_MARSHAL_FLAG_DESTROY`,
+since `wl_callback` has 0 client requests) and clear `frameCallbackPending`. -/
+def cancelFrameCallback (c : WaylandClient) : IO WaylandClient := do
+  if c.frameCallbackProxy != 0 && c.window.fnProxyDestroy != 0 then
+    let _ ← nativeCall c.window.fnProxyDestroy c.frameCallbackProxy.toUInt64
+  return { c with frameCallbackProxy := 0, frameCallbackPending := false }
+
+/-- Request a `wl_surface.frame` pacing callback (opcode 3) if none is currently pending.
+Intended to be called right before `vkQueuePresentKHR` or `wl_surface.commit`. -/
+def requestFrameCallback (c : WaylandClient) : IO WaylandClient := do
+  if c.headless || c.window.surface == 0 || c.ifaces.wlCallback == 0 || c.frameCallbackPending then
+    return c
+  let cb ← marshalRequest c.window.surface 3 c.ifaces.wlCallback 1 0 tagFrameCallback #[.newId]
+  if cb == 0 then return c
+  return { c with frameCallbackProxy := cb, frameCallbackPending := true, configurePendingCommit := false }
+
+/-- Synchronize `wp_viewport.set_destination(pendingW, pendingH)` (opcode 2) whenever the logical
+viewport changed; Mesa WSI's `wl_surface.commit()` inside `vkQueuePresentKHR` applies it atomically. -/
+def syncViewportDestination (c : WaylandClient) : IO WaylandClient := do
+  if c.headless || c.window.viewport == 0 then return c
+  if c.lastViewportW == c.pendingW && c.lastViewportH == c.pendingH then return c
+  let _ ← marshalRequest c.window.viewport 2 0 1 0 0 #[.int c.pendingW, .int c.pendingH]
+  return { c with lastViewportW := c.pendingW, lastViewportH := c.pendingH }
+
+/-- Cursor shape requests are valid only for the most recent enter on this surface. -/
+def syncCursor (c : WaylandClient) (shape : UInt32) : IO WaylandClient := do
+  let some serial := c.enterSerial | return c
+  if c.window.cursorDevice == 0 || c.appliedCursor == some shape then return c
+  discard <| marshalRequest c.window.cursorDevice 1 0 1 0 0 #[.uint serial, .uint shape]
+  let _ ← nativeCall c.window.fnFlush c.display.toUInt64
+  return { c with appliedCursor := some shape }
+
+def syncTextFocus (c : WaylandClient) (focused : Bool) : IO WaylandClient := do
+  if c.window.textInput == 0 then return c
+  let enabled := c.imeEntered && focused
+  if enabled == c.imeEnabled then return c
+  discard <| marshalRequest c.window.textInput (if enabled then 1 else 2) 0 1 0 0 #[]
+  discard <| marshalRequest c.window.textInput 7 0 1 0 0 #[]
+  if c.window.fnFlush != 0 && c.display != 0 then
+    let _ ← nativeCall c.window.fnFlush c.display.toUInt64
+  let nextSerial := c.imeCommitSerial + 1
+  let enableSerial := if enabled then nextSerial else c.imeEnableSerial
+  return { c with imeEnabled := enabled, imeCommitSerial := nextSerial, imeEnableSerial := enableSerial, ime := {} }
+
+/-- Flush requests and block until the compositor sends events; `pumpEvents` then returns them. -/
+def waitEvents (c : WaylandClient) : IO Unit := do
+  let r ← nativeCall c.window.fnDispatch c.display.toUInt64
+  if r.toUInt32 ≥ 0x80000000 then throw (IO.userError "connection to the Wayland compositor was lost")
+
+/-- `wl_shm` format code for premultiplied ARGB8888 (little-endian bytes B, G, R, A). -/
+def wlShmFormatArgb8888 : UInt32 := 0
+
+private def releaseShm (c : WaylandClient) : IO Unit := do
+  let s := c.shm
+  if s.pool == 0 then return
+  let _ ← marshalRequest s.bufA 0 0 1 1 0 #[]
+  let _ ← marshalRequest s.bufB 0 0 1 1 0 #[]
+  let _ ← marshalRequest s.pool 1 0 1 1 0 #[]
+  let _ ← nativeCall c.window.fnMunmap s.ptr.toUInt64 s.bytes.toUInt64
+  let _ ← nativeCall c.window.fnClose s.fd.toUInt64
+
+/-- Allocate the pool and both buffers for a `w` x `h` device-pixel window. -/
+private def allocShm (c : WaylandClient) (w h : Nat) : IO ShmBuffers := do
+  let frame := w * h * 4
+  let bytes := frame * 2
+  let fd ← FFI.memfd bytes.toUInt32
+  let ptr ← nativeCall c.window.fnMmap 0 bytes.toUInt64 3 1 fd.toUInt64 0
+  if ptr == 0xFFFFFFFFFFFFFFFF then throw (IO.userError "mmap of the window buffer failed")
+  let shmProxy := c.window.shmGlobal
+  let pool ← marshalRequest shmProxy 0 c.ifaces.wlShmPool 1 0 0 #[.newId, .fd fd, .int bytes]
+  let mk (offset : Nat) (tag : UInt64) : IO USize :=
+    marshalRequest pool 0 c.ifaces.wlBuffer 1 0 tag
+      #[.newId, .int offset, .int w, .int h, .int (w * 4), .uint wlShmFormatArgb8888]
+  let full : Rect := { x := 0, y := 0, w := (w : Int), h := (h : Int) }
+  return { fd, ptr := ptr.toUSize, bytes, pool, bufA := ← mk 0 tagShmBufferA, bufB := ← mk frame tagShmBufferB, w, h,
+           bufADirty := some full, bufBDirty := some full }
+
+@[inline] def clipRect (a b : Rect) : Rect :=
+  let x0 := max a.x b.x
+  let y0 := max a.y b.y
+  let x1 := min a.right b.right
+  let y1 := min a.bottom b.bottom
+  if x1 ≤ x0 || y1 ≤ y0 then { x := 0, y := 0, w := 0, h := 0 }
+  else { x := x0, y := y0, w := x1 - x0, h := y1 - y0 }
+
+@[inline] def joinRect (a b : Rect) : Rect :=
+  let x0 := min a.x b.x
+  let y0 := min a.y b.y
+  let x1 := max a.right b.right
+  let y1 := max a.bottom b.bottom
+  { x := x0, y := y0, w := x1 - x0, h := y1 - y0 }
+
+/-- Compute the back-buffer copy rectangle, compositor surface damage rectangle, and next
+double-buffer dirty state `(copyRect, surfaceDamage, nextBufADirty, nextBufBDirty)`. -/
+def computeShmDamageStep (vp : Rect) (toB : Bool) (bufADirty bufBDirty dirty? : Option Rect) :
+    Rect × Rect × Option Rect × Option Rect :=
+  let curDirty : Rect := match dirty? with
+    | some r => clipRect vp r
+    | none => vp
+  let targetDirty := if toB then bufBDirty else bufADirty
+  let otherDirty := if toB then bufADirty else bufBDirty
+  let copyRect : Rect := match targetDirty with
+    | none => curDirty
+    | some prev =>
+      let prevClamped := clipRect vp prev
+      if curDirty.isEmpty then prevClamped
+      else if prevClamped.isEmpty then curDirty
+      else clipRect vp (joinRect prevClamped curDirty)
+  let nextOther : Option Rect :=
+    if curDirty.isEmpty then otherDirty
+    else match otherDirty with
+      | none => some curDirty
+      | some prev =>
+        let prevClamped := clipRect vp prev
+        if prevClamped.isEmpty then some curDirty
+        else some (clipRect vp (joinRect prevClamped curDirty))
+  if toB then (copyRect, curDirty, nextOther, none)
+  else (copyRect, curDirty, none, nextOther)
+
+/-- Show the RGBA8 framebuffer `fb` (device size) in the window: copy only the dirty back-buffer
+rectangle into the `wl_shm` back buffer, attach it, scale it through the viewport, report only
+the frame's dirty rectangle via `wl_surface.damage_buffer`, and commit. -/
+def present (c : WaylandClient) (fb : ByteArray) (dirty? : Option Rect := none) : IO WaylandClient := do
+  let (bw, bh) := c.deviceBufferSize
+  let frameBytes := bw * bh * 4
+  if fb.size != frameBytes then
+    throw (IO.userError s!"present: framebuffer has {fb.size} bytes, the window needs {bw}x{bh}")
+  let shm ← if c.shm.w == bw && c.shm.h == bh then pure c.shm else do
+    releaseShm c
+    allocShm c bw bh
+  let toB :=
+    if !shm.frontIsB && !shm.bufBBusy then true
+    else if shm.frontIsB && !shm.bufABusy then false
+    else !shm.frontIsB
+  let (buf, offset) := if toB then (shm.bufB, frameBytes) else (shm.bufA, 0)
+  let vp : Rect := { x := 0, y := 0, w := (bw : Int), h := (bh : Int) }
+  let (copyRect, surfaceDmg, nextADirty, nextBDirty) :=
+    computeShmDamageStep vp toB shm.bufADirty shm.bufBDirty dirty?
+  if !copyRect.isEmpty then
+    if copyRect == vp then
+      FFI.presentArgb (shm.ptr + offset.toUSize) fb
+    else
+      FFI.presentArgbRect (shm.ptr + offset.toUSize) frameBytes.toUSize fb
+        copyRect.x.toNat.toUSize copyRect.y.toNat.toUSize
+        copyRect.w.toNat.toUSize copyRect.h.toNat.toUSize bw.toUSize
+  let surface := c.window.surface
+  let _ ← marshalRequest surface 1 0 4 0 0 #[.obj buf, .int 0, .int 0]
+  let _ ← marshalRequest c.window.viewport 2 0 1 0 0 #[.int c.pendingW, .int c.pendingH]
+  if !surfaceDmg.isEmpty then
+    let _ ← marshalRequest surface 9 0 4 0 0
+      #[.int surfaceDmg.x.toNat, .int surfaceDmg.y.toNat, .int surfaceDmg.w.toNat, .int surfaceDmg.h.toNat]
+  let c1 ← requestFrameCallback { c with lastViewportW := c.pendingW, lastViewportH := c.pendingH }
+  let _ ← marshalRequest surface 6 0 4 0 0 #[]
+  if c1.window.fnFlush != 0 && c1.display != 0 then
+    let _ ← nativeCall c1.window.fnFlush c1.display.toUInt64
+  let shm' := { shm with
+    frontIsB := toB
+    bufABusy := if !toB then true else shm.bufABusy
+    bufBBusy := if toB then true else shm.bufBBusy
+    bufADirty := nextADirty
+    bufBDirty := nextBDirty }
+  return { c1 with shm := shm', configurePendingCommit := false }
+
+/-- Release the window buffers, pending frame callback, and disconnect from the compositor. -/
+def closeWindow (c : WaylandClient) : IO Unit := do
+  if c.headless || c.display == 0 || c.window.fnDisconnect == 0 then return
+  let _ ← cancelFrameCallback c
+  releaseShm c
+  let _ ← nativeCall c.window.fnDisconnect c.display.toUInt64
+
 /-- Translate a single `WlWireEvent` into `LeanUI.Event` values and update `WaylandClient`. -/
 def stepWireEvent (c : WaylandClient) (ev : WlWireEvent) : IO (WaylandClient × Array Event) := do
   let mut st := c
   let mut out : Array Event := #[]
-  if ev.tag == tagXdgSurface && ev.opcode == 0 then
+  if ev.tag == tagFrameCallback && ev.opcode == 0 then
+    if ev.proxy == st.frameCallbackProxy then
+      st ← cancelFrameCallback st
+  else if ev.tag == tagShmBufferA && ev.opcode == 0 then
+    st := { st with shm := { st.shm with bufABusy := false } }
+  else if ev.tag == tagShmBufferB && ev.opcode == 0 then
+    st := { st with shm := { st.shm with bufBBusy := false } }
+  else if ev.tag == tagXdgSurface && ev.opcode == 0 then
     if let some (WlWireArg.uint serial) := ev.arg? 0 then
       if !st.headless && ev.proxy != 0 then
         let _ ← marshalRequest ev.proxy 4 0 4 0 0 #[.uint serial]
+      -- Destroy any pending frame callback and bypass deferral for configure commits.
+      st ← cancelFrameCallback st
+      st := { st with configured := true, configurePendingCommit := true }
       out := out.push (.resize st.pendingW st.pendingH)
+  else if ev.tag == tagXdgWmBase && ev.opcode == 0 then
+    if let some (WlWireArg.uint serial) := ev.arg? 0 then
+      let _ ← marshalRequest ev.proxy 3 0 4 0 0 #[.uint serial]
+  else if ev.tag == tagSeat && ev.opcode == 0 then
+    if let some (WlWireArg.uint caps) := ev.arg? 0 then
+      if caps &&& 1 != 0 && st.window.pointer == 0 then
+        let p ← marshalRequest ev.proxy 0 st.ifaces.wlPointer st.window.seatVersion 0 tagPointer #[.newId]
+        let cursorDevice ← if st.window.cursorManager != 0 then
+          marshalRequest st.window.cursorManager 1 st.ifaces.wpCursorShapeDevice 1 0 0 #[.newId, .obj p]
+        else pure 0
+        st := { st with window := { st.window with pointer := p, cursorDevice } }
+      if caps &&& 2 != 0 && st.window.keyboard == 0 then
+        let k ← marshalRequest ev.proxy 1 st.ifaces.wlKeyboard st.window.seatVersion 0 tagKeyboard #[.newId]
+        st := { st with window := { st.window with keyboard := k } }
   else if ev.tag == tagXdgToplevel then
     if ev.opcode == 0 then
       if let (some (WlWireArg.int w), some (WlWireArg.int h)) := (ev.arg? 0, ev.arg? 1) then
@@ -505,12 +859,15 @@ def stepWireEvent (c : WaylandClient) (ev : WlWireEvent) : IO (WaylandClient × 
       out := out.push (.scale sc)
   else if ev.tag == tagPointer then
     if ev.opcode == 0 then
+      if let some (WlWireArg.uint serial) := ev.arg? 0 then
+        st := { st with enterSerial := some serial, appliedCursor := none }
       if let (some (WlWireArg.fixed sx), some (WlWireArg.fixed sy)) := (ev.arg? 2, ev.arg? 3) then
         let px := wlFixedToSub sx
         let py := wlFixedToSub sy
         st := { st with pointerXSub := px, pointerYSub := py }
         out := out.push (.pointerMove px py)
     else if ev.opcode == 1 then
+      st := { st with enterSerial := none, appliedCursor := none }
       out := out.push .pointerLeave
     else if ev.opcode == 2 then
       if let (some (WlWireArg.uint ms), some (WlWireArg.fixed sx), some (WlWireArg.fixed sy)) := (ev.arg? 0, ev.arg? 1, ev.arg? 2) then
@@ -539,6 +896,7 @@ def stepWireEvent (c : WaylandClient) (ev : WlWireEvent) : IO (WaylandClient × 
     else if ev.opcode == 1 then
       out := out.push (.windowFocus true)
     else if ev.opcode == 2 then
+      st := { st with pressedKeysyms := [] }
       out := out.push (.windowFocus false)
     else if ev.opcode == 3 then
       if let (some (WlWireArg.uint ms), some (WlWireArg.uint key), some (WlWireArg.uint kst)) := (ev.arg? 1, ev.arg? 2, ev.arg? 3) then
@@ -548,17 +906,24 @@ def stepWireEvent (c : WaylandClient) (ev : WlWireEvent) : IO (WaylandClient × 
         if st.xkbState != 0 && (keyState == .pressed || keyState == .repeated) then
           let raw ← try FFI.xkbKey st.xkbState key catch _ => pure ByteArray.empty
           let pkt := decodeXkbKeyPacket raw
+          if keyState == .pressed then
+            st := { st with pressedKeysyms := (key, pkt.keysym) :: st.pressedKeysyms.filter (·.1 != key) }
           out := out.push (.key pkt.keysym pkt.mods keyState)
-          if !pkt.utf8.isEmpty && pkt.composeStatus != 1 then
+          if !pkt.utf8.isEmpty && pkt.composeStatus != 1 && isPrintableKeyText pkt.mods pkt.utf8 then
             out := out.push (.text pkt.utf8)
         else
-          out := out.push (.key key 0 keyState)
+          let sym := ((st.pressedKeysyms.find? (·.1 == key)).map (·.2)).getD key
+          st := { st with pressedKeysyms := st.pressedKeysyms.filter (·.1 != key) }
+          out := out.push (.key sym 0 keyState)
     else if ev.opcode == 4 then
       if let (some (WlWireArg.uint dep), some (WlWireArg.uint lat), some (WlWireArg.uint lck), some (WlWireArg.uint grp)) :=
           (ev.arg? 1, ev.arg? 2, ev.arg? 3, ev.arg? 4) then
         if st.xkbState != 0 then
           FFI.xkbModifiers st.xkbState dep lat lck grp
   else if ev.tag == tagTextInput then
+    if ev.opcode == 0 then return ({ st with imeEntered := true }, out)
+    if ev.opcode == 1 then return ({ st with imeEntered := false, imeEnabled := false, ime := {} }, out.push (.preedit "" 0 0))
+    if !st.imeEnabled then return (st, out)
     if ev.opcode == 2 then
       let txt := match ev.arg? 0 with | some (WlWireArg.str (some s)) => s | _ => ""
       let cb := match ev.arg? 1 with | some (WlWireArg.int v) => v | _ => 0
@@ -572,8 +937,12 @@ def stepWireEvent (c : WaylandClient) (ev : WlWireEvent) : IO (WaylandClient × 
       let da := match ev.arg? 1 with | some (WlWireArg.uint v) => v.toNat | _ => 0
       st := { st with ime := { st.ime with delBefore := db, delAfter := da } }
     else if ev.opcode == 5 then
+      let serialOk : Bool := match ev.arg? 0 with
+        | some (WlWireArg.uint serial) => decide ((serial - st.imeEnableSerial) < 0x80000000)
+        | _ => true
       let b := st.ime
-      out := out.push (.imeBatch b.delBefore b.delAfter b.commit b.preedit b.cursorBegin b.cursorEnd)
+      if serialOk then
+        out := out.push (.imeBatch b.delBefore b.delAfter b.commit b.preedit b.cursorBegin b.cursorEnd)
       st := { st with ime := {} }
   return (st, out)
 
