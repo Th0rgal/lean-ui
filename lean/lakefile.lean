@@ -18,7 +18,7 @@ lean_lib «LeanUISpec» where
 
 /-- Native Wayland + Vulkan + HarfBuzz/FreeType runtime library (links against `c/lean_ui_*.o`). -/
 lean_lib «LeanUIRuntime» where
-  roots := #[`LeanUI.FFI, `LeanUI.Wayland, `LeanUI.Text, `LeanUI.Shaders, `LeanUI.VulkanStructs, `LeanUI.VulkanDevice, `LeanUI.VulkanSwapchain, `LeanUI.VulkanPipeline, `LeanUI.Vulkan, `LeanUI.Runtime, `LeanUI.Canary, `OrbDesktop.Main]
+  roots := #[`LeanUI.FFI, `LeanUI.Wayland, `LeanUI.Text, `LeanUI.Shaders, `LeanUI.VulkanStructs, `LeanUI.VulkanDevice, `LeanUI.VulkanSwapchain, `LeanUI.VulkanPipeline, `LeanUI.Vulkan, `LeanUI.Runtime, `LeanUI.Canary, `LeanUI.SelfTest, `OrbDesktop.Main]
   leanOptions := #[⟨`warningAsError, true⟩]
   precompileModules := false
 
@@ -69,4 +69,10 @@ extern_lib liblean_ui_c pkg := do
 /-- Reference shell: `--headless-golden(-all)` PNG runner and `--bench`. -/
 lean_exe «orb-desktop-demo» where
   root := `OrbDesktop.Main
+  supportInterpreter := false
+
+/-- Headless renderer self-test: `Prim.image` CPU texels and CPU vs Vulkan readback, including
+DMA-BUF import (exit code 0 = pass). -/
+lean_exe «lean-ui-selftest» where
+  root := `LeanUI.SelfTest
   supportInterpreter := false
