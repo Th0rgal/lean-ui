@@ -1,4 +1,6 @@
+import Std.Data.HashMap
 import LeanUI.Defs
+import LeanUI.Layout
 import LeanUI.Kernel
 import LeanUI.FFI
 /-!
@@ -116,7 +118,7 @@ def decodeRasterizedGlyph (b : ByteArray) : RasterizedGlyph :=
       { width := w, height := h, bearingX := bx, bearingY := by_,
         format := if isC17 then 4 else 1, isColor := isC17, pixels := b.extract 17 b.size }
 
-/-- Deterministic 64-bit mixing hash for `GlyphKey` used with `Kernel.HashCache`. -/
+/-- Deterministic 64-bit mixing hash for `GlyphKey` used with `Kernel.HashCache` and `Std.HashMap`. -/
 @[inline] def hashGlyphKey (k : GlyphKey) : UInt64 :=
   let h0 : UInt64 := 0x9e3779b97f4a7c15
   let h1 := (h0 ^^^ k.font.toUInt64) * 0xbf58476d1ce4e5b9
@@ -124,6 +126,9 @@ def decodeRasterizedGlyph (b : ByteArray) : RasterizedGlyph :=
   let h3 := (h2 ^^^ k.sizeSub.toUInt64) * 0xbf58476d1ce4e5b9
   let h4 := (h3 ^^^ (k.subpx &&& 3).toUInt64) * 0x94d049bb133111eb
   h4 ^^^ (h4 >>> 31)
+
+instance : Hashable GlyphKey where
+  hash := hashGlyphKey
 
 /-- Cached atlas entry for a rasterized glyph. -/
 structure AtlasGlyphEntry where
@@ -142,10 +147,20 @@ structure AtlasPageBuffer where
 
 namespace AtlasPageBuffer
 
+/-- Allocate packed pixels directly; an `Array UInt8` temporary needs a pointer per byte. -/
+def zeroBytes (n : Nat) : ByteArray := Id.run do
+  if n == 0 then return ByteArray.empty
+  let mut out := (ByteArray.emptyWithCapacity n).push 0
+  -- Extend in contiguous chunks; avoid a Lean loop per zero byte.
+  let block := ByteArray.mk (Array.replicate (min 4096 n) 0)
+  while out.size < n do
+    out := block.copySlice 0 out out.size (min block.size (n - out.size))
+  return out
+
 /-- Create an empty zero-initialized `pw × ph` RGBA8 atlas page. -/
 def create (pw ph : Nat) : AtlasPageBuffer :=
   { atlas := { width := pw, height := ph, shelves := [], nextY := 0 }
-    rgba := ByteArray.mk (Array.replicate (pw * ph * 4) 0) }
+    rgba := ByteArray.empty }
 
 /-- Blit a `RasterizedGlyph` into `dstRect` on this page.
 R8 glyphs are stored with `(255, 255, 255, cov)` and BGRA8 glyphs are swizzled to RGBA8. -/
@@ -155,6 +170,13 @@ def blitGlyph (page : AtlasPageBuffer) (dstRect : Rect) (rg : RasterizedGlyph) :
   let dx := dstRect.x.toNat
   let dy := dstRect.y.toNat
   let mut buf := page.rgba
+  -- Keep the shelf geometry fixed; untouched trailing rows sample transparent.
+  -- Allocate bands on first write so a snapshot copies only populated rows.
+  let rows := min ph (((dy + rg.height + 63) / 64) * 64)
+  let needed := rows * pw * 4
+  if needed > buf.size then
+    let padding := zeroBytes (needed - buf.size)
+    buf := padding.copySlice 0 buf buf.size padding.size
   for row in [0:rg.height] do
     let y := dy + row
     if y < ph then
@@ -186,46 +208,243 @@ def blitGlyph (page : AtlasPageBuffer) (dstRect : Rect) (rg : RasterizedGlyph) :
 
 end AtlasPageBuffer
 
-/-- Multi-page shelf-packed glyph atlas + `HashCache AtlasGlyphEntry` with hit/miss counters. -/
+structure ShapeCacheEntry where
+  fontId : Nat
+  size64 : UInt32
+  text : String
+  features : String
+  glyphs : Array ShapedGlyph
+
+/-- Maximum single-dimension pixel extent of any vector-icon / diagram-lane raster (fits one
+1024×1024 GPU atlas page with `pad = 1` on both axes). -/
+def maxIconRasterDim : Nat := 1022
+
+/-- Bound a vector-icon or lane raster `(w, h)` to fit inside a single atlas page with `1 ≤ h ≤ w ≤ maxIconRasterDim`. -/
+@[inline] def boundIconRasterSize (w h : Nat) : Nat × Nat :=
+  let bw := min maxIconRasterDim (max 1 w)
+  let bh := min bw (max 1 (if h == 0 then bw else h))
+  (bw, bh)
+
+/-- Supersampled round-cap/round-join SVG strokes, shared by desktop chrome icons.
+The source view box is 16px; path coordinates are tenths of a logical pixel.
+`strokeTenths` is the stroke radius in tenths of a view unit (55 → the historical
+5.5-unit radius); edge routing and decision outlines pass a thinner radius so their
+rendered stroke matches the 2px widget border weight instead of stretching with the raster.
+`rasterHeight` bounds vertical rasterisation to the widget's actual visible height while
+keeping the 160-unit view box scaled by `size` (1:1 aspect ratio). -/
+def rasterizeIconReference (paths : List (List (Int × Int))) (size : Nat)
+    (strokeTenths : Nat := 55) (rasterHeight : Nat := size) : RasterizedGlyph := Id.run do
+  let h := min size rasterHeight
+  if size == 0 || h == 0 then
+    return { width := size, height := h, bearingX := 0, bearingY := 0,
+             format := 1, isColor := false, pixels := ByteArray.empty }
+  let radius := strokeTenths.toFloat / 10
+  let r2 := radius * radius
+  let cull := radius + 0.5
+  let segments := (paths.flatMap fun ps => ps.zip (ps.drop 1)).map fun ((ax, ay), (bx, by_)) =>
+    let dx := (bx - ax).toFloat
+    let dy := (by_ - ay).toFloat
+    (ax.toFloat, ay.toFloat, dx, dy, dx * dx + dy * dy,
+      (min ay by_).toFloat - cull, (max ay by_).toFloat + cull,
+      (min ax bx).toFloat - cull, (max ax bx).toFloat + cull)
+  let zeroRow := AtlasPageBuffer.zeroBytes size
+  let mut pixels := ByteArray.emptyWithCapacity (size * h)
+  for y in [0:h] do
+    -- Exclude segments outside this scanline's expanded interval before running
+    -- the 16 sample tests.
+    let lo := y.toFloat * 160 / size.toFloat
+    let hi := (y + 1).toFloat * 160 / size.toFloat
+    let active := segments.filter fun (_, _, _, _, _, ymin, ymax, _, _) => ymin ≤ hi && ymax ≥ lo
+    if active.isEmpty then
+      pixels := pixels ++ zeroRow
+    else
+      for x in [0:size] do
+        let xlo := x.toFloat * 160 / size.toFloat
+        let xhi := (x + 1).toFloat * 160 / size.toFloat
+        let activeX := active.filter fun (_, _, _, _, _, _, _, xmin, xmax) => xmin ≤ xhi && xmax ≥ xlo
+        if activeX.isEmpty then
+          pixels := pixels.push 0
+        else
+          let mut coverage := 0
+          for sy in [0:4] do
+            for sx in [0:4] do
+              let px := (x.toFloat + (sx.toFloat + 0.5) / 4) * 160 / size.toFloat
+              let py := (y.toFloat + (sy.toFloat + 0.5) / 4) * 160 / size.toFloat
+              let hit := activeX.any fun (ax, ay, dx, dy, len, _, _, _, _) =>
+                let vx := px - ax
+                let vy := py - ay
+                let t := if len == 0 then 0 else max 0 (min 1 ((vx * dx + vy * dy) / len))
+                let ex := vx - t * dx
+                let ey := vy - t * dy
+                ex * ex + ey * ey <= r2
+              if hit then coverage := coverage + 1
+          pixels := pixels.push ((coverage * 255 + 8) / 16).toUInt8
+  return { width := size, height := h, bearingX := 0, bearingY := 0,
+           format := 1, isColor := false, pixels := pixels }
+
+def rasterizeIcon (paths : List (List (Int × Int))) (size : Nat)
+    (strokeTenths : Nat := 55) (rasterHeight : Nat := size) : RasterizedGlyph := Id.run do
+  let h := min size rasterHeight
+  if size == 0 || h == 0 then
+    return { width := size, height := h, bearingX := 0, bearingY := 0,
+             format := 1, isColor := false, pixels := ByteArray.empty }
+  if size > 1024 || h > size || strokeTenths > 10000 then
+    return rasterizeIconReference paths size strokeTenths h
+  let mut segments := ByteArray.empty
+  for path in paths do
+    for ((ax, ay), (bx, by_)) in path.zip (path.drop 1) do
+      for coord in [ax, ay, bx, by_] do
+        if coord < -128 || coord > 255 then
+          return rasterizeIconReference paths size strokeTenths h
+        -- Store signed coordinates losslessly in two little-endian bytes.
+        let biased := (coord + 128).toNat
+        segments := segments.push biased.toUInt8 |>.push (biased / 256).toUInt8
+  return { width := size, height := h, bearingX := 0, bearingY := 0,
+           format := 1, isColor := false,
+           pixels := FFI.iconMask segments size.toUSize h.toUSize strokeTenths.toUInt32 }
+
+/-- Maximum UTF-8 byte length eligible for short-label shaping/resolved-run caching.
+Longer strings (such as growing streaming replies) bypass caching to prevent thrashing. -/
+def maxShapeCacheBytes : Nat := 128
+
+/-- Maximum retained atlas-resolved short-label runs per `GlyphAtlasCache`. -/
+def maxResolvedRuns : Nat := 512
+
+/-- O(1) lookup key for `GlyphAtlasCache.resolvedMap` (color/underline applied on hit). -/
+structure ResolvedRunKey where
+  face : USize
+  scale : Nat
+  sizeSub : SubPx
+  text : String
+  deriving BEq, Hashable, Inhabited
+
+/-- Short label with atlas-resolved glyph positions, scoped to the owning atlas. -/
+structure ResolvedRun where
+  face : USize
+  scale : Nat
+  text : String
+  style : TextStyle
+  run : InlineRun
+
+/-- Loaded FreeType + HarfBuzz font handle and its stable `fontId`. -/
+structure FontHandle where
+  fontId : Nat
+  facePtr : USize
+  pattern : String
+  deriving Repr, Inhabited
+
+/-- Multi-page shelf-packed glyph atlas and bounded font/label caches. -/
 structure GlyphAtlasCache where
   pageWidth : Nat := 1024
   pageHeight : Nat := 1024
   pad : Nat := 1
   pages : Array AtlasPageBuffer := #[]
+  /-- While building a frame, allocate UVs immediately but commit new bitmaps
+  together so an immutable previous frame costs at most one page copy. -/
+  pendingUploads : Option (Array (Nat × Rect × RasterizedGlyph)) := none
+  /-- Dirty `(pageIdx, rect)` atlas sub-regions pending GPU 2D-array upload. -/
+  gpuDirtyRects : Array (Nat × Rect) := #[]
+  /-- Monotonic atlas generation incremented on `resetAll` (triggers GPU `vkCmdClearColorImage`). -/
+  generation : UInt64 := 0
   cache : HashCache AtlasGlyphEntry := {}
+  /-- O(1) index mirroring `cache` so glyph and vector-icon lookups never scan linearly. -/
+  cacheMap : Std.HashMap GlyphKey AtlasGlyphEntry := {}
+  /-- `true` once every entry in `cache` is known to be indexed in `cacheMap` (set on first
+  insert into an empty `cache` and on `resetAll`). When `false` (externally populated `cache`),
+  `lookupGlyph` falls back to `cache.lookup` on miss so mixed states never drop keys. -/
+  cacheMapSynced : Bool := false
+  /-- Shaping results reused across frames; glyph rasterization is cached separately below. -/
+  shapeCache : Array ShapeCacheEntry := #[]
+  fallbackFonts : Array FontHandle := #[]
+  missingCharsets : Array String := #[]
+  resolved : Array ResolvedRun := #[]
+  resolvedMap : Std.HashMap ResolvedRunKey InlineRun := {}
   hits : Nat := 0
   misses : Nat := 0
+  /-- Bounded vector-icon / diagram-lane rasterisation telemetry. -/
+  iconRasterHits : Nat := 0
+  iconRasterMisses : Nat := 0
+  iconRasterPixels : Nat := 0
+  maxIconRasterPixels : Nat := 0
   deriving Inhabited
 
 namespace GlyphAtlasCache
 
-/-- Reset all atlas pages (`Atlas.reset`) and clear the `HashCache`. -/
+/-- O(1) glyph/icon cache lookup via `cacheMap`, with sound fallback to `cache` if `cache` was
+populated externally without going through `insertRasterized`. -/
+@[inline] def lookupGlyph (ac : GlyphAtlasCache) (key : GlyphKey) : Option AtlasGlyphEntry :=
+  match ac.cacheMap.get? key with
+  | some entry => some entry
+  | none =>
+    if ac.cache.entries.isEmpty || ac.cacheMapSynced then none
+    else ac.cache.lookup hashGlyphKey key
+
+def beginUploads (ac : GlyphAtlasCache) : GlyphAtlasCache :=
+  { ac with pendingUploads := some (ac.pendingUploads.getD #[]) }
+
+def finishUploads (ac : GlyphAtlasCache) : GlyphAtlasCache := Id.run do
+  let some uploads := ac.pendingUploads | return ac
+  let mut pages := ac.pages
+  let mut gpuDirty := ac.gpuDirtyRects
+  if !uploads.isEmpty then
+    pages := pages.mapIdx fun idx page => Id.run do
+      let mut out := page
+      for (p, rect, glyph) in uploads do
+        if p == idx then out := out.blitGlyph rect glyph
+      return out
+    for (p, rect, _) in uploads do
+      gpuDirty := gpuDirty.push (p, rect)
+  return { ac with pages, pendingUploads := none, gpuDirtyRects := gpuDirty }
+
+/-- Clear GPU-pending dirty atlas sub-regions after uploading them to the GPU 2D-array atlas. -/
+def clearGpuDirtyRects (ac : GlyphAtlasCache) : GlyphAtlasCache :=
+  { ac with gpuDirtyRects := #[] }
+
+/-- Reset all atlas pages (`Atlas.reset`) and clear the `HashCache` and O(1) index. -/
 def resetAll (ac : GlyphAtlasCache) : GlyphAtlasCache :=
   let pages' := ac.pages.map fun p =>
     { atlas := p.atlas.reset
-      rgba := ByteArray.mk (Array.replicate (p.atlas.width * p.atlas.height * 4) 0) }
-  { ac with pages := pages', cache := {} }
+      rgba := ByteArray.empty }
+  { ac with
+    pages := pages'
+    cache := {}
+    cacheMap := {}
+    cacheMapSynced := true
+    resolved := #[]
+    resolvedMap := {}
+    pendingUploads := none
+    gpuDirtyRects := #[]
+    generation := ac.generation + 1 }
 
 /-- Allocate a padded slot `(w, h)` across pages using `Atlas.allocPadded` / `Atlas.allocPages`
 and blit the rasterized bitmap into the chosen page. -/
 def insertRasterized (ac : GlyphAtlasCache) (key : GlyphKey) (rg : RasterizedGlyph) :
     GlyphAtlasCache × AtlasGlyphEntry := Id.run do
+  let synced := ac.cacheMapSynced || ac.cache.entries.isEmpty
   if rg.width == 0 || rg.height == 0 then
     let entry : AtlasGlyphEntry :=
       { page := 0, uv := { x := 0, y := 0, w := 0, h := 0 },
         bearingX := rg.bearingX, bearingY := rg.bearingY, isColor := rg.isColor }
     let cache' := ac.cache.insert hashGlyphKey key entry
-    return ({ ac with cache := cache', misses := ac.misses + 1 }, entry)
+    let cacheMap' := ac.cacheMap.insert key entry
+    return ({ ac with cache := cache', cacheMap := cacheMap', cacheMapSynced := synced, misses := ac.misses + 1 }, entry)
   -- Try existing pages with `Atlas.allocPadded` first
   for idx in [0:ac.pages.size] do
     let p := ac.pages[idx]!
     if let some (rect, atlas') := p.atlas.allocPadded ac.pad rg.width rg.height then
-      let p' := ({ p with atlas := atlas' }).blitGlyph rect rg
-      let pages' := ac.pages.set! idx p'
+      -- Modify the element in place when the atlas is uniquely owned. Holding
+      -- the old page during blit forces a 4 MiB copy for each new glyph.
+      let pages' := ac.pages.modify idx fun page =>
+        let updated := { page with atlas := atlas' }
+        if ac.pendingUploads.isSome then updated else updated.blitGlyph rect rg
       let entry : AtlasGlyphEntry :=
         { page := idx, uv := rect, bearingX := rg.bearingX, bearingY := rg.bearingY, isColor := rg.isColor }
       let cache' := ac.cache.insert hashGlyphKey key entry
-      return ({ ac with pages := pages', cache := cache', misses := ac.misses + 1 }, entry)
+      let cacheMap' := ac.cacheMap.insert key entry
+      let gpuDirty' := if ac.pendingUploads.isSome then ac.gpuDirtyRects else ac.gpuDirtyRects.push (idx, rect)
+      return ({ ac with pages := pages', cache := cache', cacheMap := cacheMap', cacheMapSynced := synced, misses := ac.misses + 1,
+                        pendingUploads := ac.pendingUploads.map (·.push (idx, rect, rg)),
+                        gpuDirtyRects := gpuDirty' }, entry)
   -- Otherwise allocate a new page via `Atlas.allocPages` / `Atlas.allocPadded`
   let pw := max ac.pageWidth (rg.width + ac.pad)
   let ph := max ac.pageHeight (rg.height + ac.pad)
@@ -233,12 +452,17 @@ def insertRasterized (ac : GlyphAtlasCache) (key : GlyphKey) (rg : RasterizedGly
   let pageIdx := ac.pages.size
   match fresh.atlas.allocPadded ac.pad rg.width rg.height with
   | some (rect, atlas') =>
-    let fresh' := ({ fresh with atlas := atlas' }).blitGlyph rect rg
+    let allocated := { fresh with atlas := atlas' }
+    let fresh' := if ac.pendingUploads.isSome then allocated else allocated.blitGlyph rect rg
     let pages' := ac.pages.push fresh'
     let entry : AtlasGlyphEntry :=
       { page := pageIdx, uv := rect, bearingX := rg.bearingX, bearingY := rg.bearingY, isColor := rg.isColor }
     let cache' := ac.cache.insert hashGlyphKey key entry
-    return ({ ac with pages := pages', cache := cache', misses := ac.misses + 1 }, entry)
+    let cacheMap' := ac.cacheMap.insert key entry
+    let gpuDirty' := if ac.pendingUploads.isSome then ac.gpuDirtyRects else ac.gpuDirtyRects.push (pageIdx, rect)
+    return ({ ac with pages := pages', cache := cache', cacheMap := cacheMap', cacheMapSynced := synced, misses := ac.misses + 1,
+                      pendingUploads := ac.pendingUploads.map (·.push (pageIdx, rect, rg)),
+                      gpuDirtyRects := gpuDirty' }, entry)
   | none =>
     -- Also exercise `Atlas.allocPages` fallback
     let atlases := (ac.pages.map (·.atlas)).toList
@@ -248,14 +472,38 @@ def insertRasterized (ac : GlyphAtlasCache) (key : GlyphKey) (rg : RasterizedGly
         bearingX := rg.bearingX, bearingY := rg.bearingY, isColor := rg.isColor }
     return ({ ac with misses := ac.misses + 1 }, entry)
 
-end GlyphAtlasCache
+/-- Look up or rasterize a bounded vector icon / Mermaid routing lane (`w × h`) into the shared
+atlas with O(1) cache lookup, capping raster extents to `maxIconRasterDim` and bounding vertical
+rasterisation to the visible widget height `h`. -/
+def getOrRasterizeIcon (ac : GlyphAtlasCache) (paths : List (List (Int × Int)))
+    (w h : Nat) (strokeTenths : Nat := 55) : GlyphAtlasCache × AtlasGlyphEntry :=
+  if w == 0 then
+    let key : GlyphKey :=
+      { font := 0xFFFF, glyph := (mixHash (hash paths) (hash strokeTenths)).toNat,
+        sizeSub := 0, subpx := 0 }
+    match ac.lookupGlyph key with
+    | some entry => ({ ac with hits := ac.hits + 1, iconRasterHits := ac.iconRasterHits + 1 }, entry)
+    | none =>
+      let (ac', entry) := ac.insertRasterized key (rasterizeIcon paths 0 strokeTenths 0)
+      ({ ac' with iconRasterMisses := ac'.iconRasterMisses + 1 }, entry)
+  else
+    let (bw, bh) := boundIconRasterSize w h
+    let key : GlyphKey :=
+      { font := 0xFFFF,
+        glyph := (mixHash (hash paths) (mixHash (hash strokeTenths) (hash bh))).toNat,
+        sizeSub := bw, subpx := 0 }
+    match ac.lookupGlyph key with
+    | some entry => ({ ac with hits := ac.hits + 1, iconRasterHits := ac.iconRasterHits + 1 }, entry)
+    | none =>
+      let rg := rasterizeIcon paths bw strokeTenths bh
+      let px := rg.width * rg.height
+      let (ac', entry) := ac.insertRasterized key rg
+      ({ ac' with
+        iconRasterMisses := ac'.iconRasterMisses + 1
+        iconRasterPixels := ac'.iconRasterPixels + px
+        maxIconRasterPixels := max ac'.maxIconRasterPixels px }, entry)
 
-/-- Loaded FreeType + HarfBuzz font handle and its stable `fontId`. -/
-structure FontHandle where
-  fontId : Nat
-  facePtr : USize
-  pattern : String
-  deriving Repr, Inhabited
+end GlyphAtlasCache
 
 /-- Open a font face via Fontconfig (`FFI.fontOpen`). -/
 def openFont (fontId : Nat) (pattern : String := "sans-serif") : IO FontHandle := do
@@ -278,13 +526,78 @@ def shapeText (f : FontHandle) (size64 : UInt32) (text : String) (features : Str
   let raw ← FFI.shape f.facePtr size64 text features
   return decodeShapedGlyphs raw
 
+/-- Shape text with a small atlas-owned cache. The key includes the font, size, text, and shaping
+features, so unchanged chrome is not sent through HarfBuzz on every display tick. -/
+def shapeTextCached (ac : GlyphAtlasCache) (f : FontHandle) (size64 : UInt32) (text : String)
+    (features : String := "") : IO (GlyphAtlasCache × Array ShapedGlyph) := do
+  -- Bound retained bytes as well as entry count. Growing replies are shaped
+  -- once per new prefix; keeping those prefixes evicts reusable labels.
+  if text.utf8ByteSize > maxShapeCacheBytes then return (ac, ← shapeText f size64 text features)
+  match ac.shapeCache.find? (fun cached =>
+      cached.fontId == f.fontId && cached.size64 == size64 && cached.text == text && cached.features == features) with
+  | some cached =>
+    return (ac, cached.glyphs)
+  | none =>
+    let shaped ← shapeText f size64 text features
+    let next := ac.shapeCache.push { fontId := f.fontId, size64, text, features, glyphs := shaped }
+    let bounded := if next.size > 64 then next.extract (next.size - 64) next.size else next
+    return ({ ac with shapeCache := bounded }, shaped)
+
+/-- Resolve missing HarfBuzz clusters against installed fonts without changing the
+shaping of adjacent glyphs. Cluster offsets remain relative to the original string. -/
+def shapeWithFallback (ac : GlyphAtlasCache) (primary : FontHandle) (size64 : UInt32)
+    (text : String) (features : String := "") :
+    IO (GlyphAtlasCache × Array (FontHandle × ShapedGlyph)) := do
+  let (initial, shaped) ← shapeTextCached ac primary size64 text features
+  if !shaped.any (·.glyphId == 0) then return (initial, shaped.map (primary, ·))
+  let bytes := text.toUTF8
+  let mut state := initial
+  let mut out := #[]
+  let mut i := 0
+  while i < shaped.size do
+    let start := shaped[i]!.cluster
+    let mut j := i + 1
+    while j < shaped.size && shaped[j]!.cluster == start do j := j + 1
+    let group := shaped.extract i j
+    let mut face := primary
+    let mut glyphs := group
+    if group.any (·.glyphId == 0) then
+      -- HarfBuzz clusters are monotone in either direction.
+      let stop := if j < shaped.size && shaped[j]!.cluster > start then shaped[j]!.cluster.toNat
+        else if i > 0 && shaped[i-1]!.cluster > start then shaped[i-1]!.cluster.toNat else bytes.size
+      if let some piece := String.fromUTF8? (bytes.extract start.toNat stop) then
+        let charset := String.intercalate " " (piece.toList.map fun c => String.ofList (Nat.toDigits 16 c.toNat))
+        let pattern := "sans-serif:charset=" ++ charset
+        let choices := state.fallbackFonts
+        for candidate in choices do
+          let (next, trial) ← shapeTextCached state candidate size64 piece features
+          state := next
+          if !trial.isEmpty && trial.all (·.glyphId != 0) then
+            face := candidate
+            glyphs := trial.map fun g => { g with cluster := start }
+            break
+        if face.facePtr == primary.facePtr && choices.size < 16 && !state.missingCharsets.contains pattern then
+          if let .ok candidate ← (openFont (16 + choices.size) pattern).toBaseIO then
+            let trial ← shapeText candidate size64 piece features
+            if !trial.isEmpty && trial.all (·.glyphId != 0) then
+              state := { state with fallbackFonts := choices.push candidate }
+              face := candidate
+              glyphs := trial.map fun g => { g with cluster := start }
+            else
+              closeFont candidate
+              let missing := state.missingCharsets.push pattern
+              state := { state with missingCharsets := missing.extract (missing.size - 64) missing.size }
+    out := out ++ glyphs.map (face, ·)
+    i := j
+  return (state, out)
+
 /-- Rasterize a single glyph at `(size64, subpx)` or return it from `GlyphAtlasCache` on hit. -/
 def getOrRasterizeGlyph (ac : GlyphAtlasCache) (f : FontHandle) (glyphId : UInt32)
     (size64 : UInt32) (subpx : UInt32) : IO (GlyphAtlasCache × AtlasGlyphEntry) := do
   let bin := (subpx &&& 3).toNat
   let key : GlyphKey :=
     { font := f.fontId, glyph := glyphId.toNat, sizeSub := size64.toNat, subpx := bin }
-  if let some entry := ac.cache.lookup hashGlyphKey key then
+  if let some entry := ac.lookupGlyph key then
     return ({ ac with hits := ac.hits + 1 }, entry)
   let raw ← FFI.rasterize f.facePtr size64 glyphId (subpx &&& 3)
   let rg := decodeRasterizedGlyph raw
@@ -296,18 +609,18 @@ def layoutTextRun (ac : GlyphAtlasCache) (f : FontHandle) (sizeSub : Nat) (scale
     (xSub ySub : Int) (color : Color) (text : String) (features : String := "") :
     IO (GlyphAtlasCache × Int × Array Prim) := do
   let devSize64 : UInt32 := ((sizeSub * scale120 + scaleDen / 2) / scaleDen).toUInt32
-  let shaped ← shapeText f devSize64 text features
-  let mut curAc := ac
+  let (initial, shaped) ← shapeWithFallback ac f devSize64 text features
+  let mut curAc := initial
   let mut penDev64 : Int := (xSub * (scale120 : Int)) / (scaleDen : Int)
   let baseDevPx : Int := roundDev scale120 ySub
   let mut prims : Array Prim := #[]
-  for sg in shaped do
+  for (face, sg) in shaped do
     let gx64 := penDev64 + sg.xOffset64
     let gy64 := sg.yOffset64
     let wholeX : Int := gx64 / 64
     let remX : Int := gx64 % 64
     let subpxBin : UInt32 := ((if remX < 0 then remX + 64 else remX).toNat / 16).toUInt32
-    let (ac', entry) ← getOrRasterizeGlyph curAc f sg.glyphId devSize64 subpxBin
+    let (ac', entry) ← getOrRasterizeGlyph curAc face sg.glyphId devSize64 subpxBin
     curAc := ac'
     if entry.uv.w > 0 && entry.uv.h > 0 then
       let dst : Rect :=
@@ -316,10 +629,7 @@ def layoutTextRun (ac : GlyphAtlasCache) (f : FontHandle) (sizeSub : Nat) (scale
           w := entry.uv.w
           h := entry.uv.h }
       let prim : Prim :=
-        if entry.page > 0 && !entry.isColor then
-          .mask entry.page entry.uv dst color
-        else
-          .glyph entry.uv dst color entry.isColor
+        .glyph entry.uv dst color entry.isColor entry.page
       prims := prims.push prim
     penDev64 := penDev64 + sg.xAdvance64
   let advSub : Int := (penDev64 * (scaleDen : Int)) / (if scale120 == 0 then 120 else (scale120 : Int)) - xSub
