@@ -1,0 +1,171 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lean-ui:
+    name: Lean 4.36.0 + Specs + C11 Shims
+    runs-on: ${{ vars.LEAN_UI_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/lean-ui' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-8vcpu-ubuntu-2604' || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    env:
+      TURBO_LEAN_NO_DAEMON: "1"
+      TURBO_LEAN_TELEMETRY: "off"
+      LAKE_ARTIFACT_CACHE: "false"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine cache write trust
+        id: cache-trust
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          IS_FORK: ${{ github.event.repository.fork }}
+        run: |
+          if [ "$IS_FORK" = "false" ] && { [ "$EVENT_NAME" = "push" ] || [ "$EVENT_NAME" = "workflow_dispatch" ]; } && [ "$REF" = "refs/heads/${DEFAULT_BRANCH}" ]; then
+            echo "trusted_cache_write=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "trusted_cache_write=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Configure TURBO_LEAN_HOME
+        run: |
+          mkdir -p "${{ runner.temp }}/turbo-lean-home"
+          echo "TURBO_LEAN_HOME=${{ runner.temp }}/turbo-lean-home" >> "$GITHUB_ENV"
+
+      - name: Restore elan & Lean build artifacts cache
+        id: cache-lean
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.elan
+            lean/.lake/build
+          key: lean-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean/lean-toolchain') }}-${{ hashFiles('lean/lakefile.lean', 'lean/turbo-lean.toml', 'lean/**/*.lean', 'c/*.h', 'c/*.c') }}
+          restore-keys: |
+            lean-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean/lean-toolchain') }}-
+
+      - name: Restore turbo-lean CAS cache (TURBO_LEAN_HOME)
+        id: cache-cas
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.TURBO_LEAN_HOME }}
+          key: turbo-lean-home-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean/lean-toolchain') }}-${{ hashFiles('lean/lakefile.lean', 'lean/turbo-lean.toml', 'lean/**/*.lean', 'c/*.h', 'c/*.c') }}
+          restore-keys: |
+            turbo-lean-home-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean/lean-toolchain') }}-${{ hashFiles('lean/lakefile.lean', 'lean/turbo-lean.toml') }}-
+            turbo-lean-home-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean/lean-toolchain') }}-
+
+      - name: Install native Wayland/FreeType/HarfBuzz development headers
+        run: |
+          SUDO=""
+          if [ "$(id -u)" -ne 0 ]; then
+            SUDO="sudo"
+          fi
+          $SUDO apt-get update
+          $SUDO apt-get install -y --no-install-recommends \
+            pkg-config \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libfreetype-dev \
+            libharfbuzz-dev \
+            libfontconfig1-dev
+
+      - name: Install elan and Lean 4.36.0 toolchain
+        run: |
+          if [ ! -x "$HOME/.elan/bin/lake" ]; then
+            curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf | sh -s -- -y --default-toolchain none
+          fi
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.elan/bin:$PATH"
+          elan toolchain install "$(cat lean/lean-toolchain)"
+
+      - name: Install & cache turbo-lean
+        uses: Th0rgal/turbo-lean@3b2062961ed605187967b8686c3cf6da6fc3285c
+        with:
+          project-dir: "lean"
+          command: cache-only
+          cache-key-prefix: "turbo-lean-tlpack"
+
+      - name: Check FFI allowlist sync & C11 leaf shim LOC / warning hygiene
+        run: |
+          export PATH="$HOME/.elan/bin:$PATH"
+          python3 scripts/gen_turbo_lean_ffi.py --check
+          LEAN_INC="$(cd lean && lean --print-prefix)/include"
+          CFLAGS="$(pkg-config --cflags freetype2 harfbuzz fontconfig wayland-client xkbcommon)"
+          for f in c/lean_ui_wayland.c c/lean_ui_vulkan.c c/lean_ui_vk_bridge.c c/lean_ui_text.c; do
+            LOC="$(wc -l < "$f" | tr -d ' ')"
+            echo "$f: ${LOC} LOC"
+            if [ "$LOC" -gt 220 ]; then
+              echo "ERROR: $f exceeds 220 LOC cap ($LOC)" >&2
+              exit 1
+            fi
+            EXTRA=""
+            if [ "$f" = "c/lean_ui_vulkan.c" ]; then
+              EXTRA="-ffp-contract=off"
+            fi
+            cc -std=gnu11 -O2 -Wall -Wextra -Werror $EXTRA -fPIC -I"$LEAN_INC" -Ic $CFLAGS -c "$f" -o "${{ runner.temp }}/$(basename "${f%.c}.o")"
+          done
+
+      - name: Build LeanUI, LeanUISpec & LeanUIRuntime via turbo-lean
+        run: |
+          export PATH="$HOME/.elan/bin:$PATH"
+          mkdir -p "$TURBO_LEAN_HOME"
+          sudo prlimit --pid=$$ --nofile=131072:131072 || true
+          ulimit -n 131072 || ulimit -n "$(ulimit -Hn)"
+          turbo-lean --no-daemon --no-telemetry --max-memory-mb 6144 build LeanUI LeanUISpec LeanUIRuntime --project-dir lean
+
+      - name: Audit LeanUI formal specification shards via turbo-lean
+        run: |
+          export PATH="$HOME/.elan/bin:$PATH"
+          python3 - <<'PY'
+          import glob, json, subprocess, sys
+          files = sorted(glob.glob("lean/LeanUI/Spec/*.lean"))
+          assert files, "No spec files found under lean/LeanUI/Spec/"
+          total = 0
+          for f in files:
+              out = subprocess.check_output(
+                  ["turbo-lean", "--json", "audit-spec", "--require-nonempty", f],
+                  text=True,
+              )
+              d = json.loads(out)
+              assert d["ok"], f"{f}: ok=False: {d}"
+              assert d["vacuous_specs"] == 0, f"{f}: vacuous_specs={d['vacuous_specs']}"
+              assert d["trivial_specs"] == 0, f"{f}: trivial_specs={d['trivial_specs']}"
+              assert d["tight_specs"] == d["total_specs_audited"] and d["tight_specs"] > 0, f"{f}: {d}"
+              assert not d.get("warnings"), f"{f}: warnings={d.get('warnings')}"
+              total += d["tight_specs"]
+              print(f"{f}: {d['tight_specs']}/{d['total_specs_audited']} non_vacuous_and_tight")
+          print(f"[lean-ui] ALL {len(files)} spec shards passed ({total}/{total} tight specs, 0 vacuous, 0 trivial)")
+          PY
+
+      - name: Prune turbo-lean CAS before cache save
+        if: ${{ success() && steps.cache-trust.outputs.trusted_cache_write == 'true' }}
+        run: |
+          if command -v turbo-lean >/dev/null 2>&1 && [ -d "$TURBO_LEAN_HOME" ]; then
+            turbo-lean --json gc --max-reclaimable-bytes 2147483648 || true
+          fi
+
+      - name: Save elan & Lean build artifacts cache
+        if: ${{ success() && steps.cache-trust.outputs.trusted_cache_write == 'true' && steps.cache-lean.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.elan
+            lean/.lake/build
+          key: lean-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean/lean-toolchain') }}-${{ hashFiles('lean/lakefile.lean', 'lean/turbo-lean.toml', 'lean/**/*.lean', 'c/*.h', 'c/*.c') }}
+
+      - name: Save turbo-lean CAS cache (TURBO_LEAN_HOME)
+        if: ${{ success() && steps.cache-trust.outputs.trusted_cache_write == 'true' && steps.cache-cas.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.TURBO_LEAN_HOME }}
+          key: turbo-lean-home-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean/lean-toolchain') }}-${{ hashFiles('lean/lakefile.lean', 'lean/turbo-lean.toml', 'lean/**/*.lean', 'c/*.h', 'c/*.c') }}
