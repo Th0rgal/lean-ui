@@ -161,12 +161,15 @@ jobs:
             fi
           fi
 
-      - name: Check FFI allowlist sync & C11 leaf shim LOC / warning hygiene
+      - name: Check FFI allowlist sync, C11 leaf shim LOC / warning hygiene & prebuild liblean_ui_c.a
         run: |
+          set -euo pipefail
           export PATH="$HOME/.elan/bin:$PATH"
           python3 scripts/gen_turbo_lean_ffi.py --check
           LEAN_INC="$(cd lean && lean --print-prefix)/include"
           CFLAGS="$(pkg-config --cflags freetype2 harfbuzz fontconfig wayland-client xkbcommon)"
+          mkdir -p lean/.lake/build/c lean/.lake/build/lib
+          OBJS=()
           for f in c/lean_ui_wayland.c c/lean_ui_vulkan.c c/lean_ui_vk_bridge.c c/lean_ui_text.c; do
             LOC="$(wc -l < "$f" | tr -d ' ')"
             echo "$f: ${LOC} LOC"
@@ -178,8 +181,11 @@ jobs:
             if [ "$f" = "c/lean_ui_vulkan.c" ]; then
               EXTRA="-ffp-contract=off"
             fi
-            cc -std=gnu11 -O2 -Wall -Wextra -Werror $EXTRA -fPIC -I"$LEAN_INC" -Ic $CFLAGS -c "$f" -o "${{ runner.temp }}/$(basename "${f%.c}.o")"
+            OBJ="lean/.lake/build/c/$(basename "${f%.c}.o")"
+            cc -std=gnu11 -O2 -Wall -Wextra -Werror $EXTRA -fPIC -I"$LEAN_INC" -Ic $CFLAGS -c "$f" -o "$OBJ"
+            OBJS+=("$OBJ")
           done
+          ar rcs lean/.lake/build/lib/liblean_ui_c.a "${OBJS[@]}"
 
       - name: Build LeanUI, LeanUISpec & LeanUIRuntime via turbo-lean
         env:
