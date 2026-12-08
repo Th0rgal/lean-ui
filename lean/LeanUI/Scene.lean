@@ -681,20 +681,35 @@ def nodeInkOverhangY (scale120 : Nat) (style : BoxStyle) (payload : WidgetPayloa
 
 /-- True when neither `box` nor any descendant can paint or hit-test inside the vertical span
 of `clipDev`: every prim they emit would be scissored away by an ancestor clip. -/
-partial def subtreeOutsideClipY (scale120 : Nat) (clipDev : Rect) : WidgetNode → ComputedBox → Bool
+def subtreeOutsideClipY (scale120 : Nat) (clipDev : Rect) : WidgetNode → ComputedBox → Bool
   | .mk _ _ _ style payload children, box =>
     let m := nodeInkOverhangY scale120 style payload
     let r := box.rectDev
     (r.y + r.h + m ≤ clipDev.y || r.y - m ≥ clipDev.y + clipDev.h) &&
-      (children.zip box.children).all fun (w, b) => subtreeOutsideClipY scale120 clipDev w b
+      subtreeOutsideClipYChildren scale120 clipDev children box.children
+where
+  subtreeOutsideClipYChildren (scale120 : Nat) (clipDev : Rect) :
+      List WidgetNode → List ComputedBox → Bool
+    | [], _ => true
+    | _, [] => true
+    | w :: ws, b :: bs =>
+      subtreeOutsideClipY scale120 clipDev w b &&
+        subtreeOutsideClipYChildren scale120 clipDev ws bs
 
 /-- Tab order of a subtree, identical to what lowering it would produce. -/
-partial def subtreeFocusOrder (focusState : FocusState) : WidgetNode → ComputedBox → List WidgetId
+def subtreeFocusOrder (focusState : FocusState) : WidgetNode → ComputedBox → List WidgetId
   | .mk id focusable _ _ _ children, box =>
     let self := match id with
       | some wid => if focusable && focusState.admits wid then [wid] else []
       | none => []
-    self ++ (children.zip box.children).flatMap fun (w, b) => subtreeFocusOrder focusState w b
+    self ++ subtreeFocusOrderChildren focusState children box.children
+where
+  subtreeFocusOrderChildren (focusState : FocusState) :
+      List WidgetNode → List ComputedBox → List WidgetId
+    | [], _ => []
+    | _, [] => []
+    | w :: ws, b :: bs =>
+      subtreeFocusOrder focusState w b ++ subtreeFocusOrderChildren focusState ws bs
 
 /-- Lower a widget node and its paired `ComputedBox` into balanced `Prim` list, focusable tab order, and hit regions. -/
 def lowerWidgetPair (scale120 : Nat) (focusState : FocusState) (theme : Theme)
