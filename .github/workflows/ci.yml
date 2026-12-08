@@ -331,7 +331,7 @@ jobs:
             (cd lean && lake build lean-ui-selftest) || true
             RSP="lean/.lake/build/bin/lean-ui-selftest.rsp"
             if [ ! -x lean/.lake/build/bin/lean-ui-selftest ] && [ -n "$MULTIARCH" ] && [ -f "$RSP" ]; then
-              cc -o lean/.lake/build/bin/lean-ui-selftest \
+              cc -B/usr/bin -o lean/.lake/build/bin/lean-ui-selftest \
                 -L"/usr/lib/$MULTIARCH" -Wl,-rpath,"/usr/lib/$MULTIARCH" \
                 "@$RSP"
             fi
@@ -594,7 +594,7 @@ jobs:
             (cd lean && lake build orb-desktop-demo) || true
             RSP="lean/.lake/build/bin/orb-desktop-demo.rsp"
             if [ ! -x lean/.lake/build/bin/orb-desktop-demo ] && [ -n "$MULTIARCH" ] && [ -f "$RSP" ]; then
-              cc -o lean/.lake/build/bin/orb-desktop-demo \
+              cc -B/usr/bin -o lean/.lake/build/bin/orb-desktop-demo \
                 -L"/usr/lib/$MULTIARCH" -Wl,-rpath,"/usr/lib/$MULTIARCH" \
                 "@$RSP"
             fi
