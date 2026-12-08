@@ -7,19 +7,19 @@ package «lean-ui» where
 
 @[default_target]
 lean_lib «LeanUI» where
-  roots := #[`LeanUI, `LeanUI.V2Defs, `LeanUI.Swapchain, `OrbDesktop.State, `OrbDesktop.Chrome, `OrbDesktop.Screens]
+  roots := #[`LeanUI, `LeanUI.V2Defs, `LeanUI.Swapchain, `LeanUI.Kit, `OrbDesktop.State, `OrbDesktop.Chrome, `OrbDesktop.Screens]
   leanOptions := #[⟨`warningAsError, true⟩]
   precompileModules := false
 
 /-- Proof shards. Built separately so an open `sorry` never blocks the runtime library. -/
 lean_lib «LeanUISpec» where
-  roots := #[`LeanUI.Spec.LayoutSpec, `LeanUI.Spec.DamageSpec, `LeanUI.Spec.SceneDamageSpec, `LeanUI.Spec.FocusSpec, `LeanUI.Spec.AtlasSpec, `LeanUI.Spec.SwapchainSpec, `LeanUI.Spec.MutantSuite, `LeanUI.Spec.EngineV2Spec, `LeanUI.Spec.WidgetKitSpec, `LeanUI.Spec.MutantSuiteV2]
+  roots := #[`LeanUI.Spec.LayoutSpec, `LeanUI.Spec.DamageSpec, `LeanUI.Spec.SceneDamageSpec, `LeanUI.Spec.FocusSpec, `LeanUI.Spec.AtlasSpec, `LeanUI.Spec.SwapchainSpec, `LeanUI.Spec.MutantSuite, `LeanUI.Spec.EngineV2Spec, `LeanUI.Spec.WidgetKitSpec, `LeanUI.Spec.SelectionSpec, `LeanUI.Spec.MutantSuiteV2]
   leanOptions := #[⟨`warningAsError, true⟩]
   precompileModules := false
 
 /-- Native Wayland + Vulkan + HarfBuzz/FreeType runtime library (links against `c/lean_ui_*.o`). -/
 lean_lib «LeanUIRuntime» where
-  roots := #[`LeanUI.FFI, `LeanUI.Wayland, `LeanUI.Text, `LeanUI.Shaders, `LeanUI.VulkanStructs, `LeanUI.VulkanDevice, `LeanUI.VulkanSwapchain, `LeanUI.VulkanPipeline, `LeanUI.Vulkan, `LeanUI.Runtime, `LeanUI.Canary, `LeanUI.SelfTest, `OrbDesktop.Main]
+  roots := #[`LeanUI.FFI, `LeanUI.Json, `LeanUI.WebView, `LeanUI.Wayland, `LeanUI.Text, `LeanUI.Shaders, `LeanUI.VulkanStructs, `LeanUI.VulkanDevice, `LeanUI.VulkanSwapchain, `LeanUI.VulkanPipeline, `LeanUI.Vulkan, `LeanUI.Runtime, `LeanUI.Canary, `LeanUI.SelfTest, `LeanUI.Kit.Shaper, `LeanUI.Kit.TokensMain, `LeanUI.Kit.GoldenDemo, `OrbDesktop.Main]
   leanOptions := #[⟨`warningAsError, true⟩]
   precompileModules := false
 
@@ -43,7 +43,10 @@ extern_lib liblean_ui_c pkg := do
   -- The CPU rasterizer helpers must round exactly like the shader: no fused multiply-add.
   let vkO ← buildO (pkg.buildDir / "c" / "lean_ui_vulkan.o") (← inputTextFile <| cDir / "lean_ui_vulkan.c") baseInc #["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-ffp-contract=off", "-fPIC"] cc
   let vkBridgeO ← buildO (pkg.buildDir / "c" / "lean_ui_vk_bridge.o") (← inputTextFile <| cDir / "lean_ui_vk_bridge.c") baseInc cFlags cc
-  buildStaticLib (pkg.staticLibDir / nameToStaticLib "lean_ui_c") #[wlO, txO, vkO, vkBridgeO]
+  let wvO ← buildO (pkg.buildDir / "c" / "lean_ui_webview.o") (← inputTextFile <| cDir / "lean_ui_webview.c") baseInc cFlags cc
+  let wvIpcO ← buildO (pkg.buildDir / "c" / "lean_ui_webview_ipc.o") (← inputTextFile <| cDir / "lean_ui_webview_ipc.c") baseInc cFlags cc
+  let wvSpawnO ← buildO (pkg.buildDir / "c" / "lean_ui_webview_spawn.o") (← inputTextFile <| cDir / "lean_ui_webview_spawn.c") baseInc cFlags cc
+  buildStaticLib (pkg.staticLibDir / nameToStaticLib "lean_ui_c") #[wlO, txO, vkO, vkBridgeO, wvO, wvIpcO, wvSpawnO]
 
 /-- Reference shell: `--headless-golden(-all)` PNG runner and `--bench`. -/
 lean_exe «orb-desktop-demo» where
@@ -54,4 +57,14 @@ lean_exe «orb-desktop-demo» where
 DMA-BUF import (exit code 0 = pass). -/
 lean_exe «lean-ui-selftest» where
   root := `LeanUI.SelfTest
+  supportInterpreter := false
+
+/-- Deterministic `tokens.json` exporter for `LeanUI.Kit.Theme` (`Operational`, `Editorial`, `Darkroom`). -/
+lean_exe «leanui-tokens» where
+  root := `LeanUI.Kit.TokensMain
+  supportInterpreter := false
+
+/-- Headless Dark & Light PNG verification suite for `LeanUI.Kit` components. -/
+lean_exe «leanui-kit-goldens» where
+  root := `LeanUI.Kit.GoldenDemo
   supportInterpreter := false

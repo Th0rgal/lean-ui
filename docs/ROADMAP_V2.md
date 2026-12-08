@@ -148,6 +148,22 @@ unless noted. Gate: `lake build LeanUI LeanUISpec` with 0 warnings, 0 `sorryAx`,
   - **Unchecked:** Wayland `zwp-text-input-v3` delivery, font rasterization, palette contents. Multi-byte IME deletes (`delBefore`/`delAfter > 0`) are not covered.
   - **Outside scope:** switching theme at runtime and lavapipe parity.
 
+### Spec Card: LeanUI.Kit Multi-Select — `LeanUI.Kit.SelectionSpec` (`Spec/SelectionSpec.lean`, `Kit/Selection.lean`)
+- **Intent & violation harm:** 1D sidebar trees and 2D photo/camera grids share one pure multi-selection reducer. A bug here drops bulk-selected items on right-click, loses the Shift-click pivot row across consecutive range clicks, leaves deleted items selected, dims copied items as if cut, or steps out of bounds in a 2D grid.
+- **Requirement mapping:**
+  - `R1 plain click exclusivity` -> `plainClick_singleton` (`SelectionSpec.lean:17`)
+  - `R2 Cmd/Ctrl-click toggle membership & involution` -> `toggleClick_mem_iff`, `toggleClick_twice_mem` (`:23,36`)
+  - `R3 Shift-click contiguous range & anchor stability` -> `mem_contiguousSlice_subset`, `contiguousSlice_endpoints`, `contiguousSlice_index_iff`, `shiftClick_preserves_valid_anchor`, `shiftClick_includes_both` (`:46,72,90,115,122`)
+  - `R4 right-click inside preservation vs outside auto-clear` -> `contextClick_inside_preserves`, `contextClick_outside_clears` (`:135,141`)
+  - `R5 Cut vs Copy dimming, Escape reset & visibility pruning` -> `markCut_isCut_iff`, `markCopy_never_dims`, `escapeReset_clears_and_collapses`, `pruneToVisible_sound` (`:148,153,158,166`)
+  - `R6 2D grid navigation bounds` -> `gridStep2D_zero`, `gridStep2D_in_bounds` (`:173,177`)
+- **Reachable positive trace:** `[10, 20, 30]` selected via plain-click `10` + Shift-click `30`, then right-click `20` preserves `[10, 20, 30]` (`contextClickAlwaysClear_drops_multi_negWitness`).
+- **Epistemic boundary:**
+  - **Proved:** R1–R6 against the shipped polymorphic `LeanUI.Kit.SelectionState` and `gridStep2D`.
+  - **Counterexample / mutant-refuted:** right-click always-clear (`contextClickAlwaysClear_drops_multi_negWitness`) and anchor-overwriting Shift-click (`shiftClickOverwriteAnchor_loses_pivot_negWitness`) in `MutantSuiteV2`.
+  - **Unchecked:** Wayland modifier bit translation (`Wayland.lean`).
+  - **Outside scope:** persistence of selection across process restarts.
+
 ### Spec Card: mutants — `LeanUI.V2.Mutant` (`Spec/MutantSuiteV2.lean`)
 - **Intent & violation harm:** Each mutant is a plausible wrong implementation. Each `_negWitness` shows both sides on one concrete input: the reference keeps the contract and the mutant breaks it.
 - **Requirement mapping:**

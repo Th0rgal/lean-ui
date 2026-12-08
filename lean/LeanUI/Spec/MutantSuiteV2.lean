@@ -1,5 +1,6 @@
 import LeanUI.V2Defs
 import LeanUI.Widgets.Composer
+import LeanUI.Kit.Selection
 /-!
 # MutantSuiteV2 — two-sided negative witnesses for the v2 contracts
 
@@ -87,6 +88,34 @@ theorem undo_single_keeps :
     let buf : ComposerBuffer := { text := "ab", cursorOffset := 1 }
     let edited := buf.applyImeBatch 0 0 "Z" ""
     edited.undo.text = "ab" ∧ edited.undo.cursorOffset = 1 ∧ edited.undo.imePreeditText = "" := by
+  decide
+
+/-- Mutant: right-click always clears multi-selection even when clicking inside the active selection,
+breaking bulk context actions (Favorite, Move, Trash). -/
+def contextClickAlwaysClear (st : LeanUI.Kit.SelectionState Nat) (id : Nat) :
+    LeanUI.Kit.SelectionState Nat :=
+  st.plainClick id
+
+theorem contextClickAlwaysClear_drops_multi_negWitness :
+    let st : LeanUI.Kit.SelectionState Nat :=
+      (({} : LeanUI.Kit.SelectionState Nat).plainClick 10).shiftClick [10, 20, 30] 30
+    (st.contextClick 20).selected = [10, 20, 30] ∧
+      (contextClickAlwaysClear st 20).selected = [20] ∧
+      (contextClickAlwaysClear st 20).selected ≠ (st.contextClick 20).selected := by
+  decide
+
+/-- Mutant: Shift-click overwrites `anchor` with the newly clicked `id`, so a second Shift-click
+loses the original pivot row. -/
+def shiftClickOverwriteAnchor (st : LeanUI.Kit.SelectionState Nat) (order : List Nat) (id : Nat) :
+    LeanUI.Kit.SelectionState Nat :=
+  { (st.shiftClick order id) with anchor := some id }
+
+theorem shiftClickOverwriteAnchor_loses_pivot_negWitness :
+    let order := [1, 2, 3, 4]
+    let s0 := ({} : LeanUI.Kit.SelectionState Nat).plainClick 2
+    let good := (s0.shiftClick order 4).shiftClick order 1
+    let bad := (shiftClickOverwriteAnchor s0 order 4).shiftClick order 1
+    good.selected = [1, 2] ∧ bad.selected = [1, 2, 3, 4] ∧ good.selected ≠ bad.selected := by
   decide
 
 end LeanUI.V2.Mutant

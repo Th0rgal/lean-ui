@@ -332,40 +332,41 @@ structure Theme where
   focusChrome : LeanUI.V2.FocusChrome := LeanUI.V2.quietFocusChrome
   deriving DecidableEq, Repr, Inhabited
 
-/-- Obsidian app-chrome palette (`0xRRGGBBAA`). `bg` `#141414`, `surface` `#181818`,
-`surfaceHover` `#1E1E1E`, `1px` border `#262626`. State accents only. -/
+/-- Orb Dark palette (`0xRRGGBBAA`): the dark design tokens of `orb/src/styles.css`, with the
+translucent sidebar and main surfaces composited over the dark canvas. Checked by
+`scripts/test_leanui_tokens.py`. -/
 def orbDarkPalette : Palette := {
   canvas          := 0x141414FF
-  surface         := 0x181818FF
-  elevatedSurface := 0x1E1E1EFF
-  sidebar         := 0x181818FF
+  surface         := 0x1C1C1CFF
+  elevatedSurface := 0x212121FF
+  sidebar         := 0x121313FF
   header          := 0x141414FF
-  border          := 0x262626FF
-  borderSubtle    := 0x262626FF
-  focusRing       := 0x86AEE4FF
-  textPrimary     := 0xF4F4F5FF
-  textSecondary   := 0x8E8E93FF
-  textMuted       := 0x636366FF
+  border          := 0x2F2F2FFF
+  borderSubtle    := 0x2C2C2CFF
+  focusRing       := 0x5B5B5BFF
+  textPrimary     := 0xD8D8D7FF
+  textSecondary   := 0xB1B1B1FF
+  textMuted       := 0x8A8A8AFF
   accent          := 0x86AEE4FF
   accentMuted     := 0x86AEE433
-  codeBg          := 0x1E1E1EFF
-  diffAddBg       := 0x199E7021
-  diffAddText     := 0x199E70FF
-  diffDelBg       := 0xE05D5D21
-  diffDelText     := 0xE05D5DFF
-  diffHunkBg      := 0x26262659
-  diffHunkText    := 0xF4F4F5FF
-  danger          := 0xE05D5DFF
-  warning         := 0xC98500FF
-  success         := 0x199E70FF
+  codeBg          := 0x282828FF
+  diffAddBg       := 0x2DA44E21
+  diffAddText     := 0x2DA44EFF
+  diffDelBg       := 0xEF7F8B21
+  diffDelText     := 0xEF7F8BFF
+  diffHunkBg      := 0x2F2F2F59
+  diffHunkText    := 0xD8D8D7FF
+  danger          := 0xEF7F8BFF
+  warning         := 0xD9B23AFF
+  success         := 0x80B28DFF
   shadowColor     := 0x0000007F
-  rowActive       := 0x1E1E1EFF
-  textStrong      := 0xF4F4F5FF
-  textFaint       := 0x636366FF
-  borderStrong    := 0x262626FF
-  plusBg          := 0x1E1E1EFF
-  sendBg          := 0xF4F4F5FF
-  sendFg          := 0x141414FF
+  rowActive       := 0x202121FF
+  textStrong      := 0xE6E6E5FF
+  textFaint       := 0x5C5C5CFF
+  borderStrong    := 0x3A3A3AFF
+  plusBg          := 0x2C2C2CFF
+  sendBg          := 0xD8D8D7FF
+  sendFg          := 0x191919FF
 }
 
 /-- Desktop Obsidian: canvas `#1C1C1E`, surface `#161618`, hover `#2C2C2E`. -/
@@ -384,39 +385,38 @@ def obsidianDesktopPalette : Palette := {
 /-- Alias of the operational Obsidian (dark) app palette. -/
 def obsidianPalette : Palette := orbDarkPalette
 
-/-- Alabaster app-chrome palette (`0xRRGGBBAA`). `bg` `#F5F6F8`, `surface` `#FFFFFF`,
-`surfaceHover` `#ECEEF2`, `1px` border `#DCE0E6`. State accents only. -/
+/-- Orb Light palette (`0xRRGGBBAA`): the light design tokens of `orb/src/styles.css`. -/
 def orbLightPalette : Palette := {
-  canvas          := 0xF5F6F8FF
-  surface         := 0xFFFFFFFF
-  elevatedSurface := 0xECEEF2FF
-  sidebar         := 0xFFFFFFFF
-  header          := 0xF5F6F8FF
-  border          := 0xDCE0E6FF
-  borderSubtle    := 0xDCE0E6FF
-  focusRing       := 0x2D6FD1FF
-  textPrimary     := 0x111318FF
-  textSecondary   := 0x5A6070FF
-  textMuted       := 0x8890A0FF
-  accent          := 0x2D6FD1FF
-  accentMuted     := 0x2D6FD126
-  codeBg          := 0xECEEF2FF
-  diffAddBg       := 0x10855B21
-  diffAddText     := 0x10855BFF
-  diffDelBg       := 0xCC3B3B21
-  diffDelText     := 0xCC3B3BFF
-  diffHunkBg      := 0xDCE0E659
-  diffHunkText    := 0x111318FF
-  danger          := 0xCC3B3BFF
-  warning         := 0xB37400FF
-  success         := 0x10855BFF
-  shadowColor     := 0x1113182D
-  rowActive       := 0xECEEF2FF
-  textStrong      := 0x111318FF
-  textFaint       := 0x8890A0FF
-  borderStrong    := 0xDCE0E6FF
-  plusBg          := 0xECEEF2FF
-  sendBg          := 0x111318FF
+  canvas          := 0xFFFFFFFF
+  surface         := 0xF6F5F2FF
+  elevatedSurface := 0xF1F0EDFF
+  sidebar         := 0xF7F7F6FF
+  header          := 0xFFFFFFFF
+  border          := 0xE0DFD9FF
+  borderSubtle    := 0xE8E7E2FF
+  focusRing       := 0xABABA6FF
+  textPrimary     := 0x242423FF
+  textSecondary   := 0x535250FF
+  textMuted       := 0x7B7A76FF
+  accent          := 0x2F6BD8FF
+  accentMuted     := 0x2F6BD826
+  codeBg          := 0xEAE9E5FF
+  diffAddBg       := 0x2DA44E21
+  diffAddText     := 0x2DA44EFF
+  diffDelBg       := 0xC0283A21
+  diffDelText     := 0xC0283AFF
+  diffHunkBg      := 0xE0DFD959
+  diffHunkText    := 0x242423FF
+  danger          := 0xC0283AFF
+  warning         := 0x876A0AFF
+  success         := 0x1E7A45FF
+  shadowColor     := 0x1E1E1C2D
+  rowActive       := 0xE9E9E8FF
+  textStrong      := 0x101010FF
+  textFaint       := 0xA9A8A2FF
+  borderStrong    := 0xD4D3CDFF
+  plusBg          := 0xE8E7E3FF
+  sendBg          := 0x242423FF
   sendFg          := 0xFFFFFFFF
 }
 
@@ -511,14 +511,14 @@ def warmCharcoalEditorial : Theme := {
 }
 
 /-- The live Wayland shell uses the same Linux surface alphas as the WebKit/hybrid client
-(`orb/src/styles.css` `[data-platform="linux"]`): frosted sidebar (`78%` dark / `72%` light)
+(`orb/src/styles.css` `[data-platform="linux"]`): frosted sidebar (`78%` `0xC7` dark / `86%` `0xDB` light)
 over Hyprland Kawase blur with vibrancy, and a solid `100%` opaque main surface (`canvas`/`header`).
 Headless golden renders keep the opaque parity palette; the runtime applies this theme only
 for a real compositor window. -/
 def withWindowEffects (t : Theme) : Theme :=
   let mainAlpha : UInt32 := 255
-  let sidebarAlpha : UInt32 := if t.isDark then 199 else 184
-  -- The opaque light sidebar is `--bg-sidebar` (`#f6f6f4`) already composited at 72% over white;
+  let sidebarAlpha : UInt32 := if t.isDark then 199 else 219
+  -- The opaque light sidebar is `--bg-sidebar` (`#f6f6f4`) already composited over white;
   -- the frosted one starts from the raw token, or the tint would be applied twice.
   let sidebarTint : Color := if t.isDark then t.palette.sidebar else 0xF6F6F4FF
   { t with palette :=

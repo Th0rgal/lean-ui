@@ -1,5 +1,7 @@
 import LeanUI.Defs
 import LeanUI.FFI
+import LeanUI.Json
+import LeanUI.WebView
 import LeanUI.Text
 import LeanUI.Vulkan
 /-!
@@ -210,7 +212,10 @@ def imageTextureSelfTest : IO Unit := do
             let assertImport := rb0.dev.deviceType == Vk.VK_PHYSICAL_DEVICE_TYPE_CPU ||
               (← IO.getEnv "LEANUI_REQUIRE_DMABUF") == some "1"
             let wantImported := label == "AB24" || label == "XB24" || label == "AB24 again"
-            if assertImport || !wantImported then
+            let mustReject := modifier != 0
+            -- Mesa 26.3+ lavapipe accepts 4-byte-aligned linear pitches (268) via zero-copy
+            -- DMA-BUF import, whereas older Mesa rejects them and falls back to CPU upload.
+            if (assertImport && wantImported) || mustReject then
               check (rb'.pipe.imageImported == wantImported)
                 s!"DMA-BUF {label}: imported {rb'.pipe.imageImported}, expected {wantImported}"
             match res with
@@ -252,6 +257,8 @@ def main : IO UInt32 := do
     let other ← LeanUI.FFI.fdSameFile a b
     for fd in [a, b, a2] do LeanUI.FFI.fdClose fd
     unless same && !other do throw (IO.userError s!"fdSameFile: dup {same}, other buffer {other}")
+    LeanUI.jsonSelfTest
+    LeanUI.WebView.selfTest
     LeanUI.SelfTest.imageTextureSelfTest
     IO.println "lean-ui self-test: ok"
     return 0

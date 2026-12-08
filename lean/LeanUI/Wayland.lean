@@ -255,6 +255,7 @@ def tagDataOffer : UInt64 := 12
 def tagFrameCallback : UInt64 := 13
 def tagShmBufferA : UInt64 := 14
 def tagShmBufferB : UInt64 := 15
+def tagPointerHold : UInt64 := 16
 
 /-- Registered core + extension `wl_interface*` pointers for a Wayland session. -/
 structure ProtocolInterfaces where
@@ -279,6 +280,8 @@ structure ProtocolInterfaces where
   wpViewport : USize := 0
   zwpTextInputManager : USize := 0
   zwpTextInput : USize := 0
+  zwpPointerGestures : USize := 0
+  zwpPointerGestureHold : USize := 0
   deriving Repr, Inhabited
 
 /-- Build extension `wl_interface*` descriptors (`xdg-shell`, `wp-fractional-scale-v1`,
@@ -321,7 +324,12 @@ def initProtocolInterfaces (loadCore : Bool := true) : IO ProtocolInterfaces := 
       { name := "destroy", signature := "" },
       { name := "set_parent", signature := "?o", types := #[0] },
       { name := "set_title", signature := "s" },
-      { name := "set_app_id", signature := "s" }
+      { name := "set_app_id", signature := "s" },
+      { name := "show_window_menu", signature := "ouii", types := #[0, 0, 0, 0] },
+      { name := "move", signature := "ou", types := #[0, 0] },
+      { name := "resize", signature := "ouu", types := #[0, 0, 0] },
+      { name := "set_max_size", signature := "ii" },
+      { name := "set_min_size", signature := "ii" }
     ]
     events := #[
       { name := "configure", signature := "iia" },
@@ -426,11 +434,32 @@ def initProtocolInterfaces (loadCore : Bool := true) : IO ProtocolInterfaces := 
     ]
     events := #[]
   }
+  let zwpPointerGestureHold ← makeInterface {
+    name := "zwp_pointer_gesture_hold_v1"
+    version := 3
+    methods := #[{ name := "destroy", signature := "3" }]
+    events := #[
+      { name := "begin", signature := "3uuou", types := #[0, 0, wlSurface, 0] },
+      { name := "end", signature := "3uui" }
+    ]
+  }
+  let zwpPointerGestures ← makeInterface {
+    name := "zwp_pointer_gestures_v1"
+    version := 3
+    methods := #[
+      { name := "get_swipe_gesture", signature := "no", types := #[0, wlPointer] },
+      { name := "get_pinch_gesture", signature := "no", types := #[0, wlPointer] },
+      { name := "release", signature := "2" },
+      { name := "get_hold_gesture", signature := "3no", types := #[zwpPointerGestureHold, wlPointer] }
+    ]
+    events := #[]
+  }
   return {
     wlRegistry, wlCompositor, wlSurface, wlShm, wlSeat, wlPointer, wlKeyboard, wlCallback,
     wlShmPool, wlBuffer, wpCursorShapeManager, wpCursorShapeDevice,
     xdgWmBase, xdgSurface, xdgToplevel, wpFractionalScaleManager, wpFractionalScale,
-    wpViewporter, wpViewport, zwpTextInputManager, zwpTextInput
+    wpViewporter, wpViewport, zwpTextInputManager, zwpTextInput,
+    zwpPointerGestures, zwpPointerGestureHold
   }
 
 /-- Decoded XKB key translation packet from `FFI.xkbKey` (`13 + utf8_len` bytes). -/
@@ -441,6 +470,63 @@ structure XkbKeyPacket where
   composeStatus : UInt8
   utf8 : String
   deriving Repr, Inhabited
+
+/-- Underlined preedit preview string displayed while an XKB dead-key / Compose sequence is active. -/
+def deadKeyPreview (sym : UInt32) : String :=
+  match sym with
+  | 0xfe50 => "`"
+  | 0xfe51 => "'"
+  | 0xfe52 => "^"
+  | 0xfe53 => "~"
+  | 0xfe54 => "¯"
+  | 0xfe55 => "˘"
+  | 0xfe56 => "˙"
+  | 0xfe57 => "\""
+  | 0xfe58 => "˚"
+  | 0xfe59 => "˝"
+  | 0xfe5a => "ˇ"
+  | 0xfe5b => "¸"
+  | 0xfe5c => "˛"
+  | 0xfe63 => "/"
+  | 0xfe6f => "¤"
+  | 0xff20 => "·"
+  | _ => "'"
+
+/-- Compose a dead-key keysym (`0xfe50..0xfe8f`) with the following printable text when the host
+environment lacks a system XKB `Compose` table (`composeStatus == 0`), matching standard `us(intl)`
+and macOS `U.S. International - PC` unambiguous fallback pairs. -/
+def composeDeadKeyFallback (deadSym : UInt32) (nextSym : UInt32) (nextUtf8 : String) : Option String :=
+  if nextSym == 0xff08 || nextSym == 0xff1b then none
+  else
+    let base := deadKeyPreview deadSym
+    if nextSym == 0x20 || nextUtf8 == " " then some base
+    else if (0xfe50 ≤ nextSym && nextSym ≤ 0xfe8f) || nextSym == 0xff20 then
+      some (base ++ deadKeyPreview nextSym)
+    else if nextUtf8.isEmpty then none
+    else
+      let accented? : Option String := match deadSym, nextUtf8 with
+        | 0xfe51, "a" => some "á" | 0xfe51, "e" => some "é" | 0xfe51, "i" => some "í"
+        | 0xfe51, "o" => some "ó" | 0xfe51, "u" => some "ú" | 0xfe51, "y" => some "ý"
+        | 0xfe51, "c" => some "ç"
+        | 0xfe51, "A" => some "Á" | 0xfe51, "E" => some "É" | 0xfe51, "I" => some "Í"
+        | 0xfe51, "O" => some "Ó" | 0xfe51, "U" => some "Ú" | 0xfe51, "Y" => some "Ý"
+        | 0xfe51, "C" => some "Ç"
+        | 0xfe50, "a" => some "à" | 0xfe50, "e" => some "è" | 0xfe50, "i" => some "ì"
+        | 0xfe50, "o" => some "ò" | 0xfe50, "u" => some "ù"
+        | 0xfe50, "A" => some "À" | 0xfe50, "E" => some "È" | 0xfe50, "I" => some "Ì"
+        | 0xfe50, "O" => some "Ò" | 0xfe50, "U" => some "Ù"
+        | 0xfe52, "a" => some "â" | 0xfe52, "e" => some "ê" | 0xfe52, "i" => some "î"
+        | 0xfe52, "o" => some "ô" | 0xfe52, "u" => some "û"
+        | 0xfe52, "A" => some "Â" | 0xfe52, "E" => some "Ê" | 0xfe52, "I" => some "Î"
+        | 0xfe52, "O" => some "Ô" | 0xfe52, "U" => some "Û"
+        | 0xfe57, "a" => some "ä" | 0xfe57, "e" => some "ë" | 0xfe57, "i" => some "ï"
+        | 0xfe57, "o" => some "ö" | 0xfe57, "u" => some "ü" | 0xfe57, "y" => some "ÿ"
+        | 0xfe57, "A" => some "Ä" | 0xfe57, "E" => some "Ë" | 0xfe57, "I" => some "Ï"
+        | 0xfe57, "O" => some "Ö" | 0xfe57, "U" => some "Ü" | 0xfe57, "Y" => some "Ÿ"
+        | 0xfe53, "a" => some "ã" | 0xfe53, "n" => some "ñ" | 0xfe53, "o" => some "õ"
+        | 0xfe53, "A" => some "Ã" | 0xfe53, "N" => some "Ñ" | 0xfe53, "O" => some "Õ"
+        | _, _ => none
+      some (accented?.getD (base ++ nextUtf8))
 
 /-- Decode the byte array returned by `FFI.xkbKey`. -/
 def decodeXkbKeyPacket (b : ByteArray) : XkbKeyPacket :=
@@ -494,10 +580,15 @@ structure WindowHandles where
   shmGlobal : USize := 0
   cursorManager : USize := 0
   cursorDevice : USize := 0
+  pointerGestures : USize := 0
+  pointerGesturesVersion : UInt32 := 0
+  pointerHold : USize := 0
   seatVersion : UInt32 := 1
   pointer : USize := 0
   keyboard : USize := 0
   textInput : USize := 0
+  seat : USize := 0
+  toplevel : USize := 0
   fnFlush : USize := 0
   fnDispatch : USize := 0
   fnMmap : USize := 0
@@ -506,6 +597,15 @@ structure WindowHandles where
   fnDisconnect : USize := 0
   fnProxyDestroy : USize := 0
   deriving Repr, Inhabited
+
+/-- Active client-side Wayland key-repeat timer state (`wl_keyboard.repeat_info`). -/
+structure RepeatKeyState where
+  key    : UInt32
+  keysym : UInt32
+  mods   : UInt32
+  utf8   : String
+  nextMs : Nat
+  deriving Repr, BEq, Inhabited
 
 /-- Mutable state of a Wayland client session (or headless fallback). -/
 structure WaylandClient where
@@ -528,10 +628,25 @@ structure WaylandClient where
   lastViewportH : Nat := 0
   xkbState : USize := 0
   pressedKeysyms : List (UInt32 × UInt32) := []
+  /-- Physical keycodes whose press was consumed by XKB dead-key / Compose handling, so release is suppressed too. -/
+  suppressedKeys : List UInt32 := []
+  /-- True while `xkb_compose_state` has an active dead-key preedit on screen (`composeStatus == 1`). -/
+  xkbComposing : Bool := false
+  /-- Fallback dead-key keysym when `xkb_compose_table` is unavailable in the host locale (`composeStatus == 0`). -/
+  fallbackDeadSym : Option UInt32 := none
+  /-- Compositor `wl_keyboard.repeat_info` rate (Hz; `0` disables repeat) and initial delay (ms). -/
+  repeatRate : Nat := 25
+  repeatDelay : Nat := 600
+  /-- Held repeatable key scheduled for client-side Wayland key-repeat delivery. -/
+  repeatKey : Option RepeatKeyState := none
   enterSerial : Option UInt32 := none
+  /-- Serial of the last pointer button press: an interactive move must quote it. -/
+  pressSerial : Option UInt32 := none
   appliedCursor : Option UInt32 := none
   pointerXSub : Int := 0
   pointerYSub : Int := 0
+  /-- Last `wl_pointer.axis_source` (`0` wheel, `1` finger, `2` continuous, `3` wheel_tilt); defaults to finger. -/
+  axisSource : UInt32 := 1
   pendingW : Nat := 1470
   pendingH : Nat := 923
   scale120 : Nat := 120
@@ -622,6 +737,7 @@ def openWindow (title appId : String) (initW initH initScale120 : Nat) : IO Wayl
   let (viewporter, _) ← bind "wp_viewporter" ifaces.wpViewporter 1 1 0 true
   let (scaleMgr, _) ← bind "wp_fractional_scale_manager_v1" ifaces.wpFractionalScaleManager 1 1 0 false
   let (cursorManager, _) ← bind "wp_cursor_shape_manager_v1" ifaces.wpCursorShapeManager 1 1 0 false
+  let (pointerGestures, pointerGesturesVersion) ← bind "zwp_pointer_gestures_v1" ifaces.zwpPointerGestures 3 1 0 false
   let (seat, seatVersion) ← bind "wl_seat" ifaces.wlSeat 5 1 tagSeat false
   let (manager, _) ← bind "zwp_text_input_manager_v3" ifaces.zwpTextInputManager 1 1 0 false
   let textInput ← if seat != 0 && manager != 0 then
@@ -635,10 +751,11 @@ def openWindow (title appId : String) (initW initH initScale120 : Nat) : IO Wayl
   let toplevel ← marshalRequest xdgSurface 1 ifaces.xdgToplevel xdgVersion 0 tagXdgToplevel #[.newId]
   let _ ← marshalRequest toplevel 2 0 xdgVersion 0 0 #[.str (some title)]
   let _ ← marshalRequest toplevel 3 0 xdgVersion 0 0 #[.str (some appId)]
+  let _ ← marshalRequest toplevel 8 0 xdgVersion 0 0 #[.int 720, .int 480]
   let _ ← marshalRequest surface 6 0 4 0 0 #[]
   return {
     headless := false, display := disp, ifaces, hasLinuxDmabuf
-    window := { surface, viewport, shmGlobal, cursorManager, seatVersion, textInput, fnFlush, fnDispatch, fnMmap, fnMunmap, fnClose, fnDisconnect, fnProxyDestroy }
+    window := { surface, viewport, shmGlobal, cursorManager, pointerGestures, pointerGesturesVersion, seatVersion, textInput, seat, toplevel, fnFlush, fnDispatch, fnMmap, fnMunmap, fnClose, fnDisconnect, fnProxyDestroy }
     pendingW := initW, pendingH := initH, scale120 := initScale120 }
 
 /-- Destroy any live `wl_callback` proxy via `wl_proxy_destroy` (NEVER `WL_MARSHAL_FLAG_DESTROY`,
@@ -684,6 +801,27 @@ def syncTextFocus (c : WaylandClient) (focused : Bool) : IO WaylandClient := do
   let nextSerial := c.imeCommitSerial + 1
   let enableSerial := if enabled then nextSerial else c.imeEnableSerial
   return { c with imeEnabled := enabled, imeCommitSerial := nextSerial, imeEnableSerial := enableSerial, ime := {} }
+
+/-- Where the caret is (surface-local logical pixels), so the compositor places the IME's candidate
+    window next to it (`zwp_text_input_v3.set_cursor_rectangle` + `commit`). No-op while text input
+    is disabled. -/
+def setTextCursorRect (c : WaylandClient) (r : Rect) : IO WaylandClient := do
+  if c.window.textInput == 0 || !c.imeEnabled then return c
+  discard <| marshalRequest c.window.textInput 6 0 1 0 0 #[.int r.x, .int r.y, .int r.w, .int r.h]
+  discard <| marshalRequest c.window.textInput 7 0 1 0 0 #[]
+  if c.window.fnFlush != 0 && c.display != 0 then
+    let _ ← nativeCall c.window.fnFlush c.display.toUInt64
+  -- The compositor counts every commit; `done` serials are checked against that count.
+  return { c with imeCommitSerial := c.imeCommitSerial + 1 }
+
+/-- Starts an interactive window move (`xdg_toplevel.move`) for the button press in progress, as a
+    title bar does; the compositor ignores it once the button is up. -/
+def beginMove (c : WaylandClient) : IO Unit := do
+  let some serial := c.pressSerial | return
+  if c.window.toplevel == 0 || c.window.seat == 0 then return
+  discard <| marshalRequest c.window.toplevel 5 0 1 0 0 #[.obj c.window.seat, .uint serial]
+  if c.window.fnFlush != 0 && c.display != 0 then
+    let _ ← nativeCall c.window.fnFlush c.display.toUInt64
 
 /-- Flush requests and block until the compositor sends events; `pumpEvents` then returns them. -/
 def waitEvents (c : WaylandClient) : IO Unit := do
@@ -811,8 +949,34 @@ def closeWindow (c : WaylandClient) : IO Unit := do
   releaseShm c
   let _ ← nativeCall c.window.fnDisconnect c.display.toUInt64
 
+/-- Whether a keysym is eligible for client-side Wayland key repeat (excludes modifiers, locks, and dead keys). -/
+@[inline] def isRepeatableKeysym (sym : UInt32) : Bool :=
+  let isDead := (0xfe50 ≤ sym && sym ≤ 0xfe8f) || sym == 0xff20
+  let isMod  := (0xffe1 ≤ sym && sym ≤ 0xffee) || (0xfe01 ≤ sym && sym ≤ 0xfe1f)
+  let isLock := sym == 0xffe5 || sym == 0xff7f || sym == 0xff14
+  !isDead && !isMod && !isLock
+
+/-- Emit due client-side `KeyState.repeated` events according to `wl_keyboard.repeat_info`. -/
+def stepKeyRepeat (c : WaylandClient) (nowMs : Nat) : WaylandClient × Array Event :=
+  match c.repeatKey with
+  | none => (c, #[])
+  | some rk =>
+    if c.repeatRate == 0 then
+      ({ c with repeatKey := none }, #[])
+    else if nowMs < rk.nextMs then
+      (c, #[])
+    else
+      let stepMs := max 1 (1000 / c.repeatRate)
+      let nextMs := if nowMs - rk.nextMs > stepMs * 2 then nowMs + stepMs else rk.nextMs + stepMs
+      let evs :=
+        if !rk.utf8.isEmpty && isPrintableKeyText rk.mods rk.utf8 then
+          #[Event.key rk.keysym rk.mods .repeated, Event.text rk.utf8]
+        else
+          #[Event.key rk.keysym rk.mods .repeated]
+      ({ c with repeatKey := some { rk with nextMs } }, evs)
+
 /-- Translate a single `WlWireEvent` into `LeanUI.Event` values and update `WaylandClient`. -/
-def stepWireEvent (c : WaylandClient) (ev : WlWireEvent) : IO (WaylandClient × Array Event) := do
+def stepWireEvent (c : WaylandClient) (ev : WlWireEvent) (nowMs : Nat := 0) : IO (WaylandClient × Array Event) := do
   let mut st := c
   let mut out : Array Event := #[]
   if ev.tag == tagFrameCallback && ev.opcode == 0 then
@@ -840,7 +1004,10 @@ def stepWireEvent (c : WaylandClient) (ev : WlWireEvent) : IO (WaylandClient × 
         let cursorDevice ← if st.window.cursorManager != 0 then
           marshalRequest st.window.cursorManager 1 st.ifaces.wpCursorShapeDevice 1 0 0 #[.newId, .obj p]
         else pure 0
-        st := { st with window := { st.window with pointer := p, cursorDevice } }
+        let pointerHold ← if st.window.pointerGestures != 0 && st.window.pointerGesturesVersion ≥ 3 then
+          marshalRequest st.window.pointerGestures 3 st.ifaces.zwpPointerGestureHold st.window.pointerGesturesVersion 0 tagPointerHold #[.newId, .obj p]
+        else pure 0
+        st := { st with window := { st.window with pointer := p, cursorDevice, pointerHold } }
       if caps &&& 2 != 0 && st.window.keyboard == 0 then
         let k ← marshalRequest ev.proxy 1 st.ifaces.wlKeyboard st.window.seatVersion 0 tagKeyboard #[.newId]
         st := { st with window := { st.window with keyboard := k } }
@@ -878,14 +1045,31 @@ def stepWireEvent (c : WaylandClient) (ev : WlWireEvent) : IO (WaylandClient × 
         out := out.push (.pointerMove px py)
     else if ev.opcode == 3 then
       if let (some (WlWireArg.uint ms), some (WlWireArg.uint btn), some (WlWireArg.uint bst)) := (ev.arg? 1, ev.arg? 2, ev.arg? 3) then
+        if let (some (WlWireArg.uint serial), true) := (ev.arg? 0, bst != 0) then
+          st := { st with pressSerial := some serial }
         out := out.push (.time ms)
         out := out.push (.pointerButton st.pointerXSub st.pointerYSub btn.toNat (bst != 0))
     else if ev.opcode == 4 then
       if let (some (WlWireArg.uint ms), some (WlWireArg.uint axis), some (WlWireArg.fixed v)) := (ev.arg? 0, ev.arg? 1, ev.arg? 2) then
-        let d := wlFixedToSub v
-        let (dx, dy) := if axis == 0 then (0, d) else (d, 0)
+        let q := wlFixedToSub v
+        let d := if q != 0 then q else if v > 0 then 1 else if v < 0 then -1 else 0
         out := out.push (.time ms)
-        out := out.push (.scroll st.pointerXSub st.pointerYSub dx dy)
+        if d == 0 then
+          out := out.push (.scrollStop false)
+        else
+          let (dx, dy) := if axis == 0 then (0, d) else (d, 0)
+          out := out.push (.scroll st.pointerXSub st.pointerYSub dx dy)
+    else if ev.opcode == 6 then
+      if let some (WlWireArg.uint src) := ev.arg? 0 then
+        st := { st with axisSource := src }
+    else if ev.opcode == 7 then
+      out := out.push (.scrollStop (st.axisSource == 1 || st.axisSource == 2))
+    else if ev.opcode == 8 then
+      st := { st with axisSource := 0 }
+  else if ev.tag == tagPointerHold then
+    if ev.opcode == 0 then
+      -- Multi-finger touchpad hold (`zwp_pointer_gesture_hold_v1.begin`): brake kinetic scroll immediately.
+      out := out.push (.scrollStop false)
   else if ev.tag == tagKeyboard then
     if ev.opcode == 0 then
       if let (some (WlWireArg.fd fd), some (WlWireArg.uint sz)) := (ev.arg? 1, ev.arg? 2) then
@@ -894,9 +1078,14 @@ def stepWireEvent (c : WaylandClient) (ev : WlWireEvent) : IO (WaylandClient × 
         let xkb ← try FFI.xkbKeymap fd sz catch _ => pure 0
         st := { st with xkbState := xkb }
     else if ev.opcode == 1 then
+      st := { st with repeatKey := none }
+      out := out.push (.modifiers 0)
       out := out.push (.windowFocus true)
     else if ev.opcode == 2 then
-      st := { st with pressedKeysyms := [] }
+      let wasComposing := st.xkbComposing || st.fallbackDeadSym.isSome
+      st := { st with pressedKeysyms := [], suppressedKeys := [], xkbComposing := false, fallbackDeadSym := none, repeatKey := none }
+      if wasComposing then out := out.push (.preedit "" 0 0)
+      out := out.push (.modifiers 0)
       out := out.push (.windowFocus false)
     else if ev.opcode == 3 then
       if let (some (WlWireArg.uint ms), some (WlWireArg.uint key), some (WlWireArg.uint kst)) := (ev.arg? 1, ev.arg? 2, ev.arg? 3) then
@@ -906,20 +1095,105 @@ def stepWireEvent (c : WaylandClient) (ev : WlWireEvent) : IO (WaylandClient × 
         if st.xkbState != 0 && (keyState == .pressed || keyState == .repeated) then
           let raw ← try FFI.xkbKey st.xkbState key catch _ => pure ByteArray.empty
           let pkt := decodeXkbKeyPacket raw
-          if keyState == .pressed then
-            st := { st with pressedKeysyms := (key, pkt.keysym) :: st.pressedKeysyms.filter (·.1 != key) }
-          out := out.push (.key pkt.keysym pkt.mods keyState)
-          if !pkt.utf8.isEmpty && pkt.composeStatus != 1 && isPrintableKeyText pkt.mods pkt.utf8 then
-            out := out.push (.text pkt.utf8)
+          -- Strip Ctrl/Alt bits consumed by XKB (`XKB_CONSUMED_MODE_GTK`, e.g. `Ctrl+Alt` level-5
+          -- or `Option`/`AltGr` mapped to `Mod1`) so layout-produced characters are never treated as shortcuts.
+          let effMods := pkt.mods &&& (0xffffffff ^^^ (pkt.consumed &&& 0x6))
+          let isDeadSym := (0xfe50 ≤ pkt.keysym && pkt.keysym ≤ 0xfe8f) || pkt.keysym == 0xff20
+          let isModifierSym := (0xffe1 ≤ pkt.keysym && pkt.keysym ≤ 0xffee) || (0xfe01 ≤ pkt.keysym && pkt.keysym ≤ 0xfe1f)
+          let armRepeat (s : WaylandClient) : WaylandClient :=
+            if keyState == .pressed && s.repeatRate > 0 && isRepeatableKeysym pkt.keysym then
+              { s with repeatKey := some { key, keysym := pkt.keysym, mods := effMods, utf8 := pkt.utf8, nextMs := nowMs + s.repeatDelay } }
+            else s
+          if pkt.composeStatus == 1 then
+            -- XKB_COMPOSE_COMPOSING: show the dead key as an underlined preedit and consume the key.
+            let pre := deadKeyPreview pkt.keysym
+            let n := Int.ofNat pre.utf8ByteSize
+            st := { st with suppressedKeys := key :: st.suppressedKeys.filter (· != key), xkbComposing := true, fallbackDeadSym := none, repeatKey := none }
+            out := out.push (.preedit pre n n)
+          else if pkt.composeStatus == 2 then
+            -- XKB_COMPOSE_COMPOSED: atomically commit the composed UTF-8 (including 1-byte ASCII like "'"
+            -- from `dead_acute + Space` or "'s" from `.XCompose`) and clear the dead-key preedit.
+            st := { st with suppressedKeys := key :: st.suppressedKeys.filter (· != key), xkbComposing := false, fallbackDeadSym := none, repeatKey := none }
+            out := out.push (.imeBatch 0 0 pkt.utf8 "" 0 0)
+          else if pkt.composeStatus == 3 then
+            -- XKB_COMPOSE_CANCELLED: clear the dead-key preedit; BackSpace/Escape cancel only the pending dead key.
+            st := { st with xkbComposing := false, fallbackDeadSym := none, repeatKey := none }
+            out := out.push (.preedit "" 0 0)
+            if pkt.keysym == 0xff08 || pkt.keysym == 0xff1b || isDeadSym then
+              st := { st with suppressedKeys := key :: st.suppressedKeys.filter (· != key) }
+            else
+              if keyState == .pressed then
+                st := armRepeat { st with pressedKeysyms := (key, pkt.keysym) :: st.pressedKeysyms.filter (·.1 != key) }
+              out := out.push (.key pkt.keysym effMods keyState)
+              if !pkt.utf8.isEmpty && isPrintableKeyText effMods pkt.utf8 then
+                out := out.push (.text pkt.utf8)
+          else if let some pendingDead := st.fallbackDeadSym then
+            if isModifierSym then
+              if keyState == .pressed then
+                st := { st with pressedKeysyms := (key, pkt.keysym) :: st.pressedKeysyms.filter (·.1 != key) }
+              out := out.push (.key pkt.keysym effMods keyState)
+            else
+              let printable := if isPrintableKeyText effMods pkt.utf8 then pkt.utf8 else ""
+              match composeDeadKeyFallback pendingDead pkt.keysym printable with
+              | some composed =>
+                st := { st with suppressedKeys := key :: st.suppressedKeys.filter (· != key), fallbackDeadSym := none, repeatKey := none }
+                out := out.push (.imeBatch 0 0 composed "" 0 0)
+              | none =>
+                st := { st with fallbackDeadSym := none, repeatKey := none }
+                out := out.push (.preedit "" 0 0)
+                if pkt.keysym == 0xff08 || pkt.keysym == 0xff1b then
+                  st := { st with suppressedKeys := key :: st.suppressedKeys.filter (· != key) }
+                else
+                  if keyState == .pressed then
+                    st := armRepeat { st with pressedKeysyms := (key, pkt.keysym) :: st.pressedKeysyms.filter (·.1 != key) }
+                  out := out.push (.key pkt.keysym effMods keyState)
+          else if isDeadSym then
+            let pre := deadKeyPreview pkt.keysym
+            let n := Int.ofNat pre.utf8ByteSize
+            st := { st with suppressedKeys := key :: st.suppressedKeys.filter (· != key), fallbackDeadSym := some pkt.keysym, repeatKey := none }
+            out := out.push (.preedit pre n n)
+          else
+            if keyState == .pressed then
+              st := armRepeat { st with pressedKeysyms := (key, pkt.keysym) :: st.pressedKeysyms.filter (·.1 != key) }
+            out := out.push (.key pkt.keysym effMods keyState)
+            if !pkt.utf8.isEmpty && isPrintableKeyText effMods pkt.utf8 then
+              out := out.push (.text pkt.utf8)
         else
-          let sym := ((st.pressedKeysyms.find? (·.1 == key)).map (·.2)).getD key
-          st := { st with pressedKeysyms := st.pressedKeysyms.filter (·.1 != key) }
-          out := out.push (.key sym 0 keyState)
+          let nextRep := match st.repeatKey with
+            | some rk => if rk.key == key then none else some rk
+            | none => none
+          if st.suppressedKeys.contains key then
+            st := { st with suppressedKeys := st.suppressedKeys.filter (· != key),
+                            pressedKeysyms := st.pressedKeysyms.filter (·.1 != key),
+                            repeatKey := nextRep }
+          else
+            let fallbackSym : UInt32 :=
+              if key == 42 then 0xffe1 else if key == 54 then 0xffe2
+              else if key == 29 then 0xffe3 else if key == 97 then 0xffe4
+              else if key == 56 then 0xffe9 else if key == 100 then 0xffea
+              else if key == 125 then 0xffeb else if key == 126 then 0xffec
+              else key
+            let sym := ((st.pressedKeysyms.find? (·.1 == key)).map (·.2)).getD fallbackSym
+            st := { st with pressedKeysyms := st.pressedKeysyms.filter (·.1 != key), repeatKey := nextRep }
+            out := out.push (.key sym 0 keyState)
     else if ev.opcode == 4 then
       if let (some (WlWireArg.uint dep), some (WlWireArg.uint lat), some (WlWireArg.uint lck), some (WlWireArg.uint grp)) :=
           (ev.arg? 1, ev.arg? 2, ev.arg? 3, ev.arg? 4) then
         if st.xkbState != 0 then
-          FFI.xkbModifiers st.xkbState dep lat lck grp
+          let eff ← FFI.xkbModifiers st.xkbState dep lat lck grp
+          let effClean := eff &&& 0xf
+          if let some rk := st.repeatKey then
+            if !rk.utf8.isEmpty && isPrintableKeyText rk.mods rk.utf8 && rk.mods != effClean then
+              st := { st with repeatKey := none }
+            else
+              st := { st with repeatKey := some { rk with mods := effClean } }
+          out := out.push (.modifiers effClean)
+    else if ev.opcode == 5 then
+      if let (some (WlWireArg.int rate), some (WlWireArg.int delay)) := (ev.arg? 0, ev.arg? 1) then
+        let r := if rate ≤ 0 then 0 else rate.toNat
+        let d := if delay ≤ 0 then 0 else delay.toNat
+        st := { st with repeatRate := r, repeatDelay := d,
+                        repeatKey := if r == 0 then none else st.repeatKey }
   else if ev.tag == tagTextInput then
     if ev.opcode == 0 then return ({ st with imeEntered := true }, out)
     if ev.opcode == 1 then return ({ st with imeEntered := false, imeEnabled := false, ime := {} }, out.push (.preedit "" 0 0))
@@ -950,14 +1224,16 @@ def stepWireEvent (c : WaylandClient) (ev : WlWireEvent) : IO (WaylandClient × 
 def pumpEvents (c : WaylandClient) : IO (WaylandClient × Array Event) := do
   if c.headless || c.display == 0 then
     return (c, #[])
+  let nowMs ← IO.monoMsNow
   let raw ← FFI.wlPump c.display
   let wireEvs := decodeWireEvents raw
   let mut st := c
   let mut events : Array Event := #[]
   for wev in wireEvs do
-    let (st', evs) ← stepWireEvent st wev
+    let (st', evs) ← stepWireEvent st wev nowMs
     st := st'
     events := events ++ evs
-  return (st, events)
+  let (stRep, repEvs) := stepKeyRepeat st nowMs
+  return (stRep, events ++ repEvs)
 
 end LeanUI.Wayland

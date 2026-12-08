@@ -128,6 +128,10 @@ def hitTestScrollbar (regions : List ScrollRegion) (px py : Int) :
 
 abbrev FrameView := Text.GlyphAtlasCache × Color × Scene × List (EntityId × Rect) × List EntityId
 
+/-- Text-input owner standing for `runWindow`'s `externalTextFocus`, an editable element the app
+    draws itself (no widget has this id). -/
+def externalTextOwner : EntityId := 0xFFFF_FFFF_FFFF
+
 /-- Single-owner UI state store driving layout, focus, scroll, damage, text atlas, and Vulkan. -/
 structure RuntimeState (σ : Type) where
   app : σ
@@ -144,6 +148,8 @@ structure RuntimeState (σ : Type) where
   focusVisible : Bool := true
   windowFocused : Bool := true
   lastImeOwner : Option EntityId := none
+  /-- Caret rectangle last sent with `zwp_text_input_v3.set_cursor_rectangle`. -/
+  lastImeRect : Option Rect := none
   lastImeContext : String := ""
   /-- Set when an intra-batch focus/context switch occurred so `runWindow` cycles `zwp_text_input_v3`
       even if focus returns to the same `EntityId` within the same `pumpEvents` batch. -/
@@ -435,7 +441,9 @@ where
     let isText := match ev with
       | .text _ | .preedit .. | .imeBatch .. => true
       | _ => false
-    if isText && !isInputNow then rt1 else
+    -- Text and IME events go to the focused native editor, or to the app's own editable element
+    -- (`externalTextFocus`, which then owns text input).
+    if isText && !isInputNow && rt1.lastImeOwner != some externalTextOwner then rt1 else
     let (app', appDmg) := onEvent rt1.app ev
     let finalDmg := match appDmg with
       | none => rt1.damage
@@ -526,7 +534,8 @@ def applyEventBatch {σ : Type} (rt : RuntimeState σ) (evs : Array Event)
   let mut st := rt
   let mut imeContextSwitched :=
     rt.imeCyclePending ||
-    (rt.lastImeOwner.isSome && (rt.focus.owner != rt.lastImeOwner || imeSessionKey rt.app != rt.lastImeContext))
+    (rt.lastImeOwner.isSome && rt.lastImeOwner != some externalTextOwner &&
+      (rt.focus.owner != rt.lastImeOwner || imeSessionKey rt.app != rt.lastImeContext))
   let mut suppressActivatedSpaceText := false
   for ev in evs do
     if imeContextSwitched && isImeEvent ev then
@@ -885,7 +894,11 @@ def runWindow {σ : Type} (rt0 : RuntimeState σ)
     (focusTraps : σ → List (List EntityId) := fun _ => [])
     (imeSessionKey : σ → String := fun _ => "")
     (clearPreedit : σ → σ × Bool := fun s => (s, false))
-    (images : σ → ImageStore := fun _ => #[]) (extraFd : Option UInt32 := none) :
+    (images : σ → ImageStore := fun _ => #[]) (extraFd : Option UInt32 := none)
+    (cursorShape : RuntimeState σ → Option UInt32 := fun _ => none)
+    (externalTextFocus : σ → Option Rect := fun _ => none)
+    (takeWindowMove : σ → Option σ := fun _ => none)
+    (animationPeriodMs : RuntimeState σ → Nat := fun _ => 16) :
     IO (RuntimeState σ) := withWindowWait rt0 wakeFd (extraFd := extraFd) fun timedWait => do
   let mut rt := rt0
   while rt.running do
@@ -898,15 +911,24 @@ def runWindow {σ : Type} (rt0 : RuntimeState σ)
     else
       let before := rt.app
       let (app, damage) ← pollFrame rt
+      -- The app asked to move the window (a drag on its own title area): the compositor takes over.
+      let app ← match takeWindowMove app with
+        | some app' => Wayland.beginMove rt.wayland; pure app'
+        | none => pure app
       rt := ({ rt with app }).applyFocusTraps (focusTraps app)
       if let some rect := damage then rt := rt.markDirty rect
       if let some target := focusChange before app (.time 0) then
         rt := { rt.requestFocus target rt.viewportDeviceRect with pendingFocusTarget := some target }
       let rendered := rt.framesRendered
+      -- Promote external text ownership immediately when `pollFrame` just discovered a focused field
+      -- so dead-key `.preedit` / `.imeBatch` / `.text` pumped on the same tick are never dropped.
+      if rt.windowFocused && rt.lastImeOwner.isNone && (externalTextFocus rt.app).isSome then
+        rt := { rt with lastImeOwner := some externalTextOwner, lastImeContext := imeSessionKey rt.app }
       -- Textures for `Prim.image` (a web view's latest frame), read by every render path.
       rt := { rt with vulkan := { rt.vulkan with images := images rt.app } }
       rt ← stepFrameWithRegions rt onEvent view focusChange focusTraps imeSessionKey clearPreedit
-      let shape : UInt32 :=
+      -- `cursor-shape-v1` shape: the app's choice when it has one (a web view's CSS cursor).
+      let shape : UInt32 := if let some s := cursorShape rt then s else
         if rt.activeScrollbarDrag.isSome then 1
         else match rt.hoveredEntity with
           | some id =>
@@ -914,10 +936,12 @@ def runWindow {σ : Type} (rt0 : RuntimeState σ)
             else if rt.focusableOrder.contains id then 4 else 1
           | none => 1
       let wl ← Wayland.syncCursor rt.wayland shape
+      -- An editable element the app draws itself (a web view's focused field) also owns text input.
+      let external := externalTextFocus rt.app
       let textOwner : Option EntityId :=
-        if rt.windowFocused then
-          rt.focus.owner.filter (fun id => isTextInputEntity id && (rt.focusableOrder.contains id || rt.pendingFocusTarget == some id))
-        else none
+        if !rt.windowFocused then none
+        else if external.isSome then some externalTextOwner
+        else rt.focus.owner.filter (fun id => isTextInputEntity id && (rt.focusableOrder.contains id || rt.pendingFocusTarget == some id))
       let imeCtx := imeSessionKey rt.app
       let imeWillDisableOrCycle :=
         rt.lastImeOwner.isSome && (rt.imeCyclePending || textOwner != rt.lastImeOwner || imeCtx != rt.lastImeContext)
@@ -929,8 +953,16 @@ def runWindow {σ : Type} (rt0 : RuntimeState σ)
           (rt.imeCyclePending || textOwner != rt.lastImeOwner || imeCtx != rt.lastImeContext) then
           Wayland.syncTextFocus wl false
         else pure wl
+      let wasImeEnabled := wl.imeEnabled
       let wl ← Wayland.syncTextFocus wl textOwner.isSome
-      rt := { rt with wayland := wl, lastImeOwner := textOwner, lastImeContext := imeCtx, imeCyclePending := false }
+      let caret := if textOwner == some externalTextOwner then external else none
+      let wl ← match caret with
+        -- Also after a cycle or late `zwp_text_input_v3.enter`: disable/enable reset the rectangle.
+        | some r => if (!wasImeEnabled && wl.imeEnabled) || caret != rt.lastImeRect || textOwner != rt.lastImeOwner || imeCtx != rt.lastImeContext then
+            Wayland.setTextCursorRect wl r else pure wl
+        | none => pure wl
+      rt := { rt with wayland := wl, lastImeOwner := textOwner, lastImeContext := imeCtx, imeCyclePending := false,
+                      lastImeRect := caret }
       if rt.framesRendered != rendered && rt.vulkan.backend == .cpuShm then
         let presentDirty : Option Rect :=
           if rt.vulkan.lastDamagePixels == 0 then some ⟨0, 0, 0, 0⟩
@@ -941,15 +973,30 @@ def runWindow {σ : Type} (rt0 : RuntimeState σ)
         -- Anti-busy-spin rule: when redraw is deferred awaiting `wl_callback.done`, block on
         -- Wayland fd + `wakeFd` even when `workPending rt.app == true`!
         let deferredByFrameCb := rt.wayland.frameCallbackPending && !rt.wayland.configurePendingCommit
+        let period := max 1 (animationPeriodMs rt)
         let animWaitMs : IO UInt64 := do
-          let rem := 16 - (← IO.monoMsNow) % 16
-          return (if rem == 0 then 16 else rem).toUInt64
+          let rem := period - (← IO.monoMsNow) % period
+          return (if rem == 0 then period else rem).toUInt64
+        let repeatWaitMs : Option UInt64 ← match rt.wayland.repeatKey with
+          | some rk =>
+            if rt.wayland.repeatRate > 0 && rt.windowFocused then
+              let now ← IO.monoMsNow
+              pure (some (if now ≥ rk.nextMs then 0 else (rk.nextMs - now).toUInt64))
+            else pure none
+          | none => pure none
+        let waitCapped (baseMs : UInt64) : IO Unit :=
+          match repeatWaitMs with
+          | some 0 => pure ()
+          | some rw => timedWait (min baseMs rw)
+          | none => timedWait baseMs
         -- A deferred frame resumes on `wl_callback.done`, so an animation needs no timer here:
         -- an occluded window (no frame callbacks) must not wake 60 times a second.
-        if deferredByFrameCb then timedWait 0xffffffff
-        else if !workPending rt.app then
-          if animationVisible rt then timedWait (← animWaitMs)
-          else if hasProducer rt.app then timedWait 0xffffffff else Wayland.waitEvents rt.wayland
+        -- Pending input (`workPending`, drained in one `pollFrame` turn) must be forwarded
+        -- immediately rather than stalled behind the next vblank `wl_callback.done`.
+        if workPending rt.app || repeatWaitMs == some 0 then pure ()
+        else if deferredByFrameCb then waitCapped 0xffffffff
+        else if animationVisible rt then waitCapped (← animWaitMs)
+        else if hasProducer rt.app || repeatWaitMs.isSome then waitCapped 0xffffffff else Wayland.waitEvents rt.wayland
   return rt
 
 /-- Cleanly release font and Vulkan scratch resources owned by `RuntimeState`. -/

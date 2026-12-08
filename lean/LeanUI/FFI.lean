@@ -60,10 +60,10 @@ opaque xkbKeymap (fd : UInt32) (size : UInt32) : IO USize
 @[extern "lean_ui_xkb_free"]
 opaque xkbFree (state : USize) : IO Unit
 
-/-- Update `xkb_state_update_mask` modifier masks. -/
+/-- Update `xkb_state_update_mask` modifier masks and return active effective `(Shift|Ctrl|Alt|Logo|Caps)` mask. -/
 @[extern "lean_ui_xkb_modifiers"]
 opaque xkbModifiers (state : USize) (depressed : UInt32) (latched : UInt32)
-    (locked : UInt32) (group : UInt32) : IO Unit
+    (locked : UInt32) (group : UInt32) : IO UInt32
 
 /-- Translate an evdev keycode through XKB + compose into `(keysym, mods, consumed, compose, utf8)`. -/
 @[extern "lean_ui_xkb_key"]
@@ -163,5 +163,42 @@ opaque shape (face : USize) (size64 : UInt32) (text : @& String)
 @[extern "lean_ui_rasterize"]
 opaque rasterize (face : USize) (size64 : UInt32) (glyph : UInt32)
     (subpx : UInt32) : IO ByteArray
+
+@[extern "lean_ui_wv_backend_info"]
+opaque wvBackendInfo : IO String
+
+/-- The web view host's socket (for the window loop's poll); `0xffffffff` without a host. -/
+@[extern "lean_ui_wv_fd"]
+opaque wvFd (handle : USize) : IO UInt32
+
+@[extern "lean_ui_wv_create"]
+opaque wvCreate (width height scale120 caps : UInt32) : IO USize
+
+@[extern "lean_ui_wv_destroy"]
+opaque wvDestroy (handle : USize) : IO Unit
+
+@[extern "lean_ui_wv_resize"]
+opaque wvResize (handle : USize) (width height scale120 : UInt32) : IO Unit
+
+@[extern "lean_ui_wv_load"]
+opaque wvLoad (handle : USize) (isHtml : UInt8) (payload : @& String) : IO Unit
+
+@[extern "lean_ui_wv_eval_js"]
+opaque wvEvalJs (handle : USize) (waitReply : UInt8) (script : @& String) : IO String
+
+@[extern "lean_ui_wv_post_message"]
+opaque wvPostMessage (handle : USize) (msg : @& String) : IO Unit
+
+@[extern "lean_ui_wv_poll_messages"]
+opaque wvPollMessages (handle : USize) : IO String
+
+@[extern "lean_ui_wv_send_input"]
+opaque wvSendInput (handle : USize) (kind : UInt32) (a b : Int32) (c mods : UInt32) (text : @& String) : IO Unit
+
+@[extern "lean_ui_wv_acquire_frame"]
+opaque wvAcquireFrame (handle : USize) : IO ByteArray
+
+@[extern "lean_ui_wv_release_frame"]
+opaque wvReleaseFrame (handle : USize) (id : UInt32) : IO Unit
 
 end LeanUI.FFI
