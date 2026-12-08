@@ -306,7 +306,7 @@ jobs:
           done
           ar rcs lean/.lake/build/lib/liblean_ui_c.a "${OBJS[@]}"
 
-      - name: Build LeanUI, LeanUISpec and lean-ui-selftest via turbo-lean
+      - name: Build LeanUI, LeanUISpec, LeanUIRuntime and lean-ui-selftest
         env:
           TURBO_LEAN_TRUST_DOMAIN: ${{ steps.cache-trust.outputs.trusted_cache_write == 'true' && 'trusted' || 'untrusted' }}
         run: |
@@ -323,20 +323,16 @@ jobs:
           elif turbo-lean --help 2>&1 | grep -q -- '--jobs'; then
             TL_GLOBAL_JOBS=(--jobs 12)
           fi
-          turbo-lean "${TL_GLOBAL_JOBS[@]}" --no-daemon --no-telemetry --max-memory-mb "${TURBO_LEAN_MAX_MEMORY_MB}" build LeanUI LeanUISpec lean-ui-selftest "${TL_JOBS[@]}" --project-dir lean --trust-domain "${TURBO_LEAN_TRUST_DOMAIN:-untrusted}"
-          if [ ! -x lean/.lake/build/bin/lean-ui-selftest ]; then
-            MULTIARCH="$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || true)"
-            (cd lean && lake build lean-ui-selftest) || true
-            RSP="lean/.lake/build/bin/lean-ui-selftest.rsp"
-            if [ ! -x lean/.lake/build/bin/lean-ui-selftest ] && [ -n "$MULTIARCH" ] && [ -f "$RSP" ]; then
-              python3 -c 'import pathlib,sys; rsp,multi=pathlib.Path(sys.argv[1]),sys.argv[2]; t=rsp.read_text();
-              [t:=t.replace("-l"+lib, str(next(pathlib.Path("/usr/lib/"+multi).glob("lib"+lib+".so*")))) for lib in ("wayland-client","xkbcommon","freetype","harfbuzz","fontconfig")]; rsp.write_text(t)' "$RSP" "$MULTIARCH"
-              LLD="$(cd lean && lean --print-prefix)/bin/ld.lld"
-              "$LLD" -o lean/.lake/build/bin/lean-ui-selftest "@$RSP"
-              chmod +x lean/.lake/build/bin/lean-ui-selftest
-            fi
-            test -x lean/.lake/build/bin/lean-ui-selftest
+          turbo-lean "${TL_GLOBAL_JOBS[@]}" --no-daemon --no-telemetry --max-memory-mb "${TURBO_LEAN_MAX_MEMORY_MB}" build LeanUI LeanUISpec LeanUIRuntime "${TL_JOBS[@]}" --project-dir lean --trust-domain "${TURBO_LEAN_TRUST_DOMAIN:-untrusted}"
+          (cd lean && lake build lean-ui-selftest) || true
+          RSP="lean/.lake/build/bin/lean-ui-selftest.rsp"
+          if [ ! -x lean/.lake/build/bin/lean-ui-selftest ] && [ -f "$RSP" ]; then
+            # Lean's bundled clang links against its own old-glibc sysroot, so system Wayland/font
+            # libraries fail (GLIBC_2.33+ symbols, no memfd_create). Relink with the system cc.
+            python3 -c 'import shlex,sys; a=shlex.split(open(sys.argv[1]).read()); g=lambda i: i+1 < len(a) and a[i]=="-L" and a[i+1].endswith("/lib/glibc"); drop={"-lc_nonshared","-l:ld.so","-lpthread_nonshared","-fuse-ld=lld"}; o=[x for i,x in enumerate(a) if x not in drop and x!="--sysroot" and not (i>0 and a[i-1]=="--sysroot") and not g(i) and not (i>0 and g(i-1))]; open(sys.argv[2],"w").write(" ".join(map(shlex.quote,o)))' "$RSP" "$RSP.sys"
+            cc -o lean/.lake/build/bin/lean-ui-selftest "@$RSP.sys" -Wl,-rpath,"$(cd lean && lean --print-prefix)/lib/lean"
           fi
+          test -x lean/.lake/build/bin/lean-ui-selftest
 
       - name: Audit LeanUI formal specification shards via turbo-lean
         run: |
@@ -590,15 +586,13 @@ jobs:
           fi
           turbo-lean "${TL_GLOBAL_JOBS[@]}" --no-daemon --no-telemetry --max-memory-mb "${TURBO_LEAN_MAX_MEMORY_MB}" build orb-desktop-demo "${TL_JOBS[@]}" --project-dir lean
           if [ ! -x lean/.lake/build/bin/orb-desktop-demo ]; then
-            MULTIARCH="$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || true)"
             (cd lean && lake build orb-desktop-demo) || true
             RSP="lean/.lake/build/bin/orb-desktop-demo.rsp"
-            if [ ! -x lean/.lake/build/bin/orb-desktop-demo ] && [ -n "$MULTIARCH" ] && [ -f "$RSP" ]; then
-              python3 -c 'import pathlib,sys; rsp,multi=pathlib.Path(sys.argv[1]),sys.argv[2]; t=rsp.read_text();
-              [t:=t.replace("-l"+lib, str(next(pathlib.Path("/usr/lib/"+multi).glob("lib"+lib+".so*")))) for lib in ("wayland-client","xkbcommon","freetype","harfbuzz","fontconfig")]; rsp.write_text(t)' "$RSP" "$MULTIARCH"
-              LLD="$(cd lean && lean --print-prefix)/bin/ld.lld"
-              "$LLD" -o lean/.lake/build/bin/orb-desktop-demo "@$RSP"
-              chmod +x lean/.lake/build/bin/orb-desktop-demo
+            if [ ! -x lean/.lake/build/bin/orb-desktop-demo ] && [ -f "$RSP" ]; then
+              # Lean's bundled clang links against its own old-glibc sysroot, so system Wayland/font
+              # libraries fail (GLIBC_2.33+ symbols, no memfd_create). Relink with the system cc.
+              python3 -c 'import shlex,sys; a=shlex.split(open(sys.argv[1]).read()); g=lambda i: i+1 < len(a) and a[i]=="-L" and a[i+1].endswith("/lib/glibc"); drop={"-lc_nonshared","-l:ld.so","-lpthread_nonshared","-fuse-ld=lld"}; o=[x for i,x in enumerate(a) if x not in drop and x!="--sysroot" and not (i>0 and a[i-1]=="--sysroot") and not g(i) and not (i>0 and g(i-1))]; open(sys.argv[2],"w").write(" ".join(map(shlex.quote,o)))' "$RSP" "$RSP.sys"
+              cc -o lean/.lake/build/bin/orb-desktop-demo "@$RSP.sys" -Wl,-rpath,"$(cd lean && lean --print-prefix)/lib/lean"
             fi
             test -x lean/.lake/build/bin/orb-desktop-demo
           fi
