@@ -162,3 +162,33 @@ unless noted. Gate: `lake build LeanUI LeanUISpec` with 0 warnings, 0 `sorryAx`,
   - **Counterexample / mutant-refuted:** the five mutants.
   - **Unchecked:** none in this shard.
   - **Outside scope:** mutants of the v1 kernel (`MutantSuite`).
+
+## Wave 3 Verification & Benchmark Receipts
+
+Measured on `babylon` (8 vCPU, lavapipe `VK_ICD_FILENAMES=lvp_icd*.json`, `LEANUI_REQUIRE_GPU=1`) from the merged `feat/lean-ui-v2` tree.
+
+### E2E `scripts/bench_desktop.sh --runs 20`
+
+`error_count = 0` on both. `work_units` counts the harness's 20 outer runs times the inner `--bench 20` iterations.
+
+| metric | v1 baseline | v2 candidate |
+| --- | --- | --- |
+| work_units | 200 | 400 |
+| error_count | 0 | 0 |
+| cold_ms | 6.23 | 5.4 |
+| rss_mib | 14.25 | 13.97 |
+| p50_ms | 2.60 | 2.8 |
+| p99_ms | 5.97 | 3.19 |
+| raw_draws -> coalesced_batches | — | 2680 -> 2200 |
+
+### 36-screen CPU-raster vs Vulkan 1.3 (`lavapipe`) offscreen PNG parity
+
+`orb-desktop-demo --headless-golden-all <cpu> --gpu-readback <gpu>` then `scripts/diff_goldens.py --min-ssim 0.985 --require 36`: **36/36 pairs pass**, `min SSIM = 0.999895`, `median SSIM = 0.999985`, `mean SSIM = 0.999978`, `max |Δ| ≤ 2` per channel. Worst pair: `04_mission_split_diff_dark_1x.png`.
+
+### `lean-native` hybrid benchmark of `LeanUI/Kernel.lean`
+
+`Th0rgal/lean-native@28bfb58caa2d69a3960a5af16be5947a1ac0ec8a --backend=hybrid`. `backend-plan`: `10` proved native / `74` stock-C fallback. `11` runs × `2,000,000` work_units, `error_count = 0`, checksum `1469598104434664328`. Stock C `p50 = 185 ms, p99 = 284 ms`; `--backend=hybrid` `p50 = 180 ms [1.03x], p99 = 239 ms [-15.8%]`.
+
+### Spec audit & hygiene
+
+`turbo-lean --json audit-spec --require-nonempty` on all 10 `lean/LeanUI/Spec/*.lean` shards: **10/10 `ok: true`, 233/233 tight, 0 vacuous, 0 trivial**. Every `c/*.c` stays `≤ 220` LOC (198, 206, 211, 218); no `.rs`/`.cpp`/`.cc`/`.cxx`; `0` `sorry`, `0` `native_decide`.

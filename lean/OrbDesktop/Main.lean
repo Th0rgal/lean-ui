@@ -41,6 +41,9 @@ open LeanUI.Widgets
 structure DesktopCliConfig where
   runtimeCfg : Runtime.RuntimeConfig := {}
   headlessGoldenAllDir : Option System.FilePath := none
+  /-- When `some`, `renderAll36Goldens` also writes a Vulkan 1.3 (`lavapipe`) offscreen readback of
+  every CPU golden into this directory for the CPU-vs-GPU parity gate. -/
+  gpuReadbackDir : Option System.FilePath := none
   screenOpt : Option ScreenId := none
   benchIterations : Option Nat := none
   deriving Repr, Inhabited
@@ -52,6 +55,8 @@ def parseDesktopArgs (args : List String) : DesktopCliConfig :=
     | [] => cfg
     | "--headless-golden-all" :: dir :: rest =>
       loop rest { cfg with headlessGoldenAllDir := some dir }
+    | "--gpu-readback" :: dir :: rest =>
+      loop rest { cfg with gpuReadbackDir := some dir }
     | "--headless-golden" :: path :: rest =>
       loop rest { cfg with runtimeCfg := { cfg.runtimeCfg with headlessGolden := some path } }
     | "--screen" :: scrStr :: rest =>
@@ -84,8 +89,9 @@ def shapeDesktopRuns (ac : Text.GlyphAtlasCache) (font : Text.FontHandle)
     return (ac, [])
   let devSize64 : UInt32 := ((style.sizeSub * scale120 + scaleDen / 2) / scaleDen).toUInt32
   if font.facePtr != 0 then
-    let shaped ← Text.shapeText font devSize64 text ""
-    let mut curAc := ac
+    -- W1-C: bounded shaped-run LRU (`GlyphAtlasCache.shapedRuns`, cap 1024) instead of the uncached FFI leaf.
+    let (acCached, shaped) ← Text.shapeTextCached ac font devSize64 text ""
+    let mut curAc := acCached
     let mut glyphs : List ShapedGlyph := []
     let scDen : Int := scaleDen
     let scNum : Int := if scale120 == 0 then 120 else scale120
@@ -185,10 +191,27 @@ def renderDesktopFrame (rt : Runtime.RuntimeState DesktopState) : IO Runtime.Fra
 
   return (ac, pal.canvas, prims, sceneOut.hitRegionsSub, sceneOut.focusableOrder)
 
+/-- One rendered desktop frame, kept so the GPU readback paints exactly what the CPU rasterizer did. -/
+structure CapturedDesktopFrame where
+  atlas : Text.GlyphAtlasCache
+  clear : Color
+  scene : Scene
+
+/-- `renderDesktopFrame` plus a copy of the `(atlas, clear, scene)` it handed to the rasterizer. -/
+def renderDesktopFrameCapture (sink : IO.Ref (Option CapturedDesktopFrame))
+    (rt : Runtime.RuntimeState DesktopState) : IO Runtime.FrameView := do
+  let view ← renderDesktopFrame rt
+  let (ac, clear, scene, _, _) := view
+  sink.set (some { atlas := ac, clear, scene })
+  return view
+
 /-- Render one `(ScreenId, isDark, scale120)` configuration to `outFile`, verifying that
-Frame 1 renders (`framesRendered == 1`) and Frame 2 skips redraw when quiescent (`quiescentSkips >= 1`). -/
+Frame 1 renders (`framesRendered == 1`) and Frame 2 skips redraw when quiescent (`quiescentSkips >= 1`).
+When `gpuOutFile?` is `some`, the exact Frame 1 scene is re-rendered through the shared
+`Vk.OffscreenReadback` and written next to the CPU golden. -/
 def renderSingleGoldenToFile (width height : Nat) (scr : ScreenId) (isDark : Bool) (scale120 : Nat)
-    (outFile : System.FilePath) : IO Bool := do
+    (outFile : System.FilePath) (rbRef : Option (IO.Ref Vk.VkOffscreenReadback) := none)
+    (gpuOutFile? : Option System.FilePath := none) : IO Bool := do
   let cfg : Runtime.RuntimeConfig := {
     headlessGolden := some outFile
     width := width
@@ -200,8 +223,11 @@ def renderSingleGoldenToFile (width height : Nat) (scr : ScreenId) (isDark : Boo
   let initSt := DesktopState.forScreen scr isDark scale120
   let rt0Raw ← Runtime.initRuntime cfg initSt
   let rt0 := { rt0Raw with focus := initSt.initialFocusState }
-  let mut rt ← Runtime.stepFrame rt0 stepDesktopEvent renderDesktopFrame
-  rt ← Runtime.stepFrame rt stepDesktopEvent renderDesktopFrame
+  -- Frame 1 renders the scene; Frame 2 must skip it entirely (quiescent).
+  let sink ← IO.mkRef (none : Option CapturedDesktopFrame)
+  let rt1 ← Runtime.stepFrame rt0 stepDesktopEvent (renderDesktopFrameCapture sink)
+  let captured ← sink.get
+  let rt ← Runtime.stepFrame rt1 stepDesktopEvent renderDesktopFrame
   if rt.framesRendered != 1 || rt.quiescentSkips < 1 then
     IO.eprintln s!"Quiescence check failed for {scr.goldenFileName isDark scale120}: frames={rt.framesRendered}, skips={rt.quiescentSkips}"
     Runtime.shutdownRuntime rt
@@ -209,26 +235,69 @@ def renderSingleGoldenToFile (width height : Nat) (scr : ScreenId) (isDark : Boo
   if let some parent := outFile.parent then
     IO.FS.createDirAll parent
   Vulkan.writeFramebufferPNG rt.vulkan outFile
+  if let some gpuFile := gpuOutFile? then
+    let some ref := rbRef
+      | IO.eprintln "GPU readback requested without an offscreen context"; Runtime.shutdownRuntime rt; return false
+    let some frame := captured
+      | IO.eprintln s!"No rendered frame captured for {scr.goldenFileName isDark scale120}"; Runtime.shutdownRuntime rt; return false
+    if let some parent := gpuFile.parent then
+      IO.FS.createDirAll parent
+    -- Exact Frame 1: the clear color, atlas and scene `Vulkan.renderFrame` just painted,
+    -- at `rt.vulkan`'s device size, with the same `Prim.image` store.
+    let (rb', res) ← Vk.renderOffscreenInstanced (← ref.get) rt.vulkan.width rt.vulkan.height
+      frame.clear frame.atlas frame.scene (images := rt.vulkan.images)
+    ref.set rb'
+    match res with
+    | .error e =>
+      IO.eprintln s!"GPU readback failed for {scr.goldenFileName isDark scale120}: {e}"
+      Runtime.shutdownRuntime rt
+      return false
+    | .ok gpuFb =>
+      Vulkan.writeFramebufferPNG { rt.vulkan with framebuffer := gpuFb } gpuFile
   Runtime.shutdownRuntime rt
   return true
 
-/-- Render all 36 canonical golden PNGs (`9 screens × 2 themes × 2 scales`) into `outDir`. -/
-def renderAll36Goldens (width height : Nat) (outDir : System.FilePath) : IO UInt32 := do
+/-- Render all 36 canonical golden PNGs (`9 screens × 2 themes × 2 scales`) into `outDir`.
+`gpuOutDir? = some dir` also renders each frame through one shared Vulkan 1.3 (`lavapipe`)
+offscreen readback into `dir`, created once and destroyed in `finally`. -/
+def renderAll36Goldens (width height : Nat) (outDir : System.FilePath)
+    (gpuOutDir? : Option System.FilePath := none) : IO UInt32 := do
   IO.FS.createDirAll outDir
-  let themes : List Bool := [true, false]
-  let scales : List Nat := [120, 240]
-  let mut count : Nat := 0
-  for scr in ScreenId.all do
-    for isDark in themes do
-      for sc in scales do
-        let fname := scr.goldenFileName isDark sc
-        let fpath := outDir / fname
-        let ok ← renderSingleGoldenToFile width height scr isDark sc fpath
-        if !ok then
-          return 1
-        count := count + 1
-  IO.println s!"Rendered {count}/36 golden PNGs to {outDir}"
-  return 0
+  match gpuOutDir? with
+  | none =>
+    renderAll36GoldensCpu width height outDir none none
+  | some gpuDir =>
+    IO.FS.createDirAll gpuDir
+    match ← Vk.createOffscreenReadback false true with
+    | .error e =>
+      IO.eprintln s!"Vulkan/lavapipe offscreen readback init failed: {e}"
+      return 1
+    | .ok rb0 =>
+      let rbRef ← IO.mkRef rb0
+      try
+        renderAll36GoldensCpu width height outDir (some rbRef) (some gpuDir)
+      finally
+        Vk.destroyOffscreenReadback (← rbRef.get)
+where
+  /-- CPU golden loop, optionally mirrored through the shared offscreen readback. -/
+  renderAll36GoldensCpu (width height : Nat) (outDir : System.FilePath)
+      (rbRef : Option (IO.Ref Vk.VkOffscreenReadback)) (gpuOutDir? : Option System.FilePath) :
+      IO UInt32 := do
+    let themes : List Bool := [true, false]
+    let scales : List Nat := [120, 240]
+    let mut count : Nat := 0
+    for scr in ScreenId.all do
+      for isDark in themes do
+        for sc in scales do
+          let fname := scr.goldenFileName isDark sc
+          let fpath := outDir / fname
+          let gpuFile? := gpuOutDir?.map fun d => d / fname
+          let ok ← renderSingleGoldenToFile width height scr isDark sc fpath rbRef gpuFile?
+          if !ok then
+            return 1
+          count := count + 1
+    IO.println s!"Rendered {count}/36 golden PNGs to {outDir}"
+    return 0
 
 /-- Pack a `Scene` into `Array Vulkan.GpuPrimInstance` and stage the SSBO instance buffer
 into native scratch memory (`Vulkan.stageInstances`) during GPU benchmark frames. -/
@@ -360,6 +429,7 @@ def runDesktopBench (width height : Nat) (iterations : Nat) : IO UInt32 := do
       if scene'.size == 0 || lowered.coalescedBatchCount > lowered.rawDrawCount then
         errorCount := errorCount + 1
       let _ ← packAndStageDesktopScene rt.vulkan bw bh scene'
+      -- Keep the shaped-run LRU and glyph atlas alive across frames so hot runs hit the cache.
       rt := {
         rt with
         atlas := ac'
@@ -400,11 +470,11 @@ def main (args : List String) : IO UInt32 := do
   if let some iters := dcfg.benchIterations then
     return (← runDesktopBench rcfg.width rcfg.height iters)
   if let some allDir := dcfg.headlessGoldenAllDir then
-    return (← renderAll36Goldens rcfg.width rcfg.height allDir)
+    return (← renderAll36Goldens rcfg.width rcfg.height allDir dcfg.gpuReadbackDir)
   if let some outPath := rcfg.headlessGolden then
     let pathStr := outPath.toString
     if dcfg.screenOpt.isNone && !pathStr.endsWith ".png" then
-      return (← renderAll36Goldens rcfg.width rcfg.height outPath)
+      return (← renderAll36Goldens rcfg.width rcfg.height outPath dcfg.gpuReadbackDir)
     let scr := dcfg.screenOpt.getD .missionTranscript
     let ok ← renderSingleGoldenToFile rcfg.width rcfg.height scr rcfg.darkTheme rcfg.scale120 outPath
     return (if ok then 0 else 1)
