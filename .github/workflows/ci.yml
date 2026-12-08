@@ -307,6 +307,9 @@ jobs:
             TL_GLOBAL_JOBS=(--jobs 12)
           fi
           turbo-lean "${TL_GLOBAL_JOBS[@]}" --no-daemon --no-telemetry --max-memory-mb "${TURBO_LEAN_MAX_MEMORY_MB}" build LeanUI LeanUISpec lean-ui-selftest "${TL_JOBS[@]}" --project-dir lean --trust-domain "${TURBO_LEAN_TRUST_DOMAIN:-untrusted}"
+          if [ ! -x lean/.lake/build/bin/lean-ui-selftest ]; then
+            (cd lean && lake build lean-ui-selftest)
+          fi
 
       - name: Audit LeanUI formal specification shards via turbo-lean
         run: |
@@ -543,6 +546,9 @@ jobs:
             TL_GLOBAL_JOBS=(--jobs 12)
           fi
           turbo-lean "${TL_GLOBAL_JOBS[@]}" --no-daemon --no-telemetry --max-memory-mb "${TURBO_LEAN_MAX_MEMORY_MB}" build orb-desktop-demo "${TL_JOBS[@]}" --project-dir lean
+          if [ ! -x lean/.lake/build/bin/orb-desktop-demo ]; then
+            (cd lean && lake build orb-desktop-demo)
+          fi
 
       - name: Render 36 goldens twice and diff
         run: |
