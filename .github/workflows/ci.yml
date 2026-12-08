@@ -325,15 +325,22 @@ jobs:
           fi
           turbo-lean "${TL_GLOBAL_JOBS[@]}" --no-daemon --no-telemetry --max-memory-mb "${TURBO_LEAN_MAX_MEMORY_MB}" build LeanUI LeanUISpec lean-ui-selftest "${TL_JOBS[@]}" --project-dir lean --trust-domain "${TURBO_LEAN_TRUST_DOMAIN:-untrusted}"
           if [ ! -x lean/.lake/build/bin/lean-ui-selftest ]; then
-            command -v cc
-            command -v ld
             MULTIARCH="$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || true)"
             (cd lean && lake build lean-ui-selftest) || true
             RSP="lean/.lake/build/bin/lean-ui-selftest.rsp"
             if [ ! -x lean/.lake/build/bin/lean-ui-selftest ] && [ -n "$MULTIARCH" ] && [ -f "$RSP" ]; then
-              /usr/bin/cc -B/usr/bin -o lean/.lake/build/bin/lean-ui-selftest \
-                -L"/usr/lib/$MULTIARCH" -Wl,-rpath,"/usr/lib/$MULTIARCH" \
-                "@$RSP"
+              python3 - "$RSP" "$MULTIARCH" <<'PY'
+              import pathlib, sys
+              rsp, multi = pathlib.Path(sys.argv[1]), sys.argv[2]
+              text = rsp.read_text()
+              for lib in ("wayland-client", "xkbcommon", "freetype", "harfbuzz", "fontconfig"):
+                  so = next(pathlib.Path(f"/usr/lib/{multi}").glob(f"lib{lib}.so*"))
+                  text = text.replace(f"-l{lib}", str(so))
+              rsp.write_text(text)
+              PY
+              LLD="$(cd lean && lean --print-prefix)/bin/ld.lld"
+              "$LLD" -o lean/.lake/build/bin/lean-ui-selftest "@$RSP"
+              chmod +x lean/.lake/build/bin/lean-ui-selftest
             fi
             test -x lean/.lake/build/bin/lean-ui-selftest
           fi
@@ -594,9 +601,18 @@ jobs:
             (cd lean && lake build orb-desktop-demo) || true
             RSP="lean/.lake/build/bin/orb-desktop-demo.rsp"
             if [ ! -x lean/.lake/build/bin/orb-desktop-demo ] && [ -n "$MULTIARCH" ] && [ -f "$RSP" ]; then
-              /usr/bin/cc -B/usr/bin -o lean/.lake/build/bin/orb-desktop-demo \
-                -L"/usr/lib/$MULTIARCH" -Wl,-rpath,"/usr/lib/$MULTIARCH" \
-                "@$RSP"
+              python3 - "$RSP" "$MULTIARCH" <<'PY'
+              import pathlib, sys
+              rsp, multi = pathlib.Path(sys.argv[1]), sys.argv[2]
+              text = rsp.read_text()
+              for lib in ("wayland-client", "xkbcommon", "freetype", "harfbuzz", "fontconfig"):
+                  so = next(pathlib.Path(f"/usr/lib/{multi}").glob(f"lib{lib}.so*"))
+                  text = text.replace(f"-l{lib}", str(so))
+              rsp.write_text(text)
+              PY
+              LLD="$(cd lean && lean --print-prefix)/bin/ld.lld"
+              "$LLD" -o lean/.lake/build/bin/orb-desktop-demo "@$RSP"
+              chmod +x lean/.lake/build/bin/orb-desktop-demo
             fi
             test -x lean/.lake/build/bin/orb-desktop-demo
           fi
