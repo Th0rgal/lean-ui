@@ -172,6 +172,15 @@ jobs:
             libharfbuzz0b \
             libfontconfig1 \
             mesa-vulkan-drivers
+          MULTIARCH="$(gcc -print-multiarch 2>/dev/null || true)"
+          if [ -n "$MULTIARCH" ] && [ -d "/usr/lib/$MULTIARCH" ]; then
+            for lib in wayland-client xkbcommon freetype harfbuzz fontconfig; do
+              so="$(ls /usr/lib/$MULTIARCH/lib${lib}.so* 2>/dev/null | head -n 1 || true)"
+              if [ -n "$so" ] && [ ! -e "/usr/lib/lib${lib}.so" ]; then
+                $SUDO ln -sf "$so" "/usr/lib/lib${lib}.so"
+              fi
+            done
+          fi
 
       - name: Install elan and Lean toolchain
         if: steps.tools.outputs.preinstalled != 'true'
@@ -311,13 +320,8 @@ jobs:
           elif turbo-lean --help 2>&1 | grep -q -- '--jobs'; then
             TL_GLOBAL_JOBS=(--jobs 12)
           fi
-          MULTIARCH="$(gcc -print-multiarch 2>/dev/null || true)"
           turbo-lean "${TL_GLOBAL_JOBS[@]}" --no-daemon --no-telemetry --max-memory-mb "${TURBO_LEAN_MAX_MEMORY_MB}" build LeanUI LeanUISpec lean-ui-selftest "${TL_JOBS[@]}" --project-dir lean --trust-domain "${TURBO_LEAN_TRUST_DOMAIN:-untrusted}"
           if [ ! -x lean/.lake/build/bin/lean-ui-selftest ]; then
-            RSP="lean/.lake/build/bin/lean-ui-selftest.rsp"
-            if [ -n "$MULTIARCH" ] && [ -f "$RSP" ] && ! grep -q "/usr/lib/$MULTIARCH" "$RSP"; then
-              printf '\n-L/usr/lib/%s\n-Wl,-rpath,/usr/lib/%s\n' "$MULTIARCH" "$MULTIARCH" >> "$RSP"
-            fi
             (cd lean && lake build lean-ui-selftest)
           fi
 
@@ -500,6 +504,15 @@ jobs:
             mesa-vulkan-drivers \
             fonts-dejavu-core \
             python3
+          MULTIARCH="$(gcc -print-multiarch 2>/dev/null || true)"
+          if [ -n "$MULTIARCH" ] && [ -d "/usr/lib/$MULTIARCH" ]; then
+            for lib in wayland-client xkbcommon freetype harfbuzz fontconfig; do
+              so="$(ls /usr/lib/$MULTIARCH/lib${lib}.so* 2>/dev/null | head -n 1 || true)"
+              if [ -n "$so" ] && [ ! -e "/usr/lib/lib${lib}.so" ]; then
+                $SUDO ln -sf "$so" "/usr/lib/lib${lib}.so"
+              fi
+            done
+          fi
 
       - name: Install elan and Lean toolchain
         if: steps.tools.outputs.preinstalled != 'true'
@@ -560,13 +573,8 @@ jobs:
           elif turbo-lean --help 2>&1 | grep -q -- '--jobs'; then
             TL_GLOBAL_JOBS=(--jobs 12)
           fi
-          MULTIARCH="$(gcc -print-multiarch 2>/dev/null || true)"
           turbo-lean "${TL_GLOBAL_JOBS[@]}" --no-daemon --no-telemetry --max-memory-mb "${TURBO_LEAN_MAX_MEMORY_MB}" build orb-desktop-demo "${TL_JOBS[@]}" --project-dir lean
           if [ ! -x lean/.lake/build/bin/orb-desktop-demo ]; then
-            RSP="lean/.lake/build/bin/orb-desktop-demo.rsp"
-            if [ -n "$MULTIARCH" ] && [ -f "$RSP" ] && ! grep -q "/usr/lib/$MULTIARCH" "$RSP"; then
-              printf '\n-L/usr/lib/%s\n-Wl,-rpath,/usr/lib/%s\n' "$MULTIARCH" "$MULTIARCH" >> "$RSP"
-            fi
             (cd lean && lake build orb-desktop-demo)
           fi
 
