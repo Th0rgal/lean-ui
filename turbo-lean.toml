@@ -7,3 +7,27 @@ reject_definitional_lowering_tautology = true
 reject_identity_stubs = true
 reject_unused_param_defs = true
 reject_size_only_parsers = true
+
+[cache]
+auto_pull = true
+repo = "Th0rgal/lean-ui"
+tag = "turbo-lean-cache"
+
+[verify]
+max_mechanical_net_loc = 400
+max_mechanical_files = 12
+protected_paths = [
+  ".github/**",
+  "CODEOWNERS",
+  ".github/CODEOWNERS",
+  "turbo-lean.toml",
+  "lean/turbo-lean.toml",
+  "lean/lakefile.lean",
+  "lean/lean-toolchain",
+  "lean/lake-manifest.json",
+  "lean/LeanUI/Kernel.lean",
+  "lean/LeanUI/Spec/**",
+  "c/**",
+  "shaders/**",
+  "scripts/**",
+]

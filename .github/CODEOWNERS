@@ -1,0 +1,13 @@
+# --- Protected TCB, Specification & CI Governance ---
+/.github/CODEOWNERS                        @Th0rgal
+/.github/*                                 @Th0rgal
+/turbo-lean.toml                           @Th0rgal
+/lean/turbo-lean.toml                      @Th0rgal
+/lean/lakefile.lean                        @Th0rgal
+/lean/lean-toolchain                       @Th0rgal
+/lean/lake-manifest.json                   @Th0rgal
+/lean/LeanUI/Kernel.lean                   @Th0rgal
+/lean/LeanUI/Spec/*                        @Th0rgal
+/c/*                                       @Th0rgal
+/shaders/*                                 @Th0rgal
+/scripts/*                                 @Th0rgal
