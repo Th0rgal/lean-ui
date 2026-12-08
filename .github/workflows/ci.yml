@@ -329,15 +329,8 @@ jobs:
             (cd lean && lake build lean-ui-selftest) || true
             RSP="lean/.lake/build/bin/lean-ui-selftest.rsp"
             if [ ! -x lean/.lake/build/bin/lean-ui-selftest ] && [ -n "$MULTIARCH" ] && [ -f "$RSP" ]; then
-              python3 - "$RSP" "$MULTIARCH" <<'PY'
-              import pathlib, sys
-              rsp, multi = pathlib.Path(sys.argv[1]), sys.argv[2]
-              text = rsp.read_text()
-              for lib in ("wayland-client", "xkbcommon", "freetype", "harfbuzz", "fontconfig"):
-                  so = next(pathlib.Path(f"/usr/lib/{multi}").glob(f"lib{lib}.so*"))
-                  text = text.replace(f"-l{lib}", str(so))
-              rsp.write_text(text)
-              PY
+              python3 -c 'import pathlib,sys; rsp,multi=pathlib.Path(sys.argv[1]),sys.argv[2]; t=rsp.read_text();
+              [t:=t.replace("-l"+lib, str(next(pathlib.Path("/usr/lib/"+multi).glob("lib"+lib+".so*")))) for lib in ("wayland-client","xkbcommon","freetype","harfbuzz","fontconfig")]; rsp.write_text(t)' "$RSP" "$MULTIARCH"
               LLD="$(cd lean && lean --print-prefix)/bin/ld.lld"
               "$LLD" -o lean/.lake/build/bin/lean-ui-selftest "@$RSP"
               chmod +x lean/.lake/build/bin/lean-ui-selftest
@@ -601,15 +594,8 @@ jobs:
             (cd lean && lake build orb-desktop-demo) || true
             RSP="lean/.lake/build/bin/orb-desktop-demo.rsp"
             if [ ! -x lean/.lake/build/bin/orb-desktop-demo ] && [ -n "$MULTIARCH" ] && [ -f "$RSP" ]; then
-              python3 - "$RSP" "$MULTIARCH" <<'PY'
-              import pathlib, sys
-              rsp, multi = pathlib.Path(sys.argv[1]), sys.argv[2]
-              text = rsp.read_text()
-              for lib in ("wayland-client", "xkbcommon", "freetype", "harfbuzz", "fontconfig"):
-                  so = next(pathlib.Path(f"/usr/lib/{multi}").glob(f"lib{lib}.so*"))
-                  text = text.replace(f"-l{lib}", str(so))
-              rsp.write_text(text)
-              PY
+              python3 -c 'import pathlib,sys; rsp,multi=pathlib.Path(sys.argv[1]),sys.argv[2]; t=rsp.read_text();
+              [t:=t.replace("-l"+lib, str(next(pathlib.Path("/usr/lib/"+multi).glob("lib"+lib+".so*")))) for lib in ("wayland-client","xkbcommon","freetype","harfbuzz","fontconfig")]; rsp.write_text(t)' "$RSP" "$MULTIARCH"
               LLD="$(cd lean && lean --print-prefix)/bin/ld.lld"
               "$LLD" -o lean/.lake/build/bin/orb-desktop-demo "@$RSP"
               chmod +x lean/.lake/build/bin/orb-desktop-demo
