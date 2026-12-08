@@ -333,7 +333,7 @@ jobs:
             if [ ! -x lean/.lake/build/bin/lean-ui-selftest ] && [ -n "$MULTIARCH" ] && [ -f "$RSP" ]; then
               cc -o lean/.lake/build/bin/lean-ui-selftest \
                 -L"/usr/lib/$MULTIARCH" -Wl,-rpath,"/usr/lib/$MULTIARCH" \
-                -fuse-ld=lld "@$RSP"
+                "@$RSP"
             fi
             test -x lean/.lake/build/bin/lean-ui-selftest
           fi
@@ -596,7 +596,7 @@ jobs:
             if [ ! -x lean/.lake/build/bin/orb-desktop-demo ] && [ -n "$MULTIARCH" ] && [ -f "$RSP" ]; then
               cc -o lean/.lake/build/bin/orb-desktop-demo \
                 -L"/usr/lib/$MULTIARCH" -Wl,-rpath,"/usr/lib/$MULTIARCH" \
-                -fuse-ld=lld "@$RSP"
+                "@$RSP"
             fi
             test -x lean/.lake/build/bin/orb-desktop-demo
           fi
