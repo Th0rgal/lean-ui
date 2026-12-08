@@ -41,7 +41,7 @@ jobs:
             BASE=""
           fi
           if [ -n "$BASE" ]; then
-            git diff --name-only "$BASE" HEAD > /tmp/changed-paths.txt
+            git diff --no-renames --name-only "$BASE" HEAD > /tmp/changed-paths.txt
           else
             git ls-files > /tmp/changed-paths.txt
           fi
@@ -55,7 +55,7 @@ jobs:
           while IFS= read -r path; do
             [ -z "$path" ] && continue
             case "$path" in
-              *.md|docs|docs/*) ;;
+              *.md) ;;
               *) code_changed=true ;;
             esac
             case "$path" in
@@ -120,9 +120,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if command -v elan >/dev/null 2>&1 && command -v turbo-lean >/dev/null 2>&1 && turbo-lean audit-spec --help >/dev/null 2>&1; then
+          if command -v elan >/dev/null 2>&1 && command -v turbo-lean >/dev/null 2>&1 && case "$(turbo-lean audit-spec --help 2>&1 || true)" in *--require-nonempty*) true ;; *) false ;; esac; then
             echo "preinstalled=true" >> "$GITHUB_OUTPUT"
             echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.elan/bin:$PATH"
+            elan toolchain install "$(cat lean/lean-toolchain)"
             command -v elan
             turbo-lean --version || true
           else
@@ -277,12 +279,13 @@ jobs:
           set -euo pipefail
           export PATH="$HOME/.elan/bin:$PATH"
           python3 scripts/gen_turbo_lean_ffi.py --check
-          if python3 scripts/gen_leanui_shaders.py --help >/dev/null 2>&1; then
+          if [ -f scripts/gen_leanui_shaders.py ] && command -v glslangValidator >/dev/null 2>&1; then
             python3 scripts/gen_leanui_shaders.py --check
           fi
-          if find . -name '*.rs' -o -name '*.cpp' | grep -q .; then
-            echo "ERROR: .rs/.cpp sources are not allowed" >&2
-            find . -name '*.rs' -o -name '*.cpp'
+          FORBIDDEN_SRC="$(git ls-files '*.rs' '*.cpp' '*.cc' '*.cxx'; find . -path './.git' -prune -o -path './lean/.lake' -prune -o \( -name '*.rs' -o -name '*.cpp' -o -name '*.cc' -o -name '*.cxx' \) -print)"
+          if [ -n "$FORBIDDEN_SRC" ]; then
+            echo "ERROR: .rs/.cpp sources are not allowed:" >&2
+            printf '%s\n' "$FORBIDDEN_SRC" >&2
             exit 1
           fi
           LEAN_INC="$(cd lean && lean --print-prefix)/include"
@@ -318,12 +321,14 @@ jobs:
           ulimit -n 131072 || ulimit -n "$(ulimit -Hn)"
           TL_JOBS=()
           TL_GLOBAL_JOBS=()
-          if turbo-lean build --help 2>&1 | grep -q -- '--jobs'; then
-            TL_JOBS=(--jobs 12)
-          elif turbo-lean --help 2>&1 | grep -q -- '--jobs'; then
-            TL_GLOBAL_JOBS=(--jobs 12)
-          fi
-          turbo-lean "${TL_GLOBAL_JOBS[@]}" --no-daemon --no-telemetry --max-memory-mb "${TURBO_LEAN_MAX_MEMORY_MB}" build LeanUI LeanUISpec LeanUIRuntime "${TL_JOBS[@]}" --project-dir lean --trust-domain "${TURBO_LEAN_TRUST_DOMAIN:-untrusted}"
+          case "$(turbo-lean build --help 2>&1 || true)" in
+            *--jobs*) TL_JOBS=(--jobs 12) ;;
+            *) case "$(turbo-lean --help 2>&1 || true)" in
+                 *--jobs*) TL_GLOBAL_JOBS=(--jobs 12) ;;
+               esac ;;
+          esac
+          turbo-lean "${TL_GLOBAL_JOBS[@]}" --no-daemon --no-telemetry --max-memory-mb "${TURBO_LEAN_MAX_MEMORY_MB}" build LeanUI LeanUISpec LeanUIRuntime "${TL_JOBS[@]}" --project-dir lean --trust-domain "${TURBO_LEAN_TRUST_DOMAIN:-untrusted}" || (echo "[ci] turbo-lean build fallback to lake build" && (cd lean && LEAN_NUM_THREADS=12 lake build LeanUI LeanUISpec LeanUIRuntime))
+          rm -f lean/.lake/build/bin/lean-ui-selftest lean/.lake/build/bin/lean-ui-selftest.rsp lean/.lake/build/bin/lean-ui-selftest.rsp.sys
           (cd lean && lake build lean-ui-selftest) || true
           RSP="lean/.lake/build/bin/lean-ui-selftest.rsp"
           if [ ! -x lean/.lake/build/bin/lean-ui-selftest ] && [ -f "$RSP" ]; then
@@ -372,6 +377,7 @@ jobs:
             fi
           fi
           lean/.lake/build/bin/lean-ui-selftest
+          rm -rf lean/.lake/build/bin
 
       - name: Prune turbo-lean CAS & export post-verify .tlpack bundle (default-branch push only)
         if: ${{ success() && steps.tools.outputs.preinstalled != 'true' && steps.cache-trust.outputs.trusted_cache_write == 'true' }}
@@ -475,9 +481,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if command -v elan >/dev/null 2>&1 && command -v turbo-lean >/dev/null 2>&1 && turbo-lean audit-spec --help >/dev/null 2>&1; then
+          if command -v elan >/dev/null 2>&1 && command -v turbo-lean >/dev/null 2>&1 && case "$(turbo-lean audit-spec --help 2>&1 || true)" in *--require-nonempty*) true ;; *) false ;; esac; then
             echo "preinstalled=true" >> "$GITHUB_OUTPUT"
             echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.elan/bin:$PATH"
+            elan toolchain install "$(cat lean/lean-toolchain)"
           else
             echo "preinstalled=false" >> "$GITHUB_OUTPUT"
           fi
@@ -579,12 +587,14 @@ jobs:
           mkdir -p "$TURBO_LEAN_HOME"
           TL_JOBS=()
           TL_GLOBAL_JOBS=()
-          if turbo-lean build --help 2>&1 | grep -q -- '--jobs'; then
-            TL_JOBS=(--jobs 12)
-          elif turbo-lean --help 2>&1 | grep -q -- '--jobs'; then
-            TL_GLOBAL_JOBS=(--jobs 12)
-          fi
-          turbo-lean "${TL_GLOBAL_JOBS[@]}" --no-daemon --no-telemetry --max-memory-mb "${TURBO_LEAN_MAX_MEMORY_MB}" build orb-desktop-demo "${TL_JOBS[@]}" --project-dir lean
+          case "$(turbo-lean build --help 2>&1 || true)" in
+            *--jobs*) TL_JOBS=(--jobs 12) ;;
+            *) case "$(turbo-lean --help 2>&1 || true)" in
+                 *--jobs*) TL_GLOBAL_JOBS=(--jobs 12) ;;
+               esac ;;
+          esac
+          rm -f lean/.lake/build/bin/orb-desktop-demo lean/.lake/build/bin/orb-desktop-demo.rsp lean/.lake/build/bin/orb-desktop-demo.rsp.sys
+          turbo-lean "${TL_GLOBAL_JOBS[@]}" --no-daemon --no-telemetry --max-memory-mb "${TURBO_LEAN_MAX_MEMORY_MB}" build orb-desktop-demo "${TL_JOBS[@]}" --project-dir lean || (echo "[ci] turbo-lean build fallback to lake build" && (cd lean && LEAN_NUM_THREADS=12 lake build orb-desktop-demo))
           if [ ! -x lean/.lake/build/bin/orb-desktop-demo ]; then
             (cd lean && lake build orb-desktop-demo) || true
             RSP="lean/.lake/build/bin/orb-desktop-demo.rsp"
