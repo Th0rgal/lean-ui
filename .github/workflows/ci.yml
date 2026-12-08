@@ -166,6 +166,11 @@ jobs:
             libfreetype-dev \
             libharfbuzz-dev \
             libfontconfig1-dev \
+            libwayland-client0 \
+            libxkbcommon0 \
+            libfreetype6 \
+            libharfbuzz0b \
+            libfontconfig1 \
             mesa-vulkan-drivers
 
       - name: Install elan and Lean toolchain
@@ -482,6 +487,11 @@ jobs:
             libfreetype-dev \
             libharfbuzz-dev \
             libfontconfig1-dev \
+            libwayland-client0 \
+            libxkbcommon0 \
+            libfreetype6 \
+            libharfbuzz0b \
+            libfontconfig1 \
             mesa-vulkan-drivers \
             fonts-dejavu-core \
             python3
