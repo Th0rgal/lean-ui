@@ -1,6 +1,7 @@
 import LeanUI.Defs
 import LeanUI.Kernel
 import LeanUI.Style
+import LeanUI.V2Defs
 /-!
 # LeanUI.Layout — pure two-axis Flexbox, inline text run wrapping, scroll clipping, and `LayoutCache`
 -/
@@ -59,46 +60,94 @@ structure WrappedLine where
   ySub : SubPx := 0
   deriving DecidableEq, Repr, Inhabited
 
-/-- Place a list of glyphs left-to-right starting at `(curX, ySub)`. -/
-def placeGlyphs (curX ySub : SubPx) (color : Color) : List ShapedGlyph → List PositionedGlyph × SubPx
-  | [] => ([], curX)
+/-- Place glyphs left-to-right into a flat accumulator. Same order and end-x as the list fold. -/
+def placeGlyphsInto (acc : Array PositionedGlyph) (curX ySub : SubPx) (color : Color) :
+    List ShapedGlyph → Array PositionedGlyph × SubPx
+  | [] => (acc, curX)
   | g :: gs =>
     let pg : PositionedGlyph := { glyph := g, relX := curX, relY := ySub, color := color }
-    let (rest, endX) := placeGlyphs (curX + g.xAdvance) ySub color gs
-    (pg :: rest, endX)
+    placeGlyphsInto (acc.push pg) (curX + g.xAdvance) ySub color gs
 
-/-- Wrap a sequence of `InlineRun`s into lines of width at most `maxWidthSub` (when `maxWidthSub > 0`). -/
-def wrapInlineRunsAux (maxWidthSub defaultLineHeight : SubPx)
-    (curGlyphs : List PositionedGlyph) (curX curLineH curY : SubPx) :
-    List InlineRun → List WrappedLine
+/-- Place a list of glyphs left-to-right starting at `(curX, ySub)`. -/
+def placeGlyphs (curX ySub : SubPx) (color : Color) (gs : List ShapedGlyph) :
+    List PositionedGlyph × SubPx :=
+  let (acc, endX) := placeGlyphsInto #[] curX ySub color gs
+  (acc.toList, endX)
+
+/-- One completed line still stored as a flat glyph array. -/
+structure WrapAcc where
+  glyphs : Array PositionedGlyph := #[]
+  widthSub : SubPx := 0
+  heightSub : SubPx := 0
+  ySub : SubPx := 0
+  hardBreakAfter : Bool := false
+
+/-- Tail-recursive wrap. Glyphs stay in an `Array` until each `WrappedLine` is emitted. -/
+def wrapInlineRunsGo (maxWidthSub defaultLineHeight : SubPx)
+    (curGlyphs : Array PositionedGlyph) (curX curLineH curY : SubPx)
+    (acc : Array WrapAcc) (runs : List InlineRun) : Array WrapAcc :=
+  match runs with
   | [] =>
-    if curGlyphs.isEmpty then []
-    else [{ glyphs := curGlyphs, widthSub := curX, heightSub := max curLineH defaultLineHeight, ySub := curY }]
+    if curGlyphs.isEmpty then acc
+    else
+      acc.push {
+        glyphs := curGlyphs
+        widthSub := curX
+        heightSub := max curLineH defaultLineHeight
+        ySub := curY
+      }
   | r :: rs =>
     let runAdv := r.advance
     let runH := max r.style.lineHeightSub defaultLineHeight
     let wraps := maxWidthSub > 0 && curX > 0 && curX + runAdv > maxWidthSub
     if wraps then
-      let completedLine : WrappedLine :=
-        { glyphs := curGlyphs, widthSub := curX, heightSub := max curLineH defaultLineHeight, ySub := curY }
-      let nextY := curY + completedLine.heightSub
-      let (placed, nextX) := placeGlyphs 0 nextY r.style.color r.glyphs
+      let completedH := max curLineH defaultLineHeight
+      let nextY := curY + completedH
+      let acc' := acc.push {
+        glyphs := curGlyphs
+        widthSub := curX
+        heightSub := completedH
+        ySub := curY
+      }
+      let (placed, nextX) := placeGlyphsInto #[] 0 nextY r.style.color r.glyphs
       if r.hardBreakAfter then
-        let hardLine : WrappedLine :=
-          { hardBreakAfter := true, glyphs := placed, widthSub := nextX, heightSub := runH, ySub := nextY }
-        completedLine :: hardLine :: wrapInlineRunsAux maxWidthSub defaultLineHeight [] 0 0 (nextY + runH) rs
+        let acc'' := acc'.push {
+          hardBreakAfter := true
+          glyphs := placed
+          widthSub := nextX
+          heightSub := runH
+          ySub := nextY
+        }
+        wrapInlineRunsGo maxWidthSub defaultLineHeight #[] 0 0 (nextY + runH) acc'' rs
       else
-        completedLine :: wrapInlineRunsAux maxWidthSub defaultLineHeight placed nextX runH nextY rs
+        wrapInlineRunsGo maxWidthSub defaultLineHeight placed nextX runH nextY acc' rs
     else
       let lineH' := max curLineH runH
-      let (placed, nextX) := placeGlyphs curX curY r.style.color r.glyphs
-      let merged := curGlyphs ++ placed
+      let (merged, nextX) := placeGlyphsInto curGlyphs curX curY r.style.color r.glyphs
       if r.hardBreakAfter then
-        let hardLine : WrappedLine :=
-          { hardBreakAfter := true, glyphs := merged, widthSub := nextX, heightSub := lineH', ySub := curY }
-        hardLine :: wrapInlineRunsAux maxWidthSub defaultLineHeight [] 0 0 (curY + lineH') rs
+        let acc' := acc.push {
+          hardBreakAfter := true
+          glyphs := merged
+          widthSub := nextX
+          heightSub := lineH'
+          ySub := curY
+        }
+        wrapInlineRunsGo maxWidthSub defaultLineHeight #[] 0 0 (curY + lineH') acc' rs
       else
-        wrapInlineRunsAux maxWidthSub defaultLineHeight merged nextX lineH' curY rs
+        wrapInlineRunsGo maxWidthSub defaultLineHeight merged nextX lineH' curY acc rs
+
+/-- Wrap a sequence of `InlineRun`s into lines of width at most `maxWidthSub` (when `maxWidthSub > 0`). -/
+def wrapInlineRunsAux (maxWidthSub defaultLineHeight : SubPx)
+    (curGlyphs : List PositionedGlyph) (curX curLineH curY : SubPx)
+    (runs : List InlineRun) : List WrappedLine :=
+  let acc := wrapInlineRunsGo maxWidthSub defaultLineHeight curGlyphs.toArray curX curLineH curY #[] runs
+  acc.toList.map fun w => {
+    hardBreakAfter := w.hardBreakAfter
+    glyphs := w.glyphs.toList
+    widthSub := w.widthSub
+    heightSub := w.heightSub
+    ySub := w.ySub
+  }
 
 /-- Wrap inline runs into top-to-bottom `WrappedLine`s and compute bounding `(widthSub, heightSub)`. -/
 def wrapInlineRuns (maxWidthSub defaultLineHeight : SubPx) (runs : List InlineRun) :
@@ -330,20 +379,80 @@ def toFlexItem (axis : Axis) (s : BoxStyle) (measuredW measuredH : SubPx) : Flex
       minMain := s.minHeight + marH,
       maxMain := s.maxHeight + marH }
 
-/-- Solve main-axis child sizes using `Kernel.flexMainClamped` when growing and `Kernel.flexShrink` when overflowing. -/
+/-- Open `maxMain` used when a child does not name a tight cap (`BoxStyle` default). -/
+def openMaxMain : Nat := 1048576 * subPerPx + 1048576 * subPerPx
+
+/-- Flat flex arena: children of each node are the contiguous span `[childBegin, childEnd)`. -/
+structure FlexArena where
+  nodes : Array LeanUI.V2.ArenaFlexNode := #[]
+  deriving Inhabited
+
+namespace FlexArena
+
+/-- `ArenaValid`: every stored span is inside the array. -/
+def valid (a : FlexArena) : Prop :=
+  LeanUI.V2.ArenaValid a.nodes
+
+/-- Push one childless item. The new node is a valid empty span at the end. -/
+def pushLeaf (a : FlexArena) (item : FlexItem) : FlexArena :=
+  { a with nodes := a.nodes.push { item := item, childBegin := a.nodes.size, childEnd := a.nodes.size } }
+
+/-- Allocate `kids` as one contiguous span, then the parent that owns that span.
+`childBegin ≤ childEnd ≤ nodes.size` holds by construction. -/
+def pushSpan (a : FlexArena) (item : FlexItem) (kids : Array FlexItem) : FlexArena :=
+  let begin := a.nodes.size
+  let withKids := kids.foldl (fun arr k => arr.push {
+    item := k, childBegin := begin + kids.size, childEnd := begin + kids.size
+  }) a.nodes
+  { nodes := withKids.push { item := item, childBegin := begin, childEnd := begin + kids.size } }
+
+end FlexArena
+
+/-- Main sizes of a node's children. Uses the clamped arena kernel when any child
+has a tight `maxMain`; otherwise the unclamped arena kernel. `none` if the span
+is not inside the arena. -/
+def arenaMainSizes (avail : Nat) (arena : FlexArena) (n : LeanUI.V2.ArenaFlexNode) : Option (List Nat) :=
+  if n.childBegin ≤ n.childEnd ∧ n.childEnd ≤ arena.nodes.size then
+    let slice := LeanUI.V2.arenaSlice arena.nodes n.childBegin n.childEnd
+    let tight := slice.any fun it => it.maxMain < openMaxMain
+    if tight then LeanUI.V2.arenaFlexMainClamped avail arena.nodes n
+    else LeanUI.V2.arenaFlexMain avail arena.nodes n
+  else
+    none
+
+/-- Build a one-level arena whose parent span is exactly `items`, in order. -/
+def flexItemsArena (items : List FlexItem) : FlexArena × LeanUI.V2.ArenaFlexNode :=
+  let kids := items.toArray
+  let arena := FlexArena.pushSpan {} { basis := 0, grow := 0, maxMain := openMaxMain } kids
+  let last := arena.nodes.size - 1
+  if h : last < arena.nodes.size then
+    (arena, arena.nodes[last])
+  else
+    (arena, { item := { basis := 0, grow := 0, maxMain := openMaxMain }, childBegin := 0, childEnd := 0 })
+
+/-- Arena-backed main-axis sizes. Agrees with `flexMain` / `flexMainClamped` on the same items. -/
+def layoutFlexChildren (avail : Nat) (items : List FlexItem) : List Nat :=
+  let (arena, parent) := flexItemsArena items
+  match arenaMainSizes avail arena parent with
+  | some sizes => sizes
+  | none =>
+    if items.any fun it => it.maxMain < openMaxMain then flexMainClamped avail items
+    else flexMain avail items
+
+/-- Solve main-axis child sizes. Overflow still shrinks; growth goes through the flat arena. -/
 def solveFlexMain (axis : Axis) (availMain : SubPx) (children : List LayoutNode)
     (measures : List (SubPx × SubPx)) : List SubPx :=
   let items := (children.zip measures).map fun (c, (mw, mh)) =>
     toFlexItem axis c.styleOf mw mh
   let basesSum := (items.map (·.basis)).sum
   if basesSum ≤ availMain then
-    flexMainClamped availMain items
+    layoutFlexChildren availMain items
   else
     let weights := children.map fun c => c.styleOf.shrink
     if weights.sum > 0 then
       flexShrink availMain items weights
     else
-      flexMainClamped availMain items
+      layoutFlexChildren availMain items
 
 /-- Compute main-axis starting offset and inter-item spacing for `Justify`. -/
 def computeJustifyOffsets (justify : Justify) (availMain usedMain baseGap count : SubPx) : SubPx × SubPx :=
@@ -541,10 +650,40 @@ where
     | [] => acc
     | n :: ns => hashLayoutNodeList (mixU64 acc (hashLayoutNode n)) ns
 
-/-- Content-hashed layout cache built directly on `Kernel.HashCache`. -/
-abbrev LayoutCache := HashCache ComputedBox
+/-- Deterministic 64-bit FNV-1a/Mix64 of content plus constraints. Same bits as `hashLayoutCacheKey`. -/
+@[inline] def hashLayoutKey (k : LayoutCacheKey) : UInt64 :=
+  hashLayoutCacheKey k
 
-/-- Compute or retrieve a cached `ComputedBox` tree using `Kernel.HashCache`. -/
+/-- Content-hashed layout cache. The bounded LRU (`cap := 512`) is the store;
+`entries` mirrors it so existing `HashCache` field access still typechecks.
+Defaults keep `{}` and every current caller valid. -/
+structure LayoutCache where
+  entries : List (UInt64 × ComputedBox) := []
+  lru : LeanUI.V2.LruCache ComputedBox := { cap := 512 }
+  hits : Nat := 0
+  misses : Nat := 0
+  deriving Inhabited
+
+namespace LayoutCache
+
+@[inline] def lookup (c : LayoutCache) (hash : LayoutCacheKey → UInt64) (k : LayoutCacheKey) :
+    Option ComputedBox :=
+  c.lru.lookup hash k
+
+/-- Insert into the bounded LRU and keep `entries` equal to the surviving window. -/
+def insert (c : LayoutCache) (hash : LayoutCacheKey → UInt64) (k : LayoutCacheKey)
+    (v : ComputedBox) : LayoutCache :=
+  let lru' := c.lru.insert hash k v
+  { c with lru := lru', entries := lru'.entries }
+
+/-- Hits per thousand lookups. Zero when nothing has been looked up. -/
+def hitRatePermille (c : LayoutCache) : Nat :=
+  let total := c.hits + c.misses
+  if total = 0 then 0 else c.hits * 1000 / total
+
+end LayoutCache
+
+/-- Compute or retrieve a cached `ComputedBox`. Hits and misses are counted. -/
 def layoutWithCache (cache : LayoutCache) (scale120 : Nat) (focusOwner : Option EntityId)
     (focusColor : Color) (availW availH : SubPx) (root : LayoutNode) : ComputedBox × LayoutCache :=
   let key : LayoutCacheKey := {
@@ -554,11 +693,14 @@ def layoutWithCache (cache : LayoutCache) (scale120 : Nat) (focusOwner : Option 
     scale120 := scale120
     focusOwner := focusOwner
   }
-  match cache.lookup hashLayoutCacheKey key with
-  | some computed => (computed, cache)
+  match cache.lookup hashLayoutKey key with
+  | some computed =>
+    let lru' := cache.lru.touch hashLayoutKey key
+    (computed, { cache with hits := cache.hits + 1, lru := lru', entries := lru'.entries })
   | none =>
     let computed := layoutNode scale120 focusOwner focusColor 0 0 availW availH root
-    (computed, cache.insert hashLayoutCacheKey key computed)
+    let cache' := cache.insert hashLayoutKey key computed
+    (computed, { cache' with misses := cache.misses + 1 })
 
 end LeanUI
 
