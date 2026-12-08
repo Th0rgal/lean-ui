@@ -2,6 +2,7 @@ import LeanUI.Defs
 import LeanUI.Text
 import LeanUI.Shaders
 import LeanUI.VulkanSwapchain
+import LeanUI.V2Defs
 /-!
 # LeanUI.VulkanPipeline — Phase 2 Instanced GPU SDF, Glyph Atlas, Offscreen Layers, Blur & Readback
 
@@ -57,6 +58,10 @@ structure LoweredFrame where
   ops : Array RenderOp := #[]
   needsLayers : Bool := false
   needsBlur : Bool := false
+  /-- Draw calls emitted before instanced coalescing (`pushDraw` splits). -/
+  rawDrawCount : Nat := 0
+  /-- `drawBatch` ops remaining after scissor-union and disjoint-reorder coalescing. -/
+  coalescedBatchCount : Nat := 0
 
 @[inline] private def intersectRectLocal (a b : Rect) : Rect :=
   let x0 := max a.x b.x
@@ -64,6 +69,103 @@ structure LoweredFrame where
   let x1 := max x0 (min a.right b.right)
   let y1 := max y0 (min a.bottom b.bottom)
   { x := x0, y := y0, w := x1 - x0, h := y1 - y0 }
+
+/-- Half-open containment: every device pixel of `inner` is a pixel of `outer`. -/
+@[inline] def rectInside (inner outer : Rect) : Bool :=
+  !inner.isEmpty && outer.x ≤ inner.x && outer.y ≤ inner.y &&
+    inner.right ≤ outer.right && inner.bottom ≤ outer.bottom
+
+/-- Axis-aligned disjointness (`LeanUI.V2.rectsDisjoint`), decided on `Int` comparisons. -/
+@[inline] def rectsDisjointB (a b : Rect) : Bool :=
+  a.right ≤ b.x || b.right ≤ a.x || a.bottom ≤ b.y || b.bottom ≤ a.y
+
+/-- `vkCmdSetScissor` clips to the intersection of the dynamic scissor and the render area,
+so a widened scissor stays inside the active clip. -/
+@[inline] def widenScissor (sc1 sc2 activeClip : Rect) : Rect :=
+  intersectRectLocal (sc1.union sc2) activeClip
+
+/-- A draw is unclipped by its own scissor when every instance `dst` lies strictly inside it.
+`roundedClipIdx` still applies any rounded clip in the shader, so a wider axis-aligned scissor
+cannot leak a rounded corner. -/
+def batchUnclipped (insts : Array GpuPrimRecord) (first count : Nat) (sc : Rect) : Bool :=
+  Id.run do
+    let mut i := 0
+    while i < count do
+      let idx := first + i
+      if idx >= insts.size then return false
+      let dst := insts[idx]!.dst
+      if !rectInside dst sc then return false
+      i := i + 1
+    return count > 0
+
+/-- One `DrawPrim` per instanced draw, so `LeanUI.V2.coalesceBatches` sees the pre-merge splits.
+`pipeline` is the SDF pipeline (always 0 here); `clip` is the dynamic scissor. -/
+def drawPrimsOf (ops : Array RenderOp) : List LeanUI.V2.DrawPrim :=
+  ops.toList.filterMap fun
+    | .drawBatch _ _ sc => some { rect := sc, pipeline := 0, clip := some sc }
+    | _ => none
+
+/-- Batches that share a pipeline and a scissor, via the v2 reference coalescer. -/
+def v2BatchesOf (ops : Array RenderOp) : List LeanUI.V2.DrawBatch :=
+  LeanUI.V2.coalesceBatches (drawPrimsOf ops)
+
+private def countDrawBatches (ops : Array RenderOp) : Nat :=
+  ops.foldl (fun n op => match op with | .drawBatch _ _ _ => n + 1 | _ => n) 0
+
+/-- Merge two adjacent instanced draws into one contiguous `vkCmdDraw` (`first`..`first+count`).
+Same-scissor draws merge when the instance ranges abut.
+A scissor union is taken only when every instance `dst` of both batches lies inside its own
+scissor, which is exactly the case where the two scissors differ because each was clamped to
+its own `dst`: widening to `Rect.union sc1 sc2 ∩ activeClip` then covers no new pixel
+(`roundedClipIdx` still clips rounded corners in the shader). A `dst` that sticks out of its
+scissor is a real clip and is never widened.
+Disjoint adjacent draws merge under the same rule when every `dst` pair is
+`LeanUI.V2.rectsDisjoint`. Overlapping draws are never swapped: a merge never looks past
+the previous op, so an intervening batch stays in place and is never drawn twice. -/
+private def tryMergeDraws (insts : Array GpuPrimRecord) (activeClip : Rect)
+    (d1 d2 : RenderOp) : Option RenderOp :=
+  match d1, d2 with
+  | .drawBatch f1 c1 sc1, .drawBatch f2 c2 sc2 =>
+    if f1 + c1 != f2 then none
+    else
+      let same := sc1 == sc2
+      let unionOk := batchUnclipped insts f1 c1 sc1 && batchUnclipped insts f2 c2 sc2
+      let disjointOk := Id.run do
+        let mut i := 0
+        while i < c1 do
+          let mut j := 0
+          while j < c2 do
+            let a := insts[f1 + i]?.map (·.dst) |>.getD ⟨0, 0, 0, 0⟩
+            let b := insts[f2 + j]?.map (·.dst) |>.getD ⟨0, 0, 0, 0⟩
+            if !rectsDisjointB a b then return false
+            j := j + 1
+          i := i + 1
+        return c1 > 0 && c2 > 0
+      if same || unionOk || disjointOk then
+        let sc := if same then sc1 else widenScissor sc1 sc2 activeClip
+        some (.drawBatch f1 (c1 + c2) sc)
+      else none
+  | _, _ => none
+
+/-- Coalesce compatible adjacent instanced SDF draws. Non-draw ops are barriers: a merge never
+crosses a layer, blur, or shadow, and never reorders past an intervening batch. -/
+def coalesceDrawOps (insts : Array GpuPrimRecord) (ops : Array RenderOp)
+    (activeClip : Rect := ⟨0, 0, 0, 0⟩) : Array RenderOp := Id.run do
+  let clip := if activeClip.isEmpty then
+      insts.foldl (fun a r => if a.isEmpty then r.dst else a.union r.dst) (⟨0, 0, 0, 0⟩ : Rect)
+    else activeClip
+  let mut acc : Array RenderOp := #[]
+  for op in ops do
+    match op with
+    | .drawBatch _ _ _ =>
+      match acc.back? with
+      | some prev =>
+        match tryMergeDraws insts clip prev op with
+        | some merged => acc := acc.pop.push merged
+        | none => acc := acc.push op
+      | none => acc := acc.push op
+    | other => acc := acc.push other
+  return acc
 
 /-- Purely lower a `Scene` into `GpuPrimRecord`s, `RoundedClipNode`s, and ordered `RenderOp`s. -/
 def lowerScene (vw vh : Nat) (scene : Scene) (images : ImageStore := #[]) : LoweredFrame := Id.run do
@@ -258,7 +360,13 @@ def lowerScene (vw vh : Nat) (scene : Scene) (images : ImageStore := #[]) : Lowe
           ops := pushDraw ops i0 curClip
       | _ => pure ()
 
-  return { instances := insts, clips, ops, needsLayers, needsBlur }
+  let rawDraws := countDrawBatches ops
+  let coalesced := coalesceDrawOps insts ops vp
+  return {
+    instances := insts, clips, ops := coalesced, needsLayers, needsBlur
+    rawDrawCount := rawDraws
+    coalescedBatchCount := countDrawBatches coalesced
+  }
 
 /-- Serialize `Array GpuPrimRecord` into tightly packed 80-byte `std430` records. -/
 def packPrimRecords (insts : Array GpuPrimRecord) : ByteArray := Id.run do
