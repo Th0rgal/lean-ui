@@ -165,6 +165,10 @@ structure RuntimeState (σ : Type) where
   sessionId : UInt64 := 0
   framesRendered : Nat := 0
   quiescentSkips : Nat := 0
+  /-- Previous declarative widget root, for fine-grained subtree damage. -/
+  prevWidgetRoot : Option WidgetNode := none
+  /-- Frames whose damage was narrowed by `cullSubtreeDamage` instead of a full repaint. -/
+  subtreeCullCount : Nat := 0
   presentCount : Nat := 0
   frameCallbackSkips : Nat := 0
   lastFrameTotalNs : UInt64 := 0
@@ -186,6 +190,29 @@ def viewportDeviceRect (rt : RuntimeState σ) : Rect :=
 /-- Mark the entire viewport dirty and force a full repaint (bypassing incremental scene diffing). -/
 @[inline] def markFullDamage (rt : RuntimeState σ) : RuntimeState σ :=
   { rt.markDirty rt.viewportDeviceRect with forceFullRepaint := true }
+
+/-- Narrow `rt.damage` to the dirty subtree of `next` against `prevWidgetRoot`.
+An all-clean tree (`cullSubtreeDamage` = `none` and no prior damage) leaves
+`needsRedraw = false`. A dirty subtree unions both old and new outward device rects.
+Pass `full := true` to keep a viewport-sized repaint (resize, scale, first frame). -/
+def applySubtreeDamage (rt : RuntimeState σ) (next : WidgetNode)
+    (prevLayout nextLayout : Rect) (full : Bool := false) : RuntimeState σ :=
+  if full || rt.forceFullRepaint then
+    { rt with prevWidgetRoot := some next }
+  else
+    let (tree, dirty) :=
+      diffWidgetTreesToDamage rt.wayland.scale120 rt.prevWidgetRoot next (prevLayout, nextLayout)
+    let culled := sceneDiffDamage rt.wayland.scale120 tree
+    if !dirty && rt.damage.isNone then
+      { rt with prevWidgetRoot := some next, damage := none }
+    else
+      let damage' := match culled with
+        | none => rt.damage
+        | some r => Damage.add rt.damage r
+      { rt with
+        prevWidgetRoot := some next
+        damage := damage'
+        subtreeCullCount := rt.subtreeCullCount + 1 }
 
 /-- Device-pixel rect for a hit-testable entity, falling back to `viewportDeviceRect`. -/
 def entityDeviceRect (rt : RuntimeState σ) (id : EntityId) : Rect :=
@@ -553,7 +580,8 @@ def stepFrameWithRegions {σ : Type} (rt : RuntimeState σ)
   let evs := coalesceScrollEvents evs
   let mut st := applyEventBatch { rt with wayland := wl1 } evs onEvent focusChange focusTraps imeSessionKey clearPreedit
   if !needsRedraw st.damage then
-    return { st with quiescentSkips := st.quiescentSkips + 1 }
+    -- Quiescent: `cullSubtreeDamage` / empty damage means nothing to rasterize.
+    return { st with quiescentSkips := st.quiescentSkips + 1, damage := none }
   if !st.wayland.headless && st.wayland.frameCallbackPending && !st.wayland.configurePendingCommit then
     return { st with frameCallbackSkips := st.frameCallbackSkips + 1 }
   let frameT0 ← IO.monoNanosNow

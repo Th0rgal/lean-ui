@@ -263,6 +263,8 @@ structure DesktopState where
   toasts : List ToastSpec := []
   modal : ActiveModal := .none
   composer : ComposerBuffer := {}
+  /-- Set when the composer buffer or IME preedit actually changed since the last frame. -/
+  composerDirty : Bool := false
   deriving Repr, Inhabited
 
 /-! ## 3. Canonical Screen Fixtures (`01` .. `09`) -/
@@ -469,15 +471,48 @@ def DesktopState.initialFocusState (st : DesktopState) : FocusState :=
     let trap := [titleF.id, repoF.id, modelSel.triggerId] ++ dialogTrapIds dlg
     { owner := some titleF.id, traps := [trap] }
 
-/-- Pure event reducer for `DesktopState` (updates scroll, composer IME/text edits, and focus). -/
+/-- Device-pixel bounds of the bottom composer bar. Typing and IME only invalidate this
+rect, not the whole viewport. `width` and `height` are logical pixels. -/
+def composerDamageRect (width height scale120 : Nat) : Damage :=
+  let composerPx : Nat := 64
+  let yPx : Nat := height - min height composerPx
+  let hPx : Nat := min height composerPx
+  let r : Rect := {
+    x := 0
+    y := Int.ofNat yPx * (subPerPx : Int)
+    w := Int.ofNat width * (subPerPx : Int)
+    h := Int.ofNat hPx * (subPerPx : Int)
+  }
+  some (roundRectOut scale120 r)
+
+/-- Damage for a composer mutation: `none` when the buffer is unchanged, otherwise the
+composer bar at `st.scale120` (logical size is the caller's; 1280×800 is the shell default). -/
+def composerEditDamage (st : DesktopState) (prev next : ComposerBuffer)
+    (width : Nat := 1280) (height : Nat := 800) : DesktopState × Damage :=
+  if next == prev then
+    ({ st with composer := next, composerDirty := false }, none)
+  else
+    ({ st with composer := next, composerDirty := true },
+      composerDamageRect width height st.scale120)
+
+/-- Pure event reducer for `DesktopState` (updates scroll, composer IME/text edits, and focus).
+Text, preedit, IME commit, and undo/redo flag composer damage only when the buffer changes.
+A no-op (`nextBuf == prevBuf`) emits `none`, so a quiescent composer does not redraw. -/
 def stepDesktopEvent (st : DesktopState) (ev : Event) : DesktopState × Damage :=
   match ev with
   | .text utf8 =>
-    ({ st with composer := st.composer.insertText utf8 }, none)
+    composerEditDamage st st.composer (st.composer.insertText utf8)
   | .preedit utf8 _ _ =>
-    ({ st with composer := st.composer.setPreedit utf8 }, none)
+    composerEditDamage st st.composer (st.composer.setPreedit utf8)
   | .imeBatch db da commit preedit _ _ =>
-    ({ st with composer := st.composer.applyImeBatch db da commit preedit }, none)
+    composerEditDamage st st.composer (st.composer.applyImeBatch db da commit preedit)
+  | .key keysym mods state =>
+    if state == .pressed || state == .repeated then
+      match st.composer.editKey? keysym mods with
+      | some next => composerEditDamage st st.composer next
+      | none => (st, none)
+    else
+      (st, none)
   | _ => (st, none)
 
 end OrbDesktop
