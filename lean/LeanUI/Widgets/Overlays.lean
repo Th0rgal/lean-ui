@@ -1,5 +1,6 @@
 import LeanUI.Defs
 import LeanUI.Kernel
+import LeanUI.V2Defs
 import LeanUI.Style
 import LeanUI.Layout
 import LeanUI.Scene
@@ -13,8 +14,11 @@ Pure declarative overlay and form control widgets:
 - `Toast` (status notification card: `info`, `success`, `warning`, `error`)
 - `Dialog` (modal dialog with backdrop scrim, elevation shadow, and focusable action buttons)
 - `SearchDialog` (command palette / quick-switcher with active filter query, keyboard selection, and modal focus trap IDs)
+- `SettingsRow` / `SettingsCard` (shared settings chrome for Orb Desktop, Scribe, Folio Photos, and Fuji Bridge)
 -/
 namespace LeanUI.Widgets
+
+open LeanUI.V2
 
 /-- Deterministic fallback `InlineRun` synthesizer for overlay labels and inputs. -/
 @[inline] def overlaySynthRun (style : TextStyle) (text : String) : InlineRun :=
@@ -106,15 +110,55 @@ structure SearchDialogSpec where
   selectedIdx : Nat := 0
   deriving DecidableEq, Repr, Inhabited
 
-/-- Build a labeled form `Field` widget with focusable input box and optional validation message. -/
-def buildFieldWidget (theme : Theme) (availW : SubPx) (spec : FieldSpec) : WidgetNode :=
+/-- Trailing control of a shared settings row. -/
+inductive SettingsControlKind where
+  | toggle (on : Bool)
+  | valuePill (text : String)
+  | selectValue (label : String)
+  | actionButton (label : String) (danger : Bool := false)
+  deriving DecidableEq, Repr, Inhabited
+
+/-- One row inside a shared settings card. -/
+structure SettingsRowSpec where
+  id : WidgetId
+  title : String
+  description : String := ""
+  control : SettingsControlKind
+  disabled : Bool := false
+  deriving DecidableEq, Repr, Inhabited
+
+/-- Shared settings card: quiet `1px` border, surface fill, hairline rows. -/
+structure SettingsCardSpec where
+  cardId : Option WidgetId := none
+  title : String
+  subtitle : String := ""
+  rows : List SettingsRowSpec := []
+  deriving DecidableEq, Repr, Inhabited
+
+/-- Quiet `1px` `--focus-border` (`0` outer halo). Unfocused controls keep their resting border. -/
+@[inline] def quietFocusBorder (theme : Theme) (focused : Bool) (resting : Color) : BorderStyle :=
+  if focused then
+    BorderStyle.uniform (pxToSub quietFocusChrome.borderWidth) theme.palette.focusRing
+  else
+    BorderStyle.uniform theme.borderWidth resting
+
+/-- `true` when `focusedId` is the control that should draw the quiet focus border. -/
+@[inline] def isQuietFocused (focusedId : Option WidgetId) (id : WidgetId) : Bool :=
+  match focusedId with
+  | some fid => fid == id
+  | none => false
+
+/-- Focus-aware `Field`. `focusedId = none` matches the unfocused resting border. -/
+def buildFieldWidgetCore (theme : Theme) (availW : SubPx) (spec : FieldSpec)
+    (focusedId : Option WidgetId := none) : WidgetNode :=
   let pal := theme.palette
   let labelH : SubPx := pxToSub 18
   let inputH : SubPx := pxToSub 34
-  let borderCol :=
+  let restingCol :=
     match spec.errorText with
     | some _ => pal.danger
     | none   => pal.border
+  let inputBorder := quietFocusBorder theme (isQuietFocused focusedId spec.id) restingCol
   let labelNode : WidgetNode :=
     WidgetNode.text
       (BoxStyle.row 0 |>.withFixedSize availW labelH)
@@ -131,7 +175,7 @@ def buildFieldWidget (theme : Theme) (availW : SubPx) (spec : FieldSpec) : Widge
         |>.withFixedSize availW inputH)
       pal.surface
       (CornerRadii.uniform theme.radiusSm)
-      (BorderStyle.uniform theme.borderWidth borderCol)
+      inputBorder
       [WidgetNode.text
         (BoxStyle.row 0 |>.withFixedSize (availW - pxToSub 20) (pxToSub 20))
         theme.typo.lineBase
@@ -156,8 +200,13 @@ def buildFieldWidget (theme : Theme) (availW : SubPx) (spec : FieldSpec) : Widge
       (BoxStyle.col (pxToSub 4) |>.withFixedSize availW (labelH + inputH + pxToSub 24))
       [labelNode, inputBox, errNode]
 
-/-- Build a `Select` dropdown widget (trigger button + expanded menu when `spec.isOpen = true`). -/
-def buildSelectWidget (theme : Theme) (availW : SubPx) (spec : SelectSpec) : WidgetNode :=
+/-- Build a labeled form `Field` widget with focusable input box and optional validation message. -/
+def buildFieldWidget (theme : Theme) (availW : SubPx) (spec : FieldSpec) : WidgetNode :=
+  buildFieldWidgetCore theme availW spec none
+
+/-- Focus-aware `Select`. `focusedId = none` matches the unfocused resting border. -/
+def buildSelectWidgetCore (theme : Theme) (availW : SubPx) (spec : SelectSpec)
+    (focusedId : Option WidgetId := none) : WidgetNode :=
   let pal := theme.palette
   let triggerH : SubPx := pxToSub 34
   let selectedLabel :=
@@ -176,7 +225,7 @@ def buildSelectWidget (theme : Theme) (availW : SubPx) (spec : SelectSpec) : Wid
           |>.withFixedSize availW triggerH)
         pal.surface
         (CornerRadii.uniform theme.radiusSm)
-        (BorderStyle.uniform theme.borderWidth pal.border)
+        (quietFocusBorder theme (isQuietFocused focusedId spec.triggerId) pal.border)
         [ WidgetNode.text
             (BoxStyle.row 0 |>.withFixedSize (availW - pxToSub 44) (pxToSub 20))
             theme.typo.lineBase
@@ -197,6 +246,7 @@ def buildSelectWidget (theme : Theme) (availW : SubPx) (spec : SelectSpec) : Wid
         let rowBg := if isSelected then pal.accentMuted else pal.elevatedSurface
         let rowFg := if isSelected then pal.accent else pal.textPrimary
         let optStyle : TextStyle := { (Theme.bodyText theme) with color := rowFg }
+        let optFocused := isQuietFocused focusedId opt.optionWidgetId
         WidgetNode.focusable opt.optionWidgetId <|
           WidgetNode.rrect
             (BoxStyle.row 0
@@ -205,7 +255,10 @@ def buildSelectWidget (theme : Theme) (availW : SubPx) (spec : SelectSpec) : Wid
               |>.withFixedSize (availW - pxToSub 8) optH)
             rowBg
             (CornerRadii.uniform theme.radiusSm)
-            BorderStyle.none
+            (if optFocused then
+              quietFocusBorder theme true pal.border
+            else
+              BorderStyle.none)
             [WidgetNode.text
               (BoxStyle.row 0 |>.withFixedSize (availW - pxToSub 28) (pxToSub 18))
               theme.typo.lineTight
@@ -230,6 +283,10 @@ def buildSelectWidget (theme : Theme) (availW : SubPx) (spec : SelectSpec) : Wid
     WidgetNode.box
       (BoxStyle.col (pxToSub 4) |>.withFixedSize availW (triggerH + menuH + pxToSub 4))
       [triggerNode, menuBox]
+
+/-- Build a `Select` dropdown widget (trigger button + expanded menu when `spec.isOpen = true`). -/
+def buildSelectWidget (theme : Theme) (availW : SubPx) (spec : SelectSpec) : WidgetNode :=
+  buildSelectWidgetCore theme availW spec none
 
 /-- Build a floating `Tooltip` pill widget with elevation shadow. -/
 def buildTooltipWidget (theme : Theme) (spec : TooltipSpec) : WidgetNode :=
@@ -334,8 +391,9 @@ def buildToastWidget (theme : Theme) (availW : SubPx) (spec : ToastSpec) : Widge
 
 /-- Build a modal `Dialog` widget with semi-transparent backdrop scrim, elevation shadow,
 and focusable Cancel / Confirm buttons. -/
-def buildDialogWidget (theme : Theme) (viewportW viewportH : SubPx)
-    (spec : DialogSpec) (bodyChildren : List WidgetNode := []) : WidgetNode :=
+def buildDialogWidgetCore (theme : Theme) (viewportW viewportH : SubPx)
+    (spec : DialogSpec) (bodyChildren : List WidgetNode := [])
+    (focusedId : Option WidgetId := none) : WidgetNode :=
   let pal := theme.palette
   let dialogW : SubPx := min (pxToSub 460) (viewportW - pxToSub 40)
   let innerW : SubPx := dialogW - pxToSub 32
@@ -360,10 +418,11 @@ def buildDialogWidget (theme : Theme) (viewportW viewportH : SubPx)
           |>.withFixedSize (pxToSub 88) (pxToSub 34))
         pal.surface
         (CornerRadii.uniform theme.radiusSm)
-        (BorderStyle.uniform theme.borderWidth pal.border)
+        (quietFocusBorder theme (isQuietFocused focusedId spec.cancelButtonId) pal.border)
         [WidgetNode.text (BoxStyle.row 0 |>.withFixedSize (pxToSub 60) (pxToSub 18)) theme.typo.lineBase
           [overlaySynthRun (Theme.bodyText theme) spec.cancelLabel]]
   let confirmBg := if spec.dangerConfirm then pal.danger else pal.accent
+  let confirmFocused := isQuietFocused focusedId spec.confirmButtonId
   let confirmBtn : WidgetNode :=
     WidgetNode.focusable spec.confirmButtonId <|
       WidgetNode.rrect
@@ -374,7 +433,10 @@ def buildDialogWidget (theme : Theme) (viewportW viewportH : SubPx)
           |>.withFixedSize (pxToSub 96) (pxToSub 34))
         confirmBg
         (CornerRadii.uniform theme.radiusSm)
-        BorderStyle.none
+        (if confirmFocused then
+          quietFocusBorder theme true pal.border
+        else
+          BorderStyle.none)
         [WidgetNode.text (BoxStyle.row 0 |>.withFixedSize (pxToSub 68) (pxToSub 18)) theme.typo.lineBase
           [overlaySynthRun { (Theme.bodyText theme) with weight := 600 } spec.confirmLabel]]
   let footerRow : WidgetNode :=
@@ -410,6 +472,12 @@ def buildDialogWidget (theme : Theme) (viewportW viewportH : SubPx)
       |>.withBg 0x00000088)
     [dialogCard]
 
+/-- Build a modal `Dialog` widget with semi-transparent backdrop scrim, elevation shadow,
+and focusable Cancel / Confirm buttons. -/
+def buildDialogWidget (theme : Theme) (viewportW viewportH : SubPx)
+    (spec : DialogSpec) (bodyChildren : List WidgetNode := []) : WidgetNode :=
+  buildDialogWidgetCore theme viewportW viewportH spec bodyChildren none
+
 /-- Case-insensitive substring containment check for filtering `SearchDialog` items. -/
 def containsSubstrCI (haystack needle : String) : Bool :=
   if needle.isEmpty then true
@@ -440,11 +508,35 @@ def searchDialogTrapIds (spec : SearchDialogSpec) : List EntityId :=
   let visible := filterSearchItems spec
   spec.inputWidgetId :: visible.map (·.widgetId)
 
-/-- Build a `SearchDialog` (command palette / mission quick-switcher) widget with active filter query,
-keyboard selection highlight, shortcut badges, and elevation shadow. -/
-def buildSearchDialogWidget (theme : Theme) (cardW : SubPx) (spec : SearchDialogSpec) : WidgetNode :=
+/-- Move the command-palette selection by `delta`, clamped with `LeanUI.V2.clampPaletteIndex`. -/
+def moveSearchSelection (spec : SearchDialogSpec) (delta : Int) : SearchDialogSpec :=
+  let visible := filterSearchItems spec
+  let count := visible.length
+  let cur := clampPaletteIndex count spec.selectedIdx
+  let next :=
+    if delta >= 0 then cur + delta.toNat
+    else cur - min cur delta.natAbs
+  { spec with selectedIdx := clampPaletteIndex count next }
+
+/-- Replace the palette query and reclamp the active row onto the filtered list. -/
+def filterSearchDialog (spec : SearchDialogSpec) (query : String) : SearchDialogSpec :=
+  let next := { spec with query := query }
+  let count := (filterSearchItems next).length
+  { next with selectedIdx := clampPaletteIndex count next.selectedIdx }
+
+/-- Push `trapIds` onto `fs.traps` and request the first admitted id, so `FocusState.Confined` holds. -/
+def confineModalFocus (fs : FocusState) (trapIds : List WidgetId) : FocusState :=
+  let opened := fs.pushTrap trapIds
+  match trapIds.find? (opened.admits ·) with
+  | some id => opened.request id
+  | none => opened
+
+/-- Focus-aware `SearchDialog`. `focusedId = none` keeps the resting accent input border. -/
+def buildSearchDialogWidgetCore (theme : Theme) (cardW : SubPx) (spec : SearchDialogSpec)
+    (focusedId : Option WidgetId := none) : WidgetNode :=
   let pal := theme.palette
   let visibleItems := filterSearchItems spec
+  let clampedIdx := clampPaletteIndex visibleItems.length spec.selectedIdx
   let inputH : SubPx := pxToSub 40
   let itemH : SubPx := pxToSub 38
   let listH : SubPx := max itemH (visibleItems.length * itemH + pxToSub 8)
@@ -463,7 +555,7 @@ def buildSearchDialogWidget (theme : Theme) (cardW : SubPx) (spec : SearchDialog
           |>.withFixedSize innerW inputH)
         pal.surface
         (CornerRadii.uniform theme.radiusSm)
-        (BorderStyle.uniform theme.borderWidth pal.accent)
+        (quietFocusBorder theme (isQuietFocused focusedId spec.inputWidgetId) pal.accent)
         [WidgetNode.text
           (BoxStyle.row 0 |>.withFixedSize (innerW - pxToSub 24) (pxToSub 20))
           theme.typo.lineBase
@@ -471,10 +563,12 @@ def buildSearchDialogWidget (theme : Theme) (cardW : SubPx) (spec : SearchDialog
 
   let itemNodes : List WidgetNode :=
     visibleItems.mapIdx fun idx it =>
-      let isSelected := idx == spec.selectedIdx
+      let isSelected := idx == clampedIdx
+      let rowFocused := isQuietFocused focusedId it.widgetId
       let rowBg := if isSelected then pal.accentMuted else pal.elevatedSurface
       let rowBorder :=
-        if isSelected then BorderStyle.uniform theme.borderWidth pal.accent
+        if rowFocused then quietFocusBorder theme true pal.border
+        else if isSelected then BorderStyle.uniform theme.borderWidth pal.accent
         else BorderStyle.none
       let titleStyle : TextStyle := {
         (Theme.bodyText theme) with
@@ -531,5 +625,204 @@ def buildSearchDialogWidget (theme : Theme) (cardW : SubPx) (spec : SearchDialog
       |>.withBorder theme.borderWidth pal.border
       |>.withShadow sh)
     (inputBar :: itemNodes)
+
+/-- Build a `SearchDialog` (command palette / mission quick-switcher) widget with active filter query,
+keyboard selection highlight, shortcut badges, and elevation shadow. -/
+def buildSearchDialogWidget (theme : Theme) (cardW : SubPx) (spec : SearchDialogSpec) : WidgetNode :=
+  buildSearchDialogWidgetCore theme cardW spec none
+
+/-- Trailing control of a settings row: toggle pill, Lilex value pill, select, or action. -/
+def buildSettingsControl (theme : Theme) (spec : SettingsRowSpec)
+    (focusedId : Option WidgetId) : WidgetNode :=
+  let pal := theme.palette
+  let focused := isQuietFocused focusedId spec.id
+  let mono : TextStyle := { (Theme.codeText theme) with sizeSub := theme.typo.xs }
+  match spec.control with
+  | .toggle on =>
+    let trackW : SubPx := pxToSub 36
+    let trackH : SubPx := pxToSub 20
+    let knob : SubPx := pxToSub 14
+    let trackCol :=
+      if spec.disabled then pal.borderSubtle
+      else if on then pal.accent
+      else pal.border
+    let knobNode : WidgetNode :=
+      WidgetNode.rrect
+        (BoxStyle.row 0 |>.withFixedSize knob knob)
+        pal.surface
+        (CornerRadii.uniform (pxToSub 7))
+        BorderStyle.none
+        []
+    let track : WidgetNode :=
+      WidgetNode.rrect
+        (BoxStyle.row 0
+          |>.withAlign .center
+          |>.withJustify (if on then .end_ else .start)
+          |>.withPadding (Edges.xy (pxToSub 3) (pxToSub 3))
+          |>.withFixedSize trackW trackH)
+        trackCol
+        (CornerRadii.uniform (pxToSub 10))
+        (quietFocusBorder theme focused pal.border)
+        [knobNode]
+    if spec.disabled then track else WidgetNode.focusable spec.id track
+  | .valuePill text =>
+    let pillW : SubPx := pxToSub (max 48 (text.length * 7 + 16))
+    let pill : WidgetNode :=
+      WidgetNode.rrect
+        (BoxStyle.row 0
+          |>.withAlign .center
+          |>.withJustify .center
+          |>.withPadding (Edges.xy (pxToSub 8) (pxToSub 2))
+          |>.withFixedSize pillW (pxToSub 22))
+        pal.elevatedSurface
+        (CornerRadii.uniform theme.radiusSm)
+        (quietFocusBorder theme focused pal.border)
+        [WidgetNode.text
+          (BoxStyle.row 0 |>.withFixedSize (pillW - pxToSub 16) (pxToSub 16))
+          theme.typo.lineTight
+          [overlaySynthRun mono text]]
+    if spec.disabled then pill else WidgetNode.focusable spec.id pill
+  | .selectValue label =>
+    let pillW : SubPx := pxToSub (max 72 (label.length * 7 + 28))
+    let pill : WidgetNode :=
+      WidgetNode.rrect
+        (BoxStyle.row (pxToSub 6)
+          |>.withAlign .center
+          |>.withJustify .spaceBetween
+          |>.withPadding (Edges.xy (pxToSub 8) (pxToSub 2))
+          |>.withFixedSize pillW (pxToSub 26))
+        pal.surface
+        (CornerRadii.uniform theme.radiusSm)
+        (quietFocusBorder theme focused pal.border)
+        [ WidgetNode.text
+            (BoxStyle.row 0 |>.withFixedSize (pillW - pxToSub 28) (pxToSub 16))
+            theme.typo.lineTight
+            [overlaySynthRun (Theme.secondaryText theme) label]
+        , WidgetNode.text
+            (BoxStyle.row 0 |>.withFixedSize (pxToSub 12) (pxToSub 14))
+            theme.typo.lineTight
+            [overlaySynthRun (Theme.mutedText theme) "▾"]
+        ]
+    if spec.disabled then pill else WidgetNode.focusable spec.id pill
+  | .actionButton label danger =>
+    let btnW : SubPx := pxToSub (max 72 (label.length * 7 + 24))
+    let btnBg := if danger then pal.danger else pal.surface
+    let btnFg : TextStyle :=
+      if danger then { (Theme.bodyText theme) with color := pal.surface, weight := 600 }
+      else Theme.bodyText theme
+    let btnBorder :=
+      if danger && !focused then BorderStyle.none
+      else quietFocusBorder theme focused (if danger then pal.danger else pal.border)
+    let btn : WidgetNode :=
+      WidgetNode.rrect
+        (BoxStyle.row 0
+          |>.withAlign .center
+          |>.withJustify .center
+          |>.withPadding (Edges.xy (pxToSub 10) (pxToSub 4))
+          |>.withFixedSize btnW (pxToSub 28))
+        btnBg
+        (CornerRadii.uniform theme.radiusSm)
+        btnBorder
+        [WidgetNode.text
+          (BoxStyle.row 0 |>.withFixedSize (btnW - pxToSub 20) (pxToSub 16))
+          theme.typo.lineTight
+          [overlaySynthRun btnFg label]]
+    if spec.disabled then btn else WidgetNode.focusable spec.id btn
+
+/-- One settings row: title, optional description, trailing control, and a `1px` hairline. -/
+def buildSettingsRowWidget (theme : Theme) (availW : SubPx) (spec : SettingsRowSpec)
+    (focusedId : Option WidgetId := none) (hairline : Bool := true) : WidgetNode :=
+  let pal := theme.palette
+  let textW : SubPx := availW - pxToSub 160
+  let titleStyle : TextStyle :=
+    { (Theme.bodyText theme) with
+      color := if spec.disabled then pal.textMuted else pal.textPrimary }
+  let titleNode : WidgetNode :=
+    WidgetNode.text
+      (BoxStyle.row 0 |>.withFixedSize textW (pxToSub 20))
+      theme.typo.lineBase
+      [overlaySynthRun titleStyle spec.title]
+  let copy : WidgetNode :=
+    if spec.description.isEmpty then
+      titleNode
+    else
+      let descNode : WidgetNode :=
+        WidgetNode.text
+          (BoxStyle.row 0 |>.withFixedSize textW (pxToSub 16))
+          theme.typo.lineTight
+          [overlaySynthRun (Theme.mutedText theme) spec.description]
+      WidgetNode.box
+        (BoxStyle.col (pxToSub 2) |>.withFixedSize textW (pxToSub 38))
+        [titleNode, descNode]
+  let rowH : SubPx := if spec.description.isEmpty then pxToSub 44 else pxToSub 58
+  let control := buildSettingsControl theme spec focusedId
+  let row : WidgetNode :=
+    WidgetNode.box
+      (BoxStyle.row (pxToSub 12)
+        |>.withAlign .center
+        |>.withJustify .spaceBetween
+        |>.withPadding (Edges.xy (pxToSub 14) (pxToSub 8))
+        |>.withFixedSize availW rowH)
+      [copy, control]
+  if !hairline then
+    row
+  else
+    let line : WidgetNode :=
+      WidgetNode.box
+        (BoxStyle.row 0
+          |>.withFixedSize (availW - pxToSub 28) (pxToSub 1)
+          |>.withBg pal.border)
+        []
+    WidgetNode.box
+      (BoxStyle.col 0 |>.withAlign .center |>.withFixedSize availW (rowH + pxToSub 1))
+      [row, line]
+
+/-- Settings card: `1px` `pal.border`, `pal.surface` fill, hairlines between rows, quiet focus. -/
+def buildSettingsCardWidget (theme : Theme) (availW : SubPx) (spec : SettingsCardSpec)
+    (focusedId : Option WidgetId := none) : WidgetNode :=
+  let pal := theme.palette
+  let innerW : SubPx := availW - pxToSub 2
+  let headerH : SubPx := if spec.subtitle.isEmpty then pxToSub 36 else pxToSub 52
+  let titleNode : WidgetNode :=
+    WidgetNode.text
+      (BoxStyle.row 0 |>.withFixedSize (innerW - pxToSub 28) (pxToSub 20))
+      theme.typo.lineBase
+      [overlaySynthRun { (Theme.bodyText theme) with weight := 600 } spec.title]
+  let header : WidgetNode :=
+    if spec.subtitle.isEmpty then
+      WidgetNode.box
+        (BoxStyle.row 0
+          |>.withAlign .center
+          |>.withPadding (Edges.xy (pxToSub 14) (pxToSub 8))
+          |>.withFixedSize innerW headerH)
+        [titleNode]
+    else
+      let subNode : WidgetNode :=
+        WidgetNode.text
+          (BoxStyle.row 0 |>.withFixedSize (innerW - pxToSub 28) (pxToSub 16))
+          theme.typo.lineTight
+          [overlaySynthRun (Theme.mutedText theme) spec.subtitle]
+      WidgetNode.box
+        (BoxStyle.col (pxToSub 2)
+          |>.withPadding (Edges.xy (pxToSub 14) (pxToSub 8))
+          |>.withFixedSize innerW headerH)
+        [titleNode, subNode]
+  let last := spec.rows.length
+  let rowNodes : List WidgetNode :=
+    spec.rows.mapIdx fun idx row =>
+      buildSettingsRowWidget theme innerW row focusedId (idx + 1 != last)
+  let rowsH : SubPx :=
+    spec.rows.foldl (fun acc row =>
+      acc + (if row.description.isEmpty then pxToSub 44 else pxToSub 58) + pxToSub 1) 0
+  let hairlineTrim : SubPx := if spec.rows.isEmpty then 0 else pxToSub 1
+  let cardH : SubPx := headerH + rowsH - hairlineTrim + pxToSub 2
+  WidgetNode.box
+    (BoxStyle.col 0
+      |>.withFixedSize availW cardH
+      |>.withBg pal.surface
+      |>.withRadius theme.radiusMd
+      |>.withBorder (pxToSub 1) pal.border)
+    (header :: rowNodes)
+    spec.cardId
 
 end LeanUI.Widgets

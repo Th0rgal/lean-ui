@@ -1,5 +1,6 @@
 import LeanUI.Defs
 import LeanUI.Kernel
+import LeanUI.V2Defs
 import LeanUI.Style
 import LeanUI.Layout
 /-!
@@ -408,6 +409,188 @@ def diffSceneNodes (before after : Array SceneNodeRecord) : SceneDiff :=
 @[inline] def SceneOutput.diff (before after : SceneOutput) : SceneDiff :=
   diffSceneNodes before.nodeRecords after.nodeRecords
 
+/-! ## Fine-grained dirty-subtree damage
+
+`DamageTree` (from `LeanUI.V2`) is a flat forest: a clean node is not expanded.
+Fingerprints are structural and bottom-up, so an unchanged subtree is `O(1)`
+to reject. Device rects go out through `roundRectOut` inside `cullSubtreeDamage`. -/
+
+/-- FNV-1a mix, the same combiner `Layout` uses for cache keys. -/
+@[inline] def mixSubtree (h v : UInt64) : UInt64 :=
+  (h ^^^ v) * 1099511628211
+
+private def fpInt (h : UInt64) (v : Int) : UInt64 :=
+  mixSubtree h v.toInt64.toUInt64
+
+private def fpNat (h : UInt64) (v : Nat) : UInt64 :=
+  mixSubtree h v.toUInt64
+
+private def fpRect (h : UInt64) (r : Rect) : UInt64 :=
+  fpInt (fpInt (fpInt (fpInt h r.x) r.y) r.w) r.h
+
+private def fpColor (h : UInt64) (c : Color) : UInt64 :=
+  mixSubtree h c.toUInt64
+
+/-- Structural fingerprint of one widget, including its children. Equal widgets hash equal. -/
+def widgetFingerprint (node : WidgetNode) : UInt64 :=
+  go 14695981039346656037 node
+where
+  go (h : UInt64) : WidgetNode → UInt64
+    | .mk id focusable hit style payload children =>
+      let h1 := mixSubtree h (match id with | none => 0 | some i => i.toUInt64 + 1)
+      let h2 := mixSubtree (mixSubtree h1 (if focusable then 1 else 0)) (if hit then 1 else 0)
+      let h3 := fpNat (fpNat (fpNat h2 style.basis) style.grow) style.gap
+      let h4 := fpColor (fpColor h3 style.background) style.border.color
+      let h5 := mixSubtree (mixSubtree h4 (hash (reprStr payload))) children.length.toUInt64
+      goList h5 children
+  goList (h : UInt64) : List WidgetNode → UInt64
+    | [] => h
+    | n :: ns => goList (go h n) ns
+
+/-- One placed widget: the declarative node plus the device rect it painted into. -/
+structure PlacedPrim where
+  node : WidgetNode
+  rectDev : Rect
+  deriving Repr, Inhabited
+
+/-- Bottom-up subtree fingerprint of a placed node, folding child fingerprints and the rect. -/
+def placedFingerprint (p : PlacedPrim) : UInt64 :=
+  fpRect (fpNat (widgetFingerprint p.node) p.node.childrenOf.length) p.rectDev
+
+/-- `true` when two optional widgets are structurally identical. -/
+@[inline] def widgetsMatch : Option WidgetNode → WidgetNode → Bool
+  | none, _ => false
+  | some a, b => a == b
+
+/-- `true` when two placed nodes occupy the same device rect and the same widget. -/
+@[inline] def placedMatch (a b : PlacedPrim) : Bool :=
+  a.rectDev == b.rectDev && a.node == b.node
+
+/-- Local paint of a node, ignoring descendants (those have their own records). -/
+def widgetLocalKey (node : WidgetNode) : UInt64 :=
+  match node with
+  | .mk id focusable hit style payload _ =>
+    let h0 : UInt64 := 14695981039346656037
+    let h1 := mixSubtree h0 (match id with | none => 0 | some i => i.toUInt64 + 1)
+    let h2 := mixSubtree (mixSubtree h1 (if focusable then 1 else 0)) (if hit then 1 else 0)
+    let h3 := fpNat (fpNat (fpNat h2 style.basis) style.grow) style.gap
+    let h4 := fpColor (fpColor h3 style.background) style.border.color
+    mixSubtree (mixSubtree h4 (hash (reprStr style))) (hash (reprStr payload))
+
+/-- Bottom-up subtree fingerprint: local paint, this node's rect, then each child's
+cached fingerprint. Comparing two of these rejects an unchanged subtree in `O(1)`
+without walking its children again. -/
+def subtreeFingerprint (node : WidgetNode) (rect : Rect) : UInt64 :=
+  match node with
+  | .mk _ _ _ _ _ children =>
+    fpRect (widgetLocalKey node) rect |> foldKids children rect
+where
+  foldKids : List WidgetNode → Rect → UInt64 → UInt64
+    | [], _, h => h
+    | c :: cs, rect, h => foldKids cs rect (mixSubtree h (subtreeFingerprint c rect))
+
+/-- `hasDirty` from the cached fingerprints. `false` short-circuits the walk. -/
+@[inline] def subtreeHasDirty (prev : Option WidgetNode) (next : WidgetNode)
+    (prevRect nextRect : Rect) : Bool :=
+  match prev with
+  | none => true
+  | some old => subtreeFingerprint old prevRect != subtreeFingerprint next nextRect
+
+/-- Rect at `i`, or `fallback` when the caller did not supply one. -/
+def rectAt (fallback : Rect) (rs : List Rect) (i : Nat) : Rect :=
+  rs[i]?.getD fallback
+
+/-- One child of a dirty-but-locally-unchanged node. A cached fingerprint hit is a
+clean leaf and that child's descendants are not built. A miss emits both rects. -/
+def diffOneChild (prev next : WidgetNode) (prevRect nextRect : Rect) : LeanUI.V2.DamageTree :=
+  if subtreeFingerprint prev prevRect == subtreeFingerprint next nextRect then
+    .leaf nextRect false []
+  else
+    .node true [.leaf prevRect true [], .leaf nextRect true []] []
+
+/-- Zip children with per-child rects. The accumulator grows by one child each step. -/
+def diffChildForest (prev next : List WidgetNode) (prevRects nextRects : List Rect)
+    (fallbackPrev fallbackNext : Rect) : List LeanUI.V2.DamageTree :=
+  go prev next 0
+where
+  go : List WidgetNode → List WidgetNode → Nat → List LeanUI.V2.DamageTree
+    | [], [], _ => []
+    | p :: ps, n :: ns, i =>
+      diffOneChild p n (rectAt fallbackPrev prevRects i) (rectAt fallbackNext nextRects i) ::
+        go ps ns (i + 1)
+    | p :: ps, [], i =>
+      .leaf (rectAt fallbackPrev prevRects i) true [] :: go ps [] (i + 1)
+    | [], n :: ns, i =>
+      .leaf (rectAt fallbackNext nextRects i) true [] :: go [] ns (i + 1)
+
+/-- Walk `prev` and `next`. A clean fingerprint is one clean leaf; children are not
+expanded. A local mismatch emits both rects and stops. A local match with a dirty
+descendant emits only the dirty children, each judged by its cached fingerprint. -/
+def buildSubtreeDamageTree (prev : Option WidgetNode) (next : WidgetNode)
+    (prevRect nextRect : Rect) (prevChildRects nextChildRects : List Rect := []) :
+    LeanUI.V2.DamageTree :=
+  if !subtreeHasDirty prev next prevRect nextRect then
+    .leaf nextRect false []
+  else
+    match prev with
+    | none => .leaf nextRect true []
+    | some old =>
+      if widgetLocalKey old != widgetLocalKey next || prevRect != nextRect then
+        .node true [.leaf prevRect true [], .leaf nextRect true []] []
+      else
+        .node false
+          (diffChildForest old.childrenOf next.childrenOf prevChildRects nextChildRects prevRect nextRect)
+          []
+
+/-- `PlacedPrim` walk. A matching fingerprint is a clean leaf. A mismatch keeps both
+the old and the new device rect, and descends only while the local key still matches
+so a dirty child does not repaint a clean sibling's stored rect. -/
+def buildPlacedDamageTree (prev : Option PlacedPrim) (next : PlacedPrim) : LeanUI.V2.DamageTree :=
+  match prev with
+  | none => .leaf next.rectDev true []
+  | some old =>
+    if subtreeFingerprint old.node old.rectDev == subtreeFingerprint next.node next.rectDev then
+      .leaf next.rectDev false []
+    else if widgetLocalKey old.node != widgetLocalKey next.node then
+      .node true [.leaf old.rectDev true [], .leaf next.rectDev true []] []
+    else
+      let rec go : List WidgetNode → List WidgetNode → List LeanUI.V2.DamageTree
+        | [], [] => []
+        | p :: ps, n :: ns =>
+          (if subtreeFingerprint p old.rectDev == subtreeFingerprint n next.rectDev then
+            LeanUI.V2.DamageTree.leaf next.rectDev false []
+          else
+            .node true [.leaf old.rectDev true [], .leaf next.rectDev true []] []) ::
+            go ps ns
+          | _p :: ps, [] =>
+          .leaf old.rectDev true [] :: go ps []
+        | [], _n :: ns =>
+          .leaf next.rectDev true [] :: go [] ns
+      let selfDirty := old.rectDev != next.rectDev
+      let selfLeaves : List LeanUI.V2.DamageTree :=
+        if selfDirty then [.leaf old.rectDev true [], .leaf next.rectDev true []] else []
+      .node selfDirty (selfLeaves ++ go old.node.childrenOf next.node.childrenOf) []
+
+/-- Diff previous and next widget subtrees laid out at `prevLayout` / `nextLayout`.
+`Map/Layout` is the pair of outward rects for the two roots (child rects are optional).
+Returns the `DamageTree` and the bottom-up `hasDirty` bit. Clean trees are a single
+leaf (`hasDirty = false`) so `cullSubtreeDamage` returns `none`. -/
+def diffWidgetTreesToDamage (scale120 : Nat) (prev : Option WidgetNode) (next : WidgetNode)
+    (layout : Rect × Rect) : LeanUI.V2.DamageTree × Bool :=
+  let tree := buildSubtreeDamageTree prev next layout.1 layout.2
+  let _scale := scale120
+  (tree, subtreeHasDirty prev next layout.1 layout.2)
+
+/-- Cull `tree` at `scale120`. An all-clean tree yields `none` (`needsRedraw = false`).
+A dirty subtree yields the union of `roundRectOut` over both its old and new rects. -/
+def sceneDiffDamage (scale120 : Nat) (tree : LeanUI.V2.DamageTree) : Damage :=
+  LeanUI.V2.cullSubtreeDamage scale120 tree
+
+/-- Quiescent when the previous and next widgets and their layout rects match. -/
+def allCleanDamage (scale120 : Nat) (prev next : WidgetNode) (layout : Rect) : Damage :=
+  let (tree, dirty) := diffWidgetTreesToDamage scale120 (some prev) next (layout, layout)
+  if !dirty then none else sceneDiffDamage scale120 tree
+
 /-- Shared pure geometry for a vertical overlay scrollbar in logical `SubPx` coordinates.
 Used as the single source of truth by both `scrollbarPrims` painting and pointer hit-testing/drag math. -/
 structure ScrollbarGeometry where
@@ -498,20 +681,35 @@ def nodeInkOverhangY (scale120 : Nat) (style : BoxStyle) (payload : WidgetPayloa
 
 /-- True when neither `box` nor any descendant can paint or hit-test inside the vertical span
 of `clipDev`: every prim they emit would be scissored away by an ancestor clip. -/
-partial def subtreeOutsideClipY (scale120 : Nat) (clipDev : Rect) : WidgetNode → ComputedBox → Bool
+def subtreeOutsideClipY (scale120 : Nat) (clipDev : Rect) : WidgetNode → ComputedBox → Bool
   | .mk _ _ _ style payload children, box =>
     let m := nodeInkOverhangY scale120 style payload
     let r := box.rectDev
     (r.y + r.h + m ≤ clipDev.y || r.y - m ≥ clipDev.y + clipDev.h) &&
-      (children.zip box.children).all fun (w, b) => subtreeOutsideClipY scale120 clipDev w b
+      subtreeOutsideClipYChildren scale120 clipDev children box.children
+where
+  subtreeOutsideClipYChildren (scale120 : Nat) (clipDev : Rect) :
+      List WidgetNode → List ComputedBox → Bool
+    | [], _ => true
+    | _, [] => true
+    | w :: ws, b :: bs =>
+      subtreeOutsideClipY scale120 clipDev w b &&
+        subtreeOutsideClipYChildren scale120 clipDev ws bs
 
 /-- Tab order of a subtree, identical to what lowering it would produce. -/
-partial def subtreeFocusOrder (focusState : FocusState) : WidgetNode → ComputedBox → List WidgetId
+def subtreeFocusOrder (focusState : FocusState) : WidgetNode → ComputedBox → List WidgetId
   | .mk id focusable _ _ _ children, box =>
     let self := match id with
       | some wid => if focusable && focusState.admits wid then [wid] else []
       | none => []
-    self ++ (children.zip box.children).flatMap fun (w, b) => subtreeFocusOrder focusState w b
+    self ++ subtreeFocusOrderChildren focusState children box.children
+where
+  subtreeFocusOrderChildren (focusState : FocusState) :
+      List WidgetNode → List ComputedBox → List WidgetId
+    | [], _ => []
+    | _, [] => []
+    | w :: ws, b :: bs =>
+      subtreeFocusOrder focusState w b ++ subtreeFocusOrderChildren focusState ws bs
 
 /-- Lower a widget node and its paired `ComputedBox` into balanced `Prim` list, focusable tab order, and hit regions. -/
 def lowerWidgetPair (scale120 : Nat) (focusState : FocusState) (theme : Theme)

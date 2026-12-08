@@ -327,7 +327,7 @@ jobs:
                  *--jobs*) TL_GLOBAL_JOBS=(--jobs 12) ;;
                esac ;;
           esac
-          turbo-lean "${TL_GLOBAL_JOBS[@]}" --no-daemon --no-telemetry --max-memory-mb "${TURBO_LEAN_MAX_MEMORY_MB}" build LeanUI LeanUISpec LeanUIRuntime "${TL_JOBS[@]}" --project-dir lean --trust-domain "${TURBO_LEAN_TRUST_DOMAIN:-untrusted}" || (echo "[ci] turbo-lean build fallback to lake build" && (cd lean && LEAN_NUM_THREADS=12 lake build LeanUI LeanUISpec LeanUIRuntime))
+          turbo-lean "${TL_GLOBAL_JOBS[@]}" --no-daemon --no-telemetry --max-memory-mb "${TURBO_LEAN_MAX_MEMORY_MB}" build LeanUI LeanUISpec LeanUIRuntime "${TL_JOBS[@]}" --project-dir lean --trust-domain "${TURBO_LEAN_TRUST_DOMAIN:-untrusted}" || (echo "[ci] turbo-lean build fallback to lake build" && (cd lean && LEAN_NUM_THREADS=1 lake build LeanUI LeanUISpec LeanUIRuntime))
           rm -f lean/.lake/build/bin/lean-ui-selftest lean/.lake/build/bin/lean-ui-selftest.rsp lean/.lake/build/bin/lean-ui-selftest.rsp.sys
           (cd lean && lake build lean-ui-selftest) || true
           RSP="lean/.lake/build/bin/lean-ui-selftest.rsp"
@@ -367,6 +367,7 @@ jobs:
         env:
           VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
           LIBGL_ALWAYS_SOFTWARE: "1"
+          LEANUI_REQUIRE_GPU: "1"
         run: |
           set -euo pipefail
           export PATH="$HOME/.elan/bin:$PATH"
@@ -585,6 +586,29 @@ jobs:
           export PATH="$HOME/.elan/bin:$PATH"
           export TURBO_LEAN_JOBS=12
           mkdir -p "$TURBO_LEAN_HOME"
+          SUDO=""
+          [ "$(id -u)" -ne 0 ] && SUDO="sudo"
+          if ! command -v bwrap >/dev/null 2>&1; then
+            $SUDO apt-get update
+            $SUDO apt-get install -y --no-install-recommends bubblewrap
+          fi
+          if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            $SUDO sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          LEAN_INC="$(cd lean && lean --print-prefix)/include"
+          CFLAGS="$(pkg-config --cflags freetype2 harfbuzz fontconfig wayland-client xkbcommon)"
+          mkdir -p lean/.lake/build/c lean/.lake/build/lib
+          OBJS=()
+          for f in c/*.c; do
+            EXTRA=""
+            if [ "$f" = "c/lean_ui_vulkan.c" ]; then
+              EXTRA="-ffp-contract=off"
+            fi
+            OBJ="lean/.lake/build/c/$(basename "${f%.c}.o")"
+            cc -std=gnu11 -O2 -Wall -Wextra -Werror $EXTRA -fPIC -I"$LEAN_INC" -Ic $CFLAGS -c "$f" -o "$OBJ"
+            OBJS+=("$OBJ")
+          done
+          ar rcs lean/.lake/build/lib/liblean_ui_c.a "${OBJS[@]}"
           TL_JOBS=()
           TL_GLOBAL_JOBS=()
           case "$(turbo-lean build --help 2>&1 || true)" in
@@ -593,19 +617,17 @@ jobs:
                  *--jobs*) TL_GLOBAL_JOBS=(--jobs 12) ;;
                esac ;;
           esac
+          turbo-lean "${TL_GLOBAL_JOBS[@]}" --no-daemon --no-telemetry --max-memory-mb "${TURBO_LEAN_MAX_MEMORY_MB}" build LeanUI LeanUIRuntime "${TL_JOBS[@]}" --project-dir lean || (echo "[ci] turbo-lean build fallback to lake build" && (cd lean && LEAN_NUM_THREADS=12 lake build LeanUI LeanUIRuntime))
           rm -f lean/.lake/build/bin/orb-desktop-demo lean/.lake/build/bin/orb-desktop-demo.rsp lean/.lake/build/bin/orb-desktop-demo.rsp.sys
-          turbo-lean "${TL_GLOBAL_JOBS[@]}" --no-daemon --no-telemetry --max-memory-mb "${TURBO_LEAN_MAX_MEMORY_MB}" build orb-desktop-demo "${TL_JOBS[@]}" --project-dir lean || (echo "[ci] turbo-lean build fallback to lake build" && (cd lean && LEAN_NUM_THREADS=12 lake build orb-desktop-demo))
-          if [ ! -x lean/.lake/build/bin/orb-desktop-demo ]; then
-            (cd lean && lake build orb-desktop-demo) || true
-            RSP="lean/.lake/build/bin/orb-desktop-demo.rsp"
-            if [ ! -x lean/.lake/build/bin/orb-desktop-demo ] && [ -f "$RSP" ]; then
-              # Lean's bundled clang links against its own old-glibc sysroot, so system Wayland/font
-              # libraries fail (GLIBC_2.33+ symbols, no memfd_create). Relink with the system cc.
-              python3 -c 'import shlex,sys; a=shlex.split(open(sys.argv[1]).read()); g=lambda i: i+1 < len(a) and a[i]=="-L" and a[i+1].endswith("/lib/glibc"); drop={"-lc_nonshared","-l:ld.so","-lpthread_nonshared","-fuse-ld=lld"}; o=[x for i,x in enumerate(a) if x not in drop and x!="--sysroot" and not (i>0 and a[i-1]=="--sysroot") and not g(i) and not (i>0 and g(i-1))]; open(sys.argv[2],"w").write(" ".join(map(shlex.quote,o)))' "$RSP" "$RSP.sys"
-              cc -o lean/.lake/build/bin/orb-desktop-demo "@$RSP.sys" -Wl,-rpath,"$(cd lean && lean --print-prefix)/lib/lean"
-            fi
-            test -x lean/.lake/build/bin/orb-desktop-demo
+          (cd lean && lake build orb-desktop-demo) || true
+          RSP="lean/.lake/build/bin/orb-desktop-demo.rsp"
+          if [ ! -x lean/.lake/build/bin/orb-desktop-demo ] && [ -f "$RSP" ]; then
+            # Lean's bundled clang links against its own old-glibc sysroot, so system Wayland/font
+            # libraries fail (GLIBC_2.33+ symbols, no memfd_create). Relink with the system cc.
+            python3 -c 'import shlex,sys; a=shlex.split(open(sys.argv[1]).read()); g=lambda i: i+1 < len(a) and a[i]=="-L" and a[i+1].endswith("/lib/glibc"); drop={"-lc_nonshared","-l:ld.so","-lpthread_nonshared","-fuse-ld=lld"}; o=[x for i,x in enumerate(a) if x not in drop and x!="--sysroot" and not (i>0 and a[i-1]=="--sysroot") and not g(i) and not (i>0 and g(i-1))]; open(sys.argv[2],"w").write(" ".join(map(shlex.quote,o)))' "$RSP" "$RSP.sys"
+            cc -o lean/.lake/build/bin/orb-desktop-demo "@$RSP.sys" -Wl,-rpath,"$(cd lean && lean --print-prefix)/lib/lean"
           fi
+          test -x lean/.lake/build/bin/orb-desktop-demo
 
       - name: Render 36 goldens twice and diff
         run: |
@@ -615,6 +637,14 @@ jobs:
           "$BIN" --headless-golden-all "$RUNNER_TEMP/goldens"
           "$BIN" --headless-golden-all "$RUNNER_TEMP/goldens_repeat"
           python3 scripts/diff_goldens.py --ref "$RUNNER_TEMP/goldens" --cand "$RUNNER_TEMP/goldens_repeat" --min-ssim 0.985 --require 36
+          # Wave 3: every CPU golden must match its Vulkan 1.3 (lavapipe) offscreen readback.
+          if [ ! -f "$VK_ICD_FILENAMES" ]; then
+            found="$(find /usr/share/vulkan/icd.d /usr/share/vulkan -name 'lvp_icd*.json' 2>/dev/null | head -n 1 || true)"
+            [ -n "$found" ] && export VK_ICD_FILENAMES="$found"
+          fi
+          mkdir -p "$RUNNER_TEMP/goldens_cpu" "$RUNNER_TEMP/goldens_gpu"
+          "$BIN" --headless-golden-all "$RUNNER_TEMP/goldens_cpu" --gpu-readback "$RUNNER_TEMP/goldens_gpu"
+          python3 scripts/diff_goldens.py --ref "$RUNNER_TEMP/goldens_cpu" --cand "$RUNNER_TEMP/goldens_gpu" --min-ssim 0.985 --require 36
 
       - name: Bench desktop
         run: |

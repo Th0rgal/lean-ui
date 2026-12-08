@@ -1,14 +1,17 @@
 import LeanUI.Defs
 import LeanUI.Kernel
+import LeanUI.V2Defs
 import LeanUI.Style
 import LeanUI.Layout
 import LeanUI.Scene
 import LeanUI.Widgets.VirtualList
 import LeanUI.Widgets.RichText
+import LeanUI.Widgets.CodeBlock
 import LeanUI.Widgets.DiffViewer
 import LeanUI.Widgets.MermaidSvg
 import LeanUI.Widgets.Overlays
 import LeanUI.Widgets.Composer
+import LeanUI.Widgets.SidebarTree
 import OrbDesktop.State
 import OrbDesktop.Chrome
 import OrbDesktop.Screens

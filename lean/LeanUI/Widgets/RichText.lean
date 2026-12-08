@@ -1,5 +1,6 @@
 import LeanUI.Defs
 import LeanUI.Kernel
+import LeanUI.V2Defs
 import LeanUI.Style
 import LeanUI.Layout
 import LeanUI.Scene
@@ -308,7 +309,429 @@ def flattenMathExprToString : MathExpr → String
   | .supSub b sup sub => flattenMathExprToString b ++ "_" ++ flattenMathExprToString sub ++ "^" ++ flattenMathExprToString sup
   | .radical r => "√(" ++ flattenMathExprToString r ++ ")"
   | .delimited l r i => l ++ flattenMathExprToString i ++ r
-  | .row items => String.join (items.map flattenMathExprToString)
+    | .row items => String.join (items.map flattenMathExprToString)
+
+/-- FNV-1a 64-bit hash of a UTF-8 string (offset basis `14695981039346656037`, prime `1099511628211`). -/
+def hashText64 (s : String) : UInt64 :=
+  s.toList.foldl (fun h c => (h ^^^ c.toNat.toUInt64) * 1099511628211) 14695981039346656037
+
+/-- SplitMix64 finalizer, used to mix `SpanKey` fields into one cache hash. -/
+@[inline] def splitMix64 (z : UInt64) : UInt64 :=
+  let z := (z ^^^ (z >>> 30)) * 0xBF58476D1CE4E5B9
+  let z := (z ^^^ (z >>> 27)) * 0x94D049BB133111EB
+  z ^^^ (z >>> 31)
+
+/-- Hash a `LeanUI.V2.SpanKey` (font, size, text hash) with SplitMix64. -/
+def hashSpanKey (k : LeanUI.V2.SpanKey) : UInt64 :=
+  splitMix64 (k.textHash ^^^ (k.font.toUInt64 <<< 32) ^^^ k.sizeSub.toUInt64)
+
+/-- Memoized span layout: `SpanKey` → `(SpanAdvance, InlineRun)`, cap 512, with hit/miss counters. -/
+structure RichSpanCache where
+  store : LeanUI.V2.LruCache (LeanUI.V2.SpanKey × LeanUI.V2.SpanAdvance × InlineRun) :=
+    { cap := 512 }
+  hits : Nat := 0
+  misses : Nat := 0
+  deriving Inhabited
+
+/-- Synthesize an `InlineRun` and its advance, returning a cache hit when the stored `SpanKey` matches. -/
+def synthInlineRunCached (cache : RichSpanCache) (fontRoleId : Nat) (style : TextStyle) (text : String)
+    (allowBreakAfter : Bool := true) (hardBreakAfter : Bool := false) :
+    InlineRun × LeanUI.V2.SpanAdvance × RichSpanCache :=
+  let key : LeanUI.V2.SpanKey := {
+    font := fontRoleId
+    sizeSub := style.sizeSub
+    textHash := hashText64 text
+  }
+  match cache.store.lookup hashSpanKey key with
+  | some entry =>
+    if entry.1 == key then
+      (entry.2.2, entry.2.1, { cache with store := cache.store.touch hashSpanKey key, hits := cache.hits + 1 })
+    else
+      let run := synthInlineRun style text allowBreakAfter hardBreakAfter
+      let adv : LeanUI.V2.SpanAdvance := run.advance
+      let store' := cache.store.insert hashSpanKey key (key, adv, run)
+      (run, adv, { cache with store := store', misses := cache.misses + 1 })
+  | none =>
+    let run := synthInlineRun style text allowBreakAfter hardBreakAfter
+    let adv : LeanUI.V2.SpanAdvance := run.advance
+    let store' := cache.store.insert hashSpanKey key (key, adv, run)
+    (run, adv, { cache with store := store', misses := cache.misses + 1 })
+
+private def mathIsSpace : Char → Bool
+  | ' ' | '\t' | '\n' | '\r' => true
+  | _ => false
+
+private def mathSkip : List Char → List Char
+  | [] => []
+  | c :: cs => if mathIsSpace c then mathSkip cs else c :: cs
+
+private def mathOps : List Char := ['+', '-', '*', '/', '=', '<', '>']
+
+private def packMath (acc : List MathExpr) (rest : List Char) : MathExpr × List Char :=
+  match acc.reverse with
+  | [] => (MathExpr.atom "" true, rest)
+  | [m] => (m, rest)
+  | ms => (MathExpr.row ms, rest)
+
+private def liftSup (base sup : MathExpr) : MathExpr :=
+  match base with
+  | .subscript b sub => MathExpr.supSub b sup sub
+  | other => MathExpr.superscript other sup
+
+private def liftSub (base sub : MathExpr) : MathExpr :=
+  match base with
+  | .superscript b sup => MathExpr.supSub b sup sub
+  | other => MathExpr.subscript other sub
+
+private def mathGrab (fuel depth : Nat) (acc cs : List Char) : String × List Char :=
+  match fuel with
+  | 0 => (String.ofList acc.reverse, cs)
+  | fuel + 1 =>
+    match cs with
+    | [] => (String.ofList acc.reverse, [])
+    | '{' :: ys => mathGrab fuel (depth + 1) ('{' :: acc) ys
+    | '}' :: ys =>
+      if depth == 0 then (String.ofList acc.reverse, ys)
+      else mathGrab fuel (depth - 1) ('}' :: acc) ys
+    | c :: ys => mathGrab fuel depth (c :: acc) ys
+
+private def mathBrace (fuel : Nat) (cs : List Char) : String × List Char :=
+  match fuel with
+  | 0 => ("", cs)
+  | fuel + 1 =>
+    match mathSkip cs with
+    | '{' :: rest => mathGrab fuel 0 [] rest
+    | _ => ("", cs)
+
+private def mathCmd (fuel : Nat) (acc cs : List Char) : String × List Char :=
+  match fuel with
+  | 0 => (String.ofList ('\\' :: acc).reverse, cs)
+  | fuel + 1 =>
+    match cs with
+    | [] => (String.ofList ('\\' :: acc).reverse, [])
+    | c :: ys =>
+      if c.isAlpha then mathCmd fuel (c :: acc) ys
+      else (String.ofList ('\\' :: acc).reverse, c :: ys)
+
+private def mathWord (fuel : Nat) (acc cs : List Char) : String × List Char :=
+  match fuel with
+  | 0 => (String.ofList acc.reverse, cs)
+  | fuel + 1 =>
+    match cs with
+    | [] => (String.ofList acc.reverse, [])
+    | d :: ys =>
+      if d == '^' || d == '_' || d == '(' || d == ')' || d == '\\' || mathIsSpace d
+          || mathOps.contains d then
+        (String.ofList acc.reverse, d :: ys)
+      else mathWord fuel (d :: acc) ys
+
+private def mathAtom (fuel : Nat) (cs : List Char) : String × List Char :=
+  match fuel with
+  | 0 => ("", cs)
+  | fuel + 1 =>
+    match mathSkip cs with
+    | '{' :: _ => mathBrace fuel cs
+    | '\\' :: rest => mathCmd 32 [] rest
+    | c :: rest =>
+      if c == '^' || c == '_' || c == '(' || c == ')' then ("", c :: rest)
+      else (String.ofList [c], rest)
+    | [] => ("", [])
+
+mutual
+private def mathRow (fuel : Nat) (acc : List MathExpr) (cs : List Char) : MathExpr × List Char :=
+  match fuel with
+  | 0 => packMath acc cs
+  | fuel + 1 =>
+    match mathSkip cs with
+    | [] => packMath acc []
+    | ')' :: rest => packMath acc (')' :: rest)
+    | '(' :: rest =>
+      let (inner, after) := mathRow fuel [] rest
+      let after' := match mathSkip after with
+        | ')' :: more => more
+        | other => other
+      mathRow fuel (MathExpr.delimited "(" ")" inner :: acc) after'
+    | '\\' :: 'f' :: 'r' :: 'a' :: 'c' :: rest =>
+      let (ns, afterN) := mathBrace fuel rest
+      let (ds, afterD) := mathBrace fuel afterN
+      mathRow fuel (MathExpr.fraction (mathExpr fuel ns.toList) (mathExpr fuel ds.toList) :: acc) afterD
+    | '\\' :: 's' :: 'q' :: 'r' :: 't' :: rest =>
+      let (body, after) := mathBrace fuel rest
+      let rad :=
+        if body.isEmpty then
+          match mathSkip rest with
+          | '(' :: more =>
+            let (inner, afterP) := mathRow fuel [] more
+            let after' := match mathSkip afterP with
+              | ')' :: tail => tail
+              | other => other
+            (inner, after')
+          | _ => (MathExpr.atom "" true, rest)
+        else
+          (mathExpr fuel body.toList, after)
+      mathRow fuel (MathExpr.radical rad.1 :: acc) rad.2
+    | '^' :: rest =>
+      let (supS, after) := mathAtom fuel rest
+      let sup := if supS.isEmpty then MathExpr.atom "" true else mathExpr fuel supS.toList
+      match acc with
+      | [] => mathRow fuel [MathExpr.superscript (MathExpr.atom "" true) sup] after
+      | base :: prev => mathRow fuel (liftSup base sup :: prev) after
+    | '_' :: rest =>
+      let (subS, after) := mathAtom fuel rest
+      let sub := if subS.isEmpty then MathExpr.atom "" true else mathExpr fuel subS.toList
+      match acc with
+      | [] => mathRow fuel [MathExpr.subscript (MathExpr.atom "" true) sub] after
+      | base :: prev => mathRow fuel (liftSub base sub :: prev) after
+    | c :: rest =>
+      if mathOps.contains c then
+        mathRow fuel (MathExpr.operator (String.ofList [c]) :: acc) rest
+      else
+        let (w, after) := mathWord 64 [] (c :: rest)
+        mathRow fuel (MathExpr.atom w true :: acc) after
+private def mathExpr (fuel : Nat) (cs : List Char) : MathExpr :=
+  match fuel with
+  | 0 => MathExpr.atom (String.ofList cs) true
+  | fuel + 1 => (mathRow fuel [] cs).1
+end
+
+/-- Total, fuel-bounded KaTeX-simple parser: `^` superscript, `_` subscript, `\frac{a}{b}`, `\sqrt{x}`, `( ... )`. -/
+def parseMathSimple (src : String) : MathExpr :=
+  mathExpr 256 src.toList
+
+private def inlineUntil (stop : Char → Bool) (fuel : Nat) (acc : List Char) (cs : List Char) :
+    List Char × List Char :=
+  match fuel with
+  | 0 => (acc.reverse, cs)
+  | fuel + 1 =>
+    match cs with
+    | [] => (acc.reverse, [])
+    | c :: rest =>
+      if stop c then (acc.reverse, c :: rest)
+      else inlineUntil stop fuel (c :: acc) rest
+
+private def inlineSpan (fuel : Nat) (acc : List RichInline) (cs : List Char) : List RichInline :=
+  match fuel with
+  | 0 =>
+    let rest := String.ofList cs
+    (if rest.isEmpty then acc else RichInline.text rest :: acc).reverse
+  | fuel + 1 =>
+    match cs with
+    | [] => acc.reverse
+    | '`' :: rest =>
+      let (buf, after) := inlineUntil (· == '`') fuel [] rest
+      match after with
+      | '`' :: more => inlineSpan fuel (RichInline.inlineCode (String.ofList buf) :: acc) more
+      | _ => (RichInline.text ("`" ++ String.ofList buf) :: acc).reverse
+    | '$' :: rest =>
+      let (buf, after) := inlineUntil (· == '$') fuel [] rest
+      match after with
+      | '$' :: more =>
+        inlineSpan fuel (RichInline.inlineMath (parseMathSimple (String.ofList buf)) :: acc) more
+      | _ => (RichInline.text ("$" ++ String.ofList buf) :: acc).reverse
+    | '*' :: '*' :: rest =>
+      let (buf, after) := inlineUntil (· == '*') fuel [] rest
+      match after with
+      | '*' :: '*' :: more => inlineSpan fuel (RichInline.bold (String.ofList buf) :: acc) more
+      | _ => (RichInline.text ("**" ++ String.ofList buf) :: acc).reverse
+    | '*' :: rest =>
+      let (buf, after) := inlineUntil (· == '*') fuel [] rest
+      match after with
+      | '*' :: more => inlineSpan fuel (RichInline.italic (String.ofList buf) :: acc) more
+      | _ => (RichInline.text ("*" ++ String.ofList buf) :: acc).reverse
+    | '[' :: rest =>
+      let (lab, afterL) := inlineUntil (· == ']') fuel [] rest
+      match afterL with
+      | ']' :: '(' :: more =>
+        let (url, afterU) := inlineUntil (· == ')') fuel [] more
+        match afterU with
+        | ')' :: tail =>
+          inlineSpan fuel (RichInline.link (String.ofList lab) (String.ofList url) none :: acc) tail
+        | _ => (RichInline.text ("[" ++ String.ofList lab ++ "](" ++ String.ofList url) :: acc).reverse
+      | _ => (RichInline.text ("[" ++ String.ofList lab) :: acc).reverse
+    | c :: rest =>
+      let (buf, after) := inlineUntil (fun d => d == '`' || d == '$' || d == '*' || d == '[') fuel [c] rest
+      inlineSpan fuel (RichInline.text (String.ofList buf) :: acc) after
+
+/-- Total, fuel-bounded inline Markdown: `` `code` ``, `**bold**`, `*italic*`, `[label](url)`, `$math$`. -/
+def parseInlineMarkdown (src : String) : List RichInline :=
+  inlineSpan 4096 [] src.toList
+
+private def mdTrim : List Char → List Char
+  | [] => []
+  | ' ' :: cs => mdTrim cs
+  | '\t' :: cs => mdTrim cs
+  | cs => cs
+
+private def mdStarts : List Char → List Char → Bool
+  | [], _ => true
+  | _, [] => false
+  | a :: ps, b :: ss => a == b && mdStarts ps ss
+
+private def mdCodeLine (s : String) : List CodeToken :=
+  [{ text := s, role := .plain }]
+
+private def mdTakeFence (lang : String) (fuel : Nat) (buf rest : List String) :
+    RichBlock × List String :=
+  match fuel with
+  | 0 => (RichBlock.codeBlock lang (buf.reverse.map mdCodeLine) none, rest)
+  | fuel + 1 =>
+    match rest with
+    | [] => (RichBlock.codeBlock lang (buf.reverse.map mdCodeLine) none, [])
+    | l :: more =>
+      if mdTrim l.toList == ['`', '`', '`'] then
+        (RichBlock.codeBlock lang (buf.reverse.map mdCodeLine) none, more)
+      else
+        mdTakeFence lang fuel (l :: buf) more
+
+private def mdTakeDisplay (fuel : Nat) (buf rest : List String) : RichBlock × List String :=
+  match fuel with
+  | 0 => (RichBlock.mathBlock (parseMathSimple (String.intercalate "\n" buf.reverse)), rest)
+  | fuel + 1 =>
+    match rest with
+    | [] => (RichBlock.mathBlock (parseMathSimple (String.intercalate "\n" buf.reverse)), [])
+    | l :: more =>
+      if mdStarts ['$', '$'] (mdTrim l.toList) then
+        (RichBlock.mathBlock (parseMathSimple (String.intercalate "\n" buf.reverse)), more)
+      else
+        mdTakeDisplay fuel (l :: buf) more
+
+private def mdBlocks (fuel : Nat) (acc : List RichBlock) (ls : List String) : List RichBlock :=
+  match fuel with
+  | 0 => acc.reverse
+  | fuel + 1 =>
+    match ls with
+    | [] => acc.reverse
+    | line :: rest =>
+      let t := mdTrim line.toList
+      if t == [] then
+        mdBlocks fuel acc rest
+      else if mdStarts ['$', '$'] t then
+        let first := String.ofList (t.drop 2)
+        if first.toList.length ≥ 2 && first.toList.reverse.take 2 == ['$', '$'] then
+          let inner := String.ofList (first.toList.dropLast.dropLast)
+          mdBlocks fuel (RichBlock.mathBlock (parseMathSimple inner) :: acc) rest
+        else
+          let seed := if first.isEmpty then [] else [first]
+          let (blk, more) := mdTakeDisplay fuel seed rest
+          mdBlocks fuel (blk :: acc) more
+      else if mdStarts ['`', '`', '`'] t then
+        let lang := String.ofList (mdTrim (t.drop 3))
+        let (blk, more) := mdTakeFence lang fuel [] rest
+        mdBlocks fuel (blk :: acc) more
+      else if mdStarts ['#', '#', '#'] t then
+        mdBlocks fuel (RichBlock.heading 3 (parseInlineMarkdown (String.ofList (mdTrim (t.drop 3)))) :: acc) rest
+      else if mdStarts ['#', '#'] t then
+        mdBlocks fuel (RichBlock.heading 2 (parseInlineMarkdown (String.ofList (mdTrim (t.drop 2)))) :: acc) rest
+      else if mdStarts ['#'] t then
+        mdBlocks fuel (RichBlock.heading 1 (parseInlineMarkdown (String.ofList (mdTrim (t.drop 1)))) :: acc) rest
+      else if mdStarts ['>', ' '] t || t == ['>'] then
+        let body := if t == ['>'] then "" else String.ofList (t.drop 2)
+        mdBlocks fuel (RichBlock.blockQuote [RichBlock.paragraph (parseInlineMarkdown body)] :: acc) rest
+      else if mdStarts ['-', ' '] t || mdStarts ['*', ' '] t then
+        mdBlocks fuel (RichBlock.bulletList [parseInlineMarkdown (String.ofList (t.drop 2))] :: acc) rest
+      else
+        mdBlocks fuel (RichBlock.paragraph (parseInlineMarkdown line) :: acc) rest
+
+/-- Total, fuel-bounded block Markdown: headings, quotes, lists, `$$` display math, fenced code, paragraphs. -/
+def parseMarkdownBlocks (src : String) : List RichBlock :=
+  mdBlocks 512 [] (src.splitOn "\n")
+
+/-- KaTeX math box: baseline-aligned scripts, spaced operators, fraction bar `max (pxToSub 1)`, radical vinculum. -/
+def buildMathBox (theme : Theme) (fontSizeSub : SubPx) : MathExpr → WidgetNode
+  | .atom txt isItalic => buildMathWidget theme fontSizeSub (.atom txt isItalic)
+  | .operator op =>
+    let (w, h) := measureMathExpr fontSizeSub (.operator op)
+    let gap := pxToSub 4
+    let st : TextStyle := {
+      (Theme.bodyText theme) with
+      sizeSub := fontSizeSub
+      lineHeightSub := h
+      color := theme.palette.accent
+    }
+    WidgetNode.text
+      (BoxStyle.row 0
+        |>.withPadding (Edges.xy gap 0)
+        |>.withFixedSize (w + gap) h)
+      h
+      [synthInlineRun st (" " ++ op ++ " ") false false]
+  | .fraction numer denom =>
+    let subFont := max (pxToSub 9) ((fontSizeSub * 3) / 4)
+    let numerNode := buildMathBox theme subFont numer
+    let denomNode := buildMathBox theme subFont denom
+    let (fw, fh) := measureMathExpr fontSizeSub (.fraction numer denom)
+    let barW := max (pxToSub 12) (fw - pxToSub 4)
+    let barT := max (pxToSub 1) (fontSizeSub / 24)
+    let vinculumBar : WidgetNode :=
+      WidgetNode.rrect
+        (BoxStyle.row 0 |>.withFixedSize barW barT)
+        theme.palette.textPrimary
+        CornerRadii.zero
+    WidgetNode.box
+      (BoxStyle.col (pxToSub 2)
+        |>.withAlign .center
+        |>.withPadding (Edges.xy (pxToSub 3) (pxToSub 1))
+        |>.withFixedSize fw (fh + barT))
+      [numerNode, vinculumBar, denomNode]
+  | .superscript base sup =>
+    let subFont := max (pxToSub 8) ((fontSizeSub * 2) / 3)
+    let baseNode := buildMathBox theme fontSizeSub base
+    let supNode := buildMathBox theme subFont sup
+    let (w, h) := measureMathExpr fontSizeSub (.superscript base sup)
+    let rise := max (pxToSub 1) (fontSizeSub / 3)
+    WidgetNode.box
+      (BoxStyle.row (pxToSub 1) |>.withAlign .start |>.withFixedSize w (h + rise))
+      [baseNode,
+        WidgetNode.box
+          (BoxStyle.col 0 |>.withPadding (Edges.trbl 0 0 rise 0))
+          [supNode]]
+  | .subscript base sub =>
+    let subFont := max (pxToSub 8) ((fontSizeSub * 2) / 3)
+    let baseNode := buildMathBox theme fontSizeSub base
+    let subNode := buildMathBox theme subFont sub
+    let (w, h) := measureMathExpr fontSizeSub (.subscript base sub)
+    let drop := max (pxToSub 1) (fontSizeSub / 4)
+    WidgetNode.box
+      (BoxStyle.row (pxToSub 1) |>.withAlign .end_ |>.withFixedSize w (h + drop))
+      [baseNode,
+        WidgetNode.box
+          (BoxStyle.col 0 |>.withPadding (Edges.trbl drop 0 0 0))
+          [subNode]]
+  | .supSub base sup sub => buildMathWidget theme fontSizeSub (.supSub base sup sub)
+  | .radical radicand =>
+    let radNode := buildMathBox theme fontSizeSub radicand
+    let (rw, rh) := measureMathExpr fontSizeSub radicand
+    let (totalW, totalH) := measureMathExpr fontSizeSub (.radical radicand)
+    let barT := max (pxToSub 1) (fontSizeSub / 24)
+    let surdGlyphStyle : TextStyle := {
+      (Theme.bodyText theme) with
+      sizeSub := fontSizeSub
+      lineHeightSub := totalH
+      weight := 600
+      color := theme.palette.accent
+    }
+    let surdCol : WidgetNode :=
+      WidgetNode.text
+        (BoxStyle.col 0 |>.withFixedSize (pxToSub 10) totalH)
+        totalH
+        [synthInlineRun surdGlyphStyle "√" false false]
+    let vinculum : WidgetNode :=
+      WidgetNode.rrect
+        (BoxStyle.row 0 |>.withFixedSize (rw + pxToSub 2) barT)
+        theme.palette.textPrimary
+        CornerRadii.zero
+    let radicandCol : WidgetNode :=
+      WidgetNode.box
+        (BoxStyle.col (pxToSub 2) |>.withFixedSize (rw + pxToSub 2) (rh + pxToSub 4 + barT))
+        [vinculum, radNode]
+    WidgetNode.box
+      (BoxStyle.row 0 |>.withAlign .center |>.withFixedSize totalW (totalH + barT))
+      [surdCol, radicandCol]
+  | .delimited leftD rightD inner => buildMathWidget theme fontSizeSub (.delimited leftD rightD inner)
+  | .row items =>
+    let (w, h) := measureMathExpr fontSizeSub (.row items)
+    WidgetNode.box
+      (BoxStyle.row (pxToSub 2) |>.withAlign .center |>.withFixedSize w h)
+      (items.map (buildMathBox theme fontSizeSub))
 
 /-- Convert a list of `RichInline` spans into `InlineRun`s for word-wrapped paragraph/heading rendering. -/
 def richInlinesToRuns (theme : Theme) (baseStyle : TextStyle) (inlines : List RichInline) : List InlineRun :=
@@ -499,5 +922,137 @@ def buildRichDocumentWidget (theme : Theme) (availW : SubPx) (blocks : List Rich
   WidgetNode.box
     (BoxStyle.col (pxToSub 10) |>.withFixedSize availW (pxToSub (max 48 (blocks.length * 56))))
     children
+
+/-- Build a document with memoized span layout, threading `RichSpanCache` through every inline span. -/
+def buildRichDocumentMemoized (cache : RichSpanCache) (theme : Theme) (availW : SubPx)
+    (blocks : List RichBlock) : WidgetNode × RichSpanCache :=
+  let (children, cache') := foldBlocks theme availW cache blocks
+  (WidgetNode.box
+      (BoxStyle.col (pxToSub 10) |>.withFixedSize availW (pxToSub (max 48 (blocks.length * 56))))
+      children,
+    cache')
+where
+  pushRun (fontRoleId : Nat) (style : TextStyle) (text : String) (allow hard : Bool)
+      : List InlineRun × RichSpanCache → List InlineRun × RichSpanCache
+    | (runs, c) =>
+      let (run, _, c') := synthInlineRunCached c fontRoleId style text allow hard
+      (runs ++ [run], c')
+  inlinesCached (theme : Theme) (baseStyle : TextStyle) (inlines : List RichInline) (c0 : RichSpanCache) :
+      List InlineRun × RichSpanCache :=
+    inlines.foldl (fun (acc : List InlineRun × RichSpanCache) inl =>
+      match inl with
+      | .text txt => pushRun baseStyle.fontId baseStyle txt true false acc
+      | .bold txt => pushRun baseStyle.fontId { baseStyle with weight := 700 } txt true false acc
+      | .italic txt => pushRun baseStyle.fontId { baseStyle with italic := true } txt true false acc
+      | .inlineCode code =>
+        pushRun (baseStyle.fontId + 1) { (Theme.codeText theme) with color := theme.palette.accent }
+          ("`" ++ code ++ "`") false false acc
+      | .link label _ _ =>
+        pushRun (baseStyle.fontId + 2) { baseStyle with color := theme.palette.accent, underline := true }
+          label true false acc
+      | .inlineMath expr =>
+        pushRun (baseStyle.fontId + 3) { baseStyle with italic := true, color := theme.palette.diffHunkText }
+          (flattenMathExprToString expr) true false acc
+    ) ([], c0)
+  buildMathBoxCached (c : RichSpanCache) (theme : Theme) (fontSizeSub : SubPx) (expr : MathExpr) :
+      WidgetNode × RichSpanCache :=
+    let node := buildMathBox theme fontSizeSub expr
+    let label := flattenMathExprToString expr
+    let style : TextStyle := { (Theme.bodyText theme) with sizeSub := fontSizeSub, italic := true }
+    let (_, _, c') := synthInlineRunCached c style.fontId style label false false
+    (node, c')
+  oneBlock (theme : Theme) (w : SubPx) (c : RichSpanCache) : RichBlock → WidgetNode × RichSpanCache
+    | .paragraph inlines =>
+      let baseStyle := Theme.bodyText theme
+      let (runs, c1) := inlinesCached theme baseStyle inlines c
+      let (_, _, wrappedH) := wrapInlineRuns w baseStyle.lineHeightSub runs
+      let h := max baseStyle.lineHeightSub wrappedH
+      let (mathBoxes, c2) := inlines.foldl (fun (acc : List WidgetNode × RichSpanCache) inl =>
+        match inl with
+        | .inlineMath expr =>
+          let (node, c') := buildMathBoxCached acc.2 theme theme.typo.base expr
+          (acc.1 ++ [node], c')
+        | _ => acc) ([], c1)
+      let textNode :=
+        WidgetNode.text (BoxStyle.row 0 |>.withFixedSize w h) baseStyle.lineHeightSub runs
+      if mathBoxes.isEmpty then
+        (textNode, c2)
+      else
+        (WidgetNode.box
+          (BoxStyle.col (pxToSub 6) |>.withFixedSize w (h + pxToSub 28))
+          (textNode ::
+            [WidgetNode.box (BoxStyle.row (pxToSub 8) |>.withAlign .center |>.withFixedSize w (pxToSub 22)) mathBoxes]),
+         c2)
+    | .heading level inlines =>
+      let hSize :=
+        if level <= 1 then theme.typo.xl
+        else if level == 2 then theme.typo.lg
+        else theme.typo.md
+      let lh := if level <= 2 then theme.typo.lineHeading else theme.typo.lineRelaxed
+      let hStyle : TextStyle := {
+        (Theme.headingText theme) with
+        sizeSub := hSize
+        lineHeightSub := lh
+        weight := 700
+      }
+      let (runs, c1) := inlinesCached theme hStyle inlines c
+      (WidgetNode.text (BoxStyle.row 0 |>.withFixedSize w lh) lh runs, c1)
+    | .codeBlock language lines copyButtonId =>
+      (buildCodeBlockWidget theme w language lines copyButtonId, c)
+    | .blockQuote innerBlocks =>
+      let innerW := w - pxToSub 20
+      let (children, c1) := foldBlocks theme innerW c innerBlocks
+      let totalH := pxToSub (max 36 (innerBlocks.length * 28))
+      (WidgetNode.rrect
+        (BoxStyle.col (pxToSub 6)
+          |>.withPadding (Edges.trbl (pxToSub 6) (pxToSub 10) (pxToSub 6) (pxToSub 14))
+          |>.withFixedSize w totalH)
+        theme.palette.elevatedSurface
+        (CornerRadii.uniform theme.radiusSm)
+        { widths := Edges.trbl 0 0 0 (pxToSub 3), color := theme.palette.accent }
+        children, c1)
+    | .bulletList items =>
+      let baseStyle := Theme.bodyText theme
+      let itemH := baseStyle.lineHeightSub
+      let (rows, c1) := items.foldl (fun (acc : List WidgetNode × RichSpanCache) itemInlines =>
+        let dot : WidgetNode :=
+          WidgetNode.rrect
+            (BoxStyle.row 0 |>.withFixedSize (pxToSub 6) (pxToSub 6))
+            theme.palette.accent
+            (CornerRadii.uniform (pxToSub 3))
+        let (runs, c') := inlinesCached theme baseStyle itemInlines acc.2
+        let txt : WidgetNode :=
+          WidgetNode.text
+            (BoxStyle.row 0 |>.withFixedSize (w - pxToSub 20) itemH)
+            itemH
+            runs
+        let row :=
+          WidgetNode.box
+            (BoxStyle.row (pxToSub 8) |>.withAlign .center |>.withFixedSize w itemH)
+            [dot, txt]
+        (acc.1 ++ [row], c')) ([], c)
+      let totalH := max itemH (items.length * (itemH + pxToSub 4))
+      (WidgetNode.box (BoxStyle.col (pxToSub 4) |>.withFixedSize w totalH) rows, c1)
+    | .mathBlock expr =>
+      let (mathNode, c1) := buildMathBoxCached c theme theme.typo.md expr
+      let (_, mh) := measureMathExpr theme.typo.md expr
+      let boxH := mh + pxToSub 16
+      (WidgetNode.rrect
+        (BoxStyle.row 0
+          |>.withAlign .center
+          |>.withJustify .center
+          |>.withPadding (Edges.all (pxToSub 8))
+          |>.withFixedSize w boxH)
+        theme.palette.elevatedSurface
+        (CornerRadii.uniform theme.radiusSm)
+        (BorderStyle.uniform theme.borderWidth theme.palette.borderSubtle)
+        [mathNode], c1)
+  foldBlocks (theme : Theme) (w : SubPx) (c : RichSpanCache) :
+      List RichBlock → List WidgetNode × RichSpanCache
+    | [] => ([], c)
+    | b :: bs =>
+      let (node, c1) := oneBlock theme w c b
+      let (rest, c2) := foldBlocks theme w c1 bs
+      (node :: rest, c2)
 
 end LeanUI.Widgets

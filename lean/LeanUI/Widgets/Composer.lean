@@ -1,5 +1,6 @@
 import LeanUI.Defs
 import LeanUI.Kernel
+import LeanUI.V2Defs
 import LeanUI.Style
 import LeanUI.Layout
 import LeanUI.Scene
@@ -221,6 +222,34 @@ def removeAttachment (buf : ComposerBuffer) (attId : Nat) : ComposerBuffer :=
 @[inline] def setDragHover (buf : ComposerBuffer) (hover : Bool) : ComposerBuffer :=
   { buf with dragHoverActive := hover }
 
+/-- UTF-8 byte length of the Unicode scalars before `cursorOffset`. -/
+private def cursorUtf8Bytes (buf : ComposerBuffer) : Nat :=
+  let cur := clampCursor buf.text buf.cursorOffset
+  (buf.text.toList.take cur).foldl (fun n c => n + c.utf8Size) 0
+
+/-- Surrounding text for `zwp_text_input_v3_set_surrounding_text`: the buffer text and the
+caret as a UTF-8 byte offset (cursor and anchor are the same; there is no selection). -/
+def surroundingUtf8 (buf : ComposerBuffer) : String × Nat × Nat :=
+  let byte := cursorUtf8Bytes buf
+  (buf.text, byte, byte)
+
+/-- `(line, column)` of the caret. Both are 0-based Unicode-scalar offsets; a line ends at `'\n'`. -/
+def cursorLineCol (buf : ComposerBuffer) : Nat × Nat :=
+  let cur := clampCursor buf.text buf.cursorOffset
+  let before := buf.text.toList.take cur
+  let line := before.count '\n'
+  let col := (before.reverse.takeWhile (· != '\n')).length
+  (line, col)
+
+/-- Number of lines in the buffer, counting a trailing newline as an extra empty line. -/
+def lineCount (buf : ComposerBuffer) : Nat :=
+  let n := buf.text.toList.count '\n'
+  if buf.text.isEmpty then 1 else n + 1
+
+/-- Insert a newline at the caret as one undoable edit. -/
+def insertNewline (buf : ComposerBuffer) : ComposerBuffer :=
+  buf.insertText "\n"
+
 end ComposerBuffer
 
 /-- Deterministic fallback `InlineRun` synthesizer for composer text, IME preedit, and chips. -/
@@ -326,7 +355,8 @@ editor centred in a column of at most `748 px`, as `.dock > .col > .composer` in
 desktop. The pill holds the round attach button, the text and the send button. -/
 def buildComposerWidget (theme : Theme) (availW composerH : SubPx)
     (buf : ComposerBuffer) (overrideRuns : List InlineRun := []) (controls : Option WidgetNode := none) (newAgentHeader : Option WidgetNode := none) (voice : Option WidgetNode := none)
-    (attachActive : Bool := false) (underLabels : Option (String × String × String × String × String) := none) : WidgetNode :=
+    (attachActive : Bool := false) (underLabels : Option (String × String × String × String × String) := none)
+    (focused : Bool := false) : WidgetNode :=
   let pal := theme.palette
   let tall := newAgentHeader.isSome
   let colW : SubPx := if tall then min (pxToSub 608) (availW - pxToSub 32) else min (pxToSub 748) (availW - pxToSub 68)
@@ -409,6 +439,9 @@ def buildComposerWidget (theme : Theme) (availW composerH : SubPx)
         [glyph] buf.sendButtonId
   -- The native three-box blur at 16 px matches the falloff of the browser's
   -- `.dock .composer` 18 px CSS shadow; retain its 4 px offset and 8% opacity.
+  -- Quiet focus: 1px `--focus-border` (`quietFocusChrome.borderWidth`), 0 outer halo.
+  let quietBorderW : SubPx := pxToSub LeanUI.V2.quietFocusChrome.borderWidth
+  let focusedPillBorderW := if focused then quietBorderW else theme.borderWidth
   let pill : WidgetNode :=
     WidgetNode.focusable buf.composerWidgetId <|
       WidgetNode.box
@@ -418,7 +451,7 @@ def buildComposerWidget (theme : Theme) (availW composerH : SubPx)
           |>.withFixedSize colW (pxToSub 42)
           |>.withBg pillBg
           |>.withRadius (pxToSub 21)
-          |>.withBorder theme.borderWidth borderCol
+          |>.withBorder focusedPillBorderW borderCol
           |>.withShadow { offsetY := pxToSub 4, blur := pxToSub 16, color := 0x00000014 })
         [attachBtn, textNode, sendBtn]
   let metaStyle : TextStyle :=
@@ -469,9 +502,10 @@ def buildComposerWidget (theme : Theme) (availW composerH : SubPx)
   if let some header := newAgentHeader then
     let toolbar := WidgetNode.box (BoxStyle.row (pxToSub 8) |>.withAlign .center |>.withFixedSize (colW - pxToSub 26) (pxToSub 24))
       ([attachBtn] ++ controls.toList ++ voice.toList ++ [sendBtn])
+    let cardBorderW := if focused then quietBorderW else theme.borderWidth
     let cardStyle : BoxStyle :=
       (BoxStyle.col (pxToSub 6) |>.withPadding (Edges.trbl (pxToSub 10) (pxToSub 12) (pxToSub 10) (pxToSub 12))
-        |>.withBg pillBg |>.withRadius (pxToSub 12) |>.withBorder theme.borderWidth borderCol)
+        |>.withBg pillBg |>.withRadius (pxToSub 12) |>.withBorder cardBorderW borderCol)
     let card := WidgetNode.focusable buf.composerWidgetId <| WidgetNode.box
       { cardStyle with minWidth := colW, maxWidth := colW } (chipBar ++ [textNode, toolbar])
     WidgetNode.box (BoxStyle.col (pxToSub 10) |>.withAlign .center) [header, card]

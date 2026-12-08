@@ -1,3 +1,4 @@
+import LeanUI.V2Defs
 import Std.Data.HashMap
 import LeanUI.Defs
 import LeanUI.Layout
@@ -129,6 +130,36 @@ def decodeRasterizedGlyph (b : ByteArray) : RasterizedGlyph :=
 
 instance : Hashable GlyphKey where
   hash := hashGlyphKey
+
+/-- HarfBuzz shaped-run identity: font, device size (`size64` stored in `sizeSub`), and UTF-8 text. -/
+structure ShapedRunKey where
+  fontId : UInt32
+  sizeSub : Nat
+  text : String
+  deriving DecidableEq, Repr, Inhabited
+
+/-- FNV-1a over the key bytes, finished with one SplitMix64 mix. -/
+def hashShapedRunKey (k : ShapedRunKey) : UInt64 := Id.run do
+  let prime : UInt64 := 0x100000001b3
+  let mut h : UInt64 := 0xcbf29ce484222325
+  let fid := k.fontId
+  for i in [0:4] do
+    h := (h ^^^ ((fid >>> (8 * i).toUInt32).toUInt64 &&& 0xFF)) * prime
+  h := (h ^^^ 0xFF) * prime
+  let sz := k.sizeSub.toUInt64
+  for i in [0:8] do
+    h := (h ^^^ ((sz >>> (8 * i).toUInt64) &&& 0xFF)) * prime
+  h := (h ^^^ 0xFF) * prime
+  let utf8 := k.text.toUTF8
+  for i in [0:utf8.size] do
+    h := (h ^^^ (utf8.get! i).toUInt64) * prime
+  let mut z := h + 0x9e3779b97f4a7c15
+  z := (z ^^^ (z >>> 30)) * 0xbf58476d1ce4e5b9
+  z := (z ^^^ (z >>> 27)) * 0x94d049bb133111eb
+  return z ^^^ (z >>> 31)
+
+instance {β : Type} : Inhabited (LeanUI.V2.LruCache β) where
+  default := { cap := 0 }
 
 /-- Cached atlas entry for a rasterized glyph. -/
 structure AtlasGlyphEntry where
@@ -366,9 +397,33 @@ structure GlyphAtlasCache where
   iconRasterMisses : Nat := 0
   iconRasterPixels : Nat := 0
   maxIconRasterPixels : Nat := 0
+  /-- Bounded HarfBuzz shaped-run LRU (`cap := 1024`). Values carry the exact key. -/
+  shapedRuns : LeanUI.V2.LruCache (ShapedRunKey × Array ShapedGlyph) := { cap := 1024 }
+  /-- Glyph-atlas recency (`cap := 4096`); the stored value is the exact `GlyphKey`. -/
+  glyphRecency : LeanUI.V2.LruCache GlyphKey := { cap := 4096 }
+  shapeHits : Nat := 0
+  shapeMisses : Nat := 0
+  glyphHits : Nat := 0
+  glyphMisses : Nat := 0
   deriving Inhabited
 
 namespace GlyphAtlasCache
+
+/-- Promote `key` in `glyphRecency` after an exact-key check. A hash collision is replaced. -/
+def touchGlyphRecency (ac : GlyphAtlasCache) (key : GlyphKey) : GlyphAtlasCache :=
+  let recency :=
+    match ac.glyphRecency.lookup hashGlyphKey key with
+    | some stored =>
+      if stored == key then ac.glyphRecency.touch hashGlyphKey key
+      else ac.glyphRecency.insert hashGlyphKey key key
+    | none => ac.glyphRecency.insert hashGlyphKey key key
+  { ac with glyphHits := ac.glyphHits + 1, glyphRecency := recency }
+
+/-- Record a glyph-atlas miss and insert `key` as most-recent. -/
+def noteGlyphMiss (ac : GlyphAtlasCache) (key : GlyphKey) : GlyphAtlasCache :=
+  { ac with
+    glyphMisses := ac.glyphMisses + 1
+    glyphRecency := ac.glyphRecency.insert hashGlyphKey key key }
 
 /-- O(1) glyph/icon cache lookup via `cacheMap`, with sound fallback to `cache` if `cache` was
 populated externally without going through `insertRasterized`. -/
@@ -482,10 +537,11 @@ def getOrRasterizeIcon (ac : GlyphAtlasCache) (paths : List (List (Int × Int)))
       { font := 0xFFFF, glyph := (mixHash (hash paths) (hash strokeTenths)).toNat,
         sizeSub := 0, subpx := 0 }
     match ac.lookupGlyph key with
-    | some entry => ({ ac with hits := ac.hits + 1, iconRasterHits := ac.iconRasterHits + 1 }, entry)
+    | some entry =>
+      ({ touchGlyphRecency ac key with hits := ac.hits + 1, iconRasterHits := ac.iconRasterHits + 1 }, entry)
     | none =>
       let (ac', entry) := ac.insertRasterized key (rasterizeIcon paths 0 strokeTenths 0)
-      ({ ac' with iconRasterMisses := ac'.iconRasterMisses + 1 }, entry)
+      ({ noteGlyphMiss ac' key with iconRasterMisses := ac'.iconRasterMisses + 1 }, entry)
   else
     let (bw, bh) := boundIconRasterSize w h
     let key : GlyphKey :=
@@ -493,12 +549,13 @@ def getOrRasterizeIcon (ac : GlyphAtlasCache) (paths : List (List (Int × Int)))
         glyph := (mixHash (hash paths) (mixHash (hash strokeTenths) (hash bh))).toNat,
         sizeSub := bw, subpx := 0 }
     match ac.lookupGlyph key with
-    | some entry => ({ ac with hits := ac.hits + 1, iconRasterHits := ac.iconRasterHits + 1 }, entry)
+    | some entry =>
+      ({ touchGlyphRecency ac key with hits := ac.hits + 1, iconRasterHits := ac.iconRasterHits + 1 }, entry)
     | none =>
       let rg := rasterizeIcon paths bw strokeTenths bh
       let px := rg.width * rg.height
       let (ac', entry) := ac.insertRasterized key rg
-      ({ ac' with
+      ({ noteGlyphMiss ac' key with
         iconRasterMisses := ac'.iconRasterMisses + 1
         iconRasterPixels := ac'.iconRasterPixels + px
         maxIconRasterPixels := max ac'.maxIconRasterPixels px }, entry)
@@ -519,29 +576,43 @@ def getFontMetrics (f : FontHandle) (size64 : UInt32) : IO FontMetrics := do
   let raw ← FFI.fontMetrics f.facePtr size64
   return decodeFontMetrics raw
 
-/-- Shape UTF-8 `text` with `f` at `size64` (26.6 fractional px) and HarfBuzz `features`. -/
+/-- Shape UTF-8 `text` with `f` at `size64` (26.6 fractional px) and HarfBuzz `features`.
+Uncached FFI leaf used on an `shapedRuns` miss. Repeated runs go through `shapeTextCached`. -/
 def shapeText (f : FontHandle) (size64 : UInt32) (text : String) (features : String := "") :
     IO (Array ShapedGlyph) := do
   if text.isEmpty then return #[]
   let raw ← FFI.shape f.facePtr size64 text features
   return decodeShapedGlyphs raw
 
-/-- Shape text with a small atlas-owned cache. The key includes the font, size, text, and shaping
-features, so unchanged chrome is not sent through HarfBuzz on every display tick. -/
+/-- Remember a shaped run at the front of the bounded LRU. -/
+def insertShapedRun (ac : GlyphAtlasCache) (key : ShapedRunKey) (shaped : Array ShapedGlyph) :
+    GlyphAtlasCache :=
+  { ac with
+    shapedRuns := ac.shapedRuns.insert hashShapedRunKey key (key, shaped)
+    shapeMisses := ac.shapeMisses + 1 }
+
+/-- Shape text through `GlyphAtlasCache.shapedRuns` (`LeanUI.V2.LruCache`, `cap := 1024`).
+Lookup hits promote only when `entry.1 == key`, so a hash collision cannot return another run.
+Non-empty HarfBuzz feature strings and texts longer than `maxShapeCacheBytes` bypass the LRU
+(the key has no feature field; growing replies must not evict reusable labels). -/
 def shapeTextCached (ac : GlyphAtlasCache) (f : FontHandle) (size64 : UInt32) (text : String)
     (features : String := "") : IO (GlyphAtlasCache × Array ShapedGlyph) := do
-  -- Bound retained bytes as well as entry count. Growing replies are shaped
-  -- once per new prefix; keeping those prefixes evicts reusable labels.
-  if text.utf8ByteSize > maxShapeCacheBytes then return (ac, ← shapeText f size64 text features)
-  match ac.shapeCache.find? (fun cached =>
-      cached.fontId == f.fontId && cached.size64 == size64 && cached.text == text && cached.features == features) with
-  | some cached =>
-    return (ac, cached.glyphs)
+  if text.isEmpty then return (ac, #[])
+  if features != "" || text.utf8ByteSize > maxShapeCacheBytes then
+    return (ac, ← shapeText f size64 text features)
+  let key : ShapedRunKey := { fontId := f.fontId.toUInt32, sizeSub := size64.toNat, text := text }
+  match ac.shapedRuns.lookup hashShapedRunKey key with
+  | some entry =>
+    if entry.1 == key then
+      return ({ ac with
+        shapedRuns := ac.shapedRuns.touch hashShapedRunKey key
+        shapeHits := ac.shapeHits + 1 }, entry.2)
+    else
+      let shaped ← shapeText f size64 text features
+      return (insertShapedRun ac key shaped, shaped)
   | none =>
     let shaped ← shapeText f size64 text features
-    let next := ac.shapeCache.push { fontId := f.fontId, size64, text, features, glyphs := shaped }
-    let bounded := if next.size > 64 then next.extract (next.size - 64) next.size else next
-    return ({ ac with shapeCache := bounded }, shaped)
+    return (insertShapedRun ac key shaped, shaped)
 
 /-- Resolve missing HarfBuzz clusters against installed fonts without changing the
 shaping of adjacent glyphs. Cluster offsets remain relative to the original string. -/
@@ -578,7 +649,8 @@ def shapeWithFallback (ac : GlyphAtlasCache) (primary : FontHandle) (size64 : UI
             break
         if face.facePtr == primary.facePtr && choices.size < 16 && !state.missingCharsets.contains pattern then
           if let .ok candidate ← (openFont (16 + choices.size) pattern).toBaseIO then
-            let trial ← shapeText candidate size64 piece features
+            let (next, trial) ← shapeTextCached state candidate size64 piece features
+            state := next
             if !trial.isEmpty && trial.all (·.glyphId != 0) then
               state := { state with fallbackFonts := choices.push candidate }
               face := candidate
@@ -598,10 +670,11 @@ def getOrRasterizeGlyph (ac : GlyphAtlasCache) (f : FontHandle) (glyphId : UInt3
   let key : GlyphKey :=
     { font := f.fontId, glyph := glyphId.toNat, sizeSub := size64.toNat, subpx := bin }
   if let some entry := ac.lookupGlyph key then
-    return ({ ac with hits := ac.hits + 1 }, entry)
+    return ({ GlyphAtlasCache.touchGlyphRecency ac key with hits := ac.hits + 1 }, entry)
   let raw ← FFI.rasterize f.facePtr size64 glyphId (subpx &&& 3)
   let rg := decodeRasterizedGlyph raw
-  return ac.insertRasterized key rg
+  let (ac', entry) := ac.insertRasterized key rg
+  return (GlyphAtlasCache.noteGlyphMiss ac' key, entry)
 
 /-- Shape and layout a single-line UTF-8 text run at logical `Sub` origin `(xSub, ySub)` and
 device scale `scale120`, emitting `Prim.glyph` primitives in device pixels. -/
