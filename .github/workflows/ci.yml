@@ -331,10 +331,9 @@ jobs:
             (cd lean && lake build lean-ui-selftest) || true
             RSP="lean/.lake/build/bin/lean-ui-selftest.rsp"
             if [ ! -x lean/.lake/build/bin/lean-ui-selftest ] && [ -n "$MULTIARCH" ] && [ -f "$RSP" ]; then
-              mapfile -t RSP_ARGS < <(grep -v '^-l' "$RSP")
-              cc -o lean/.lake/build/bin/lean-ui-selftest "${RSP_ARGS[@]}" \
+              cc -o lean/.lake/build/bin/lean-ui-selftest \
                 -L"/usr/lib/$MULTIARCH" -Wl,-rpath,"/usr/lib/$MULTIARCH" \
-                -lwayland-client -lxkbcommon -lfreetype -lharfbuzz -lfontconfig -ldl -lpthread -lm
+                -fuse-ld=lld "@$RSP"
             fi
             test -x lean/.lake/build/bin/lean-ui-selftest
           fi
@@ -595,10 +594,9 @@ jobs:
             (cd lean && lake build orb-desktop-demo) || true
             RSP="lean/.lake/build/bin/orb-desktop-demo.rsp"
             if [ ! -x lean/.lake/build/bin/orb-desktop-demo ] && [ -n "$MULTIARCH" ] && [ -f "$RSP" ]; then
-              mapfile -t RSP_ARGS < <(grep -v '^-l' "$RSP")
-              cc -o lean/.lake/build/bin/orb-desktop-demo "${RSP_ARGS[@]}" \
+              cc -o lean/.lake/build/bin/orb-desktop-demo \
                 -L"/usr/lib/$MULTIARCH" -Wl,-rpath,"/usr/lib/$MULTIARCH" \
-                -lwayland-client -lxkbcommon -lfreetype -lharfbuzz -lfontconfig -ldl -lpthread -lm
+                -fuse-ld=lld "@$RSP"
             fi
             test -x lean/.lake/build/bin/orb-desktop-demo
           fi
