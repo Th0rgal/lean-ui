@@ -315,8 +315,9 @@ jobs:
         run: |
           set -euo pipefail
           export PATH="$HOME/.elan/bin:$PATH"
-          JOBS=4
+          JOBS=2
           export TURBO_LEAN_JOBS="$JOBS"
+          export LEAN_NUM_THREADS=1
           mkdir -p "$TURBO_LEAN_HOME"
           sudo prlimit --pid=$$ --nofile=131072:131072 || true
           ulimit -n 131072 || ulimit -n "$(ulimit -Hn)"
@@ -328,7 +329,7 @@ jobs:
                  *--jobs*) TL_GLOBAL_JOBS=(--jobs "$JOBS") ;;
                esac ;;
           esac
-          turbo-lean "${TL_GLOBAL_JOBS[@]}" --no-daemon --no-telemetry --max-memory-mb "${TURBO_LEAN_MAX_MEMORY_MB}" build LeanUI LeanUISpec LeanUIRuntime "${TL_JOBS[@]}" --project-dir lean --trust-domain "${TURBO_LEAN_TRUST_DOMAIN:-untrusted}" || (echo "[ci] turbo-lean build fallback to lake build" && (cd lean && LEAN_NUM_THREADS=2 lake build LeanUI LeanUISpec LeanUIRuntime))
+          turbo-lean "${TL_GLOBAL_JOBS[@]}" --no-daemon --no-telemetry --max-memory-mb "${TURBO_LEAN_MAX_MEMORY_MB}" build LeanUI LeanUISpec LeanUIRuntime "${TL_JOBS[@]}" --project-dir lean --trust-domain "${TURBO_LEAN_TRUST_DOMAIN:-untrusted}" || (echo "[ci] turbo-lean build fallback to lake build" && (cd lean && LEAN_NUM_THREADS=1 lake build LeanUI LeanUISpec LeanUIRuntime))
           rm -f lean/.lake/build/bin/lean-ui-selftest lean/.lake/build/bin/lean-ui-selftest.rsp lean/.lake/build/bin/lean-ui-selftest.rsp.sys
           (cd lean && lake build lean-ui-selftest) || true
           RSP="lean/.lake/build/bin/lean-ui-selftest.rsp"
@@ -585,8 +586,9 @@ jobs:
         run: |
           set -euo pipefail
           export PATH="$HOME/.elan/bin:$PATH"
-          JOBS=4
+          JOBS=2
           export TURBO_LEAN_JOBS="$JOBS"
+          export LEAN_NUM_THREADS=1
           mkdir -p "$TURBO_LEAN_HOME"
           SUDO=""
           [ "$(id -u)" -ne 0 ] && SUDO="sudo"
@@ -619,7 +621,7 @@ jobs:
                  *--jobs*) TL_GLOBAL_JOBS=(--jobs "$JOBS") ;;
                esac ;;
           esac
-          turbo-lean "${TL_GLOBAL_JOBS[@]}" --no-daemon --no-telemetry --max-memory-mb "${TURBO_LEAN_MAX_MEMORY_MB}" build LeanUI LeanUIRuntime "${TL_JOBS[@]}" --project-dir lean || (echo "[ci] turbo-lean build fallback to lake build" && (cd lean && LEAN_NUM_THREADS=2 lake build LeanUI LeanUIRuntime))
+          turbo-lean "${TL_GLOBAL_JOBS[@]}" --no-daemon --no-telemetry --max-memory-mb "${TURBO_LEAN_MAX_MEMORY_MB}" build LeanUI LeanUIRuntime "${TL_JOBS[@]}" --project-dir lean || (echo "[ci] turbo-lean build fallback to lake build" && (cd lean && LEAN_NUM_THREADS=1 lake build LeanUI LeanUIRuntime))
           rm -f lean/.lake/build/bin/orb-desktop-demo lean/.lake/build/bin/orb-desktop-demo.rsp lean/.lake/build/bin/orb-desktop-demo.rsp.sys
           (cd lean && lake build orb-desktop-demo) || true
           RSP="lean/.lake/build/bin/orb-desktop-demo.rsp"
