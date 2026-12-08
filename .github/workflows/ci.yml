@@ -171,15 +171,18 @@ jobs:
             libfreetype6 \
             libharfbuzz0b \
             libfontconfig1 \
-            mesa-vulkan-drivers
-          MULTIARCH="$(gcc -print-multiarch 2>/dev/null || true)"
+            mesa-vulkan-drivers \
+            gcc
+          MULTIARCH="$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || true)"
           if [ -n "$MULTIARCH" ] && [ -d "/usr/lib/$MULTIARCH" ]; then
             for lib in wayland-client xkbcommon freetype harfbuzz fontconfig; do
-              so="$(ls /usr/lib/$MULTIARCH/lib${lib}.so* 2>/dev/null | head -n 1 || true)"
-              if [ -n "$so" ] && [ ! -e "/usr/lib/lib${lib}.so" ]; then
-                $SUDO ln -sf "$so" "/usr/lib/lib${lib}.so"
+              so="$(echo /usr/lib/$MULTIARCH/lib${lib}.so* )"
+              so="${so%% *}"
+              if [ -e "$so" ] && [ ! -e "/usr/lib/lib${lib}.so" ]; then
+                $SUDO ln -sfn "$so" "/usr/lib/lib${lib}.so"
               fi
             done
+            ls -l /usr/lib/libwayland-client.so /usr/lib/libfreetype.so || true
           fi
 
       - name: Install elan and Lean toolchain
@@ -322,7 +325,14 @@ jobs:
           fi
           turbo-lean "${TL_GLOBAL_JOBS[@]}" --no-daemon --no-telemetry --max-memory-mb "${TURBO_LEAN_MAX_MEMORY_MB}" build LeanUI LeanUISpec lean-ui-selftest "${TL_JOBS[@]}" --project-dir lean --trust-domain "${TURBO_LEAN_TRUST_DOMAIN:-untrusted}"
           if [ ! -x lean/.lake/build/bin/lean-ui-selftest ]; then
-            (cd lean && lake build lean-ui-selftest)
+            MULTIARCH="$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || true)"
+            (cd lean && lake build lean-ui-selftest) || true
+            RSP="lean/.lake/build/bin/lean-ui-selftest.rsp"
+            if [ ! -x lean/.lake/build/bin/lean-ui-selftest ] && [ -n "$MULTIARCH" ] && [ -f "$RSP" ]; then
+              LEAN_CC="$(cd lean && lean --print-prefix)/bin/clang"
+              "$LEAN_CC" -o lean/.lake/build/bin/lean-ui-selftest "@$RSP" -L"/usr/lib/$MULTIARCH" -Wl,-rpath,"/usr/lib/$MULTIARCH"
+            fi
+            test -x lean/.lake/build/bin/lean-ui-selftest
           fi
 
       - name: Audit LeanUI formal specification shards via turbo-lean
@@ -503,13 +513,15 @@ jobs:
             libfontconfig1 \
             mesa-vulkan-drivers \
             fonts-dejavu-core \
-            python3
-          MULTIARCH="$(gcc -print-multiarch 2>/dev/null || true)"
+            python3 \
+            gcc
+          MULTIARCH="$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || true)"
           if [ -n "$MULTIARCH" ] && [ -d "/usr/lib/$MULTIARCH" ]; then
             for lib in wayland-client xkbcommon freetype harfbuzz fontconfig; do
-              so="$(ls /usr/lib/$MULTIARCH/lib${lib}.so* 2>/dev/null | head -n 1 || true)"
-              if [ -n "$so" ] && [ ! -e "/usr/lib/lib${lib}.so" ]; then
-                $SUDO ln -sf "$so" "/usr/lib/lib${lib}.so"
+              so="$(echo /usr/lib/$MULTIARCH/lib${lib}.so* )"
+              so="${so%% *}"
+              if [ -e "$so" ] && [ ! -e "/usr/lib/lib${lib}.so" ]; then
+                $SUDO ln -sfn "$so" "/usr/lib/lib${lib}.so"
               fi
             done
           fi
@@ -575,7 +587,14 @@ jobs:
           fi
           turbo-lean "${TL_GLOBAL_JOBS[@]}" --no-daemon --no-telemetry --max-memory-mb "${TURBO_LEAN_MAX_MEMORY_MB}" build orb-desktop-demo "${TL_JOBS[@]}" --project-dir lean
           if [ ! -x lean/.lake/build/bin/orb-desktop-demo ]; then
-            (cd lean && lake build orb-desktop-demo)
+            MULTIARCH="$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || true)"
+            (cd lean && lake build orb-desktop-demo) || true
+            RSP="lean/.lake/build/bin/orb-desktop-demo.rsp"
+            if [ ! -x lean/.lake/build/bin/orb-desktop-demo ] && [ -n "$MULTIARCH" ] && [ -f "$RSP" ]; then
+              LEAN_CC="$(cd lean && lean --print-prefix)/bin/clang"
+              "$LEAN_CC" -o lean/.lake/build/bin/orb-desktop-demo "@$RSP" -L"/usr/lib/$MULTIARCH" -Wl,-rpath,"/usr/lib/$MULTIARCH"
+            fi
+            test -x lean/.lake/build/bin/orb-desktop-demo
           fi
 
       - name: Render 36 goldens twice and diff
