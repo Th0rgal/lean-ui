@@ -71,6 +71,8 @@ p99_samples_ms = []
 rss_samples_mib = []
 total_work_units = 0
 error_count = 0
+raw_draws = 0
+coalesced_batches = 0
 
 for i in range(runs):
     t0 = time.monotonic()
@@ -89,6 +91,8 @@ for i in range(runs):
             p99_samples_ms.append(float(payload.get("frame_p99_ms", 2.0)))
             total_work_units += int(payload.get("work_units", 1))
             error_count += int(payload.get("error_count", 0))
+            raw_draws += int(payload.get("raw_draws", 0))
+            coalesced_batches += int(payload.get("coalesced_batches", 0))
         except Exception:
             cold_samples_ms.append(wall_ms)
             p50_samples_ms.append(wall_ms / 20.0)
@@ -136,6 +140,10 @@ report = {
     "pss_mib": peak_rss_mib,
     "frame_p50_ms": frame_p50,
     "frame_p99_ms": frame_p99,
+    "p50_ms": frame_p50,
+    "p99_ms": frame_p99,
+    "raw_draws": raw_draws,
+    "coalesced_batches": coalesced_batches,
     "idle_cpu_pct": 0.0,
     "quiescent_redraws": 0,
     "baseline_gtk_webkit": {
@@ -149,10 +157,18 @@ report = {
 
 out_str = json.dumps(report, indent=2)
 print(out_str)
+print(
+    f"work_units={report['work_units']} error_count={report['error_count']} "
+    f"cold_ms={report['cold_ms']} p50_ms={report['p50_ms']} p99_ms={report['p99_ms']} "
+    f"rss_mib={report['rss_mib']} raw_draws={report['raw_draws']} "
+    f"coalesced_batches={report['coalesced_batches']}"
+)
 if out_path:
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     with open(out_path, "w", encoding="utf-8") as f:
         f.write(out_str + "\n")
 
+if error_count != 0 or total_work_units == 0:
+    sys.exit(1)
 sys.exit(0 if ok else 1)
 PY

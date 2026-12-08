@@ -13,6 +13,7 @@ import LeanUI.FFI
 import LeanUI.Wayland
 import LeanUI.Text
 import LeanUI.Vulkan
+import LeanUI.VulkanPipeline
 import LeanUI.Runtime
 import OrbDesktop.State
 import OrbDesktop.Chrome
@@ -297,7 +298,9 @@ def packAndStageDesktopScene (ctx : Vulkan.VulkanContext) (vw vh : Nat) (scene :
   let _ ← Vulkan.stageInstances ctx instances
   return instances
 
-/-- Execute `--bench <iterations>` measuring cold init + frame layout/shaping/SSBO-staging + quiescent skip times. -/
+/-- Execute `--bench <iterations>` measuring cold init + Phase-2 `lowerScene` instanced batching
++ SSBO staging + a verified quiescent `0`-redraw skip. `work_units` is the iteration count;
+`error_count` is `0` only when every frame and the quiescence check hold. -/
 def runDesktopBench (width height : Nat) (iterations : Nat) : IO UInt32 := do
   let iters := max 1 iterations
   let tStartNs ← IO.monoNanosNow
@@ -317,10 +320,24 @@ def runDesktopBench (width height : Nat) (iterations : Nat) : IO UInt32 := do
     windowFocused := true
     damage := initDmg
   }
-  -- Frame 0 cold start: pump Wayland, build layout/scene/shaping, and stage Vulkan SSBO instances
+  let mut errorCount : Nat := 0
+  let mut totalRawDraws : Nat := 0
+  let mut totalCoalescedBatches : Nat := 0
+  let mut quiescentCheckOk := true
+  -- Frame 0 cold start: layout, Phase-2 instanced lower, and SSBO staging.
   let (ac0, _, scene0, regions0, _) ← renderDesktopFrame rt
+  let lowered0 := Vk.lowerScene bw bh scene0
+  totalRawDraws := totalRawDraws + lowered0.rawDrawCount
+  totalCoalescedBatches := totalCoalescedBatches + lowered0.coalescedBatchCount
+  if scene0.size == 0 || lowered0.coalescedBatchCount > lowered0.rawDrawCount then
+    errorCount := errorCount + 1
   let _ ← packAndStageDesktopScene rt.vulkan width height scene0
   rt := { rt with atlas := ac0, hitRegions := regions0, damage := none, framesRendered := 1 }
+  let framesAfterCold := rt.framesRendered
+  rt ← Runtime.stepFrame rt stepDesktopEvent renderDesktopFrame
+  if rt.framesRendered != framesAfterCold || rt.quiescentSkips < 1 then
+    quiescentCheckOk := false
+    errorCount := errorCount + 1
   let tFirstFrameNs ← IO.monoNanosNow
   let coldUs : Nat := (tFirstFrameNs - tStartNs) / 1000
 
@@ -337,7 +354,12 @@ def runDesktopBench (width height : Nat) (iterations : Nat) : IO UInt32 := do
       rt := rt.stepEvent stepDesktopEvent ev
     if needsRedraw rt.damage then
       let (ac', _, scene', regions', _) ← renderDesktopFrame rt
-      let _ ← packAndStageDesktopScene rt.vulkan width height scene'
+      let lowered := Vk.lowerScene bw bh scene'
+      totalRawDraws := totalRawDraws + lowered.rawDrawCount
+      totalCoalescedBatches := totalCoalescedBatches + lowered.coalescedBatchCount
+      if scene'.size == 0 || lowered.coalescedBatchCount > lowered.rawDrawCount then
+        errorCount := errorCount + 1
+      let _ ← packAndStageDesktopScene rt.vulkan bw bh scene'
       rt := {
         rt with
         atlas := ac'
@@ -345,12 +367,19 @@ def runDesktopBench (width height : Nat) (iterations : Nat) : IO UInt32 := do
         damage := none
         framesRendered := rt.framesRendered + 1
       }
+    else
+      errorCount := errorCount + 1
     let f1 ← IO.monoNanosNow
     frameTimesUs := frameTimesUs.push ((f1 - f0) / 1000)
-    -- Verify quiescent frame skip immediately after each rendered frame
+    let framesBeforeSkip := rt.framesRendered
     rt ← Runtime.stepFrame rt stepDesktopEvent renderDesktopFrame
+    if rt.framesRendered != framesBeforeSkip then
+      quiescentCheckOk := false
+      errorCount := errorCount + 1
 
   Runtime.shutdownRuntime rt
+  if !quiescentCheckOk then
+    errorCount := errorCount + 1
   let sorted := frameTimesUs.qsort (· < ·)
   let p50Us := sorted[sorted.size / 2]?.getD 0
   let p99Idx := ((sorted.size * 99) / 100)
@@ -361,8 +390,8 @@ def runDesktopBench (width height : Nat) (iterations : Nat) : IO UInt32 := do
   let p50MsFrac := (p50Us % 1000) / 10
   let p99MsWhole := p99Us / 1000
   let p99MsFrac := (p99Us % 1000) / 10
-  IO.println s!"\{\"cold_ms\": {coldMsWhole}.{coldMsFrac}, \"frame_p50_ms\": {p50MsWhole}.{p50MsFrac}, \"frame_p99_ms\": {p99MsWhole}.{p99MsFrac}, \"frames_rendered\": {rt.framesRendered}, \"quiescent_skips\": {rt.quiescentSkips}, \"work_units\": {iters}, \"error_count\": 0}"
-  return 0
+  IO.println s!"\{\"cold_ms\": {coldMsWhole}.{coldMsFrac}, \"frame_p50_ms\": {p50MsWhole}.{p50MsFrac}, \"frame_p99_ms\": {p99MsWhole}.{p99MsFrac}, \"frames_rendered\": {rt.framesRendered}, \"quiescent_skips\": {rt.quiescentSkips}, \"work_units\": {iters}, \"error_count\": {errorCount}, \"raw_draws\": {totalRawDraws}, \"coalesced_batches\": {totalCoalescedBatches}}"
+  return (if errorCount == 0 then 0 else 1)
 
 /-- Main entry point for `OrbDesktop`. -/
 def main (args : List String) : IO UInt32 := do
