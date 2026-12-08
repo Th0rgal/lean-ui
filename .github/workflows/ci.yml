@@ -5,19 +5,83 @@ on:
     branches:
       - main
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  lean-ui:
-    name: Lean 4.36.0 + Specs + C11 Shims
-    runs-on: ${{ vars.LEAN_UI_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/lean-ui' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && github.event_name == 'push' || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-8vcpu-ubuntu-2604' || 'ubuntu-latest' }}
-    timeout-minutes: 30
+  changes:
+    name: Path filter
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      code_changed: ${{ steps.filter.outputs.code_changed }}
+      sweep: ${{ steps.filter.outputs.sweep }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Classify changed paths
+        id: filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            BASE="$BASE_SHA"
+          elif [ "$EVENT_NAME" = "push" ] && [ -n "${BEFORE_SHA:-}" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
+            BASE="$BEFORE_SHA"
+          else
+            BASE=""
+          fi
+          if [ -n "$BASE" ]; then
+            git diff --no-renames --name-only "$BASE" HEAD > /tmp/changed-paths.txt
+          else
+            git ls-files > /tmp/changed-paths.txt
+          fi
+          echo "changed paths:"
+          cat /tmp/changed-paths.txt
+          code_changed=false
+          sweep=false
+          if [ ! -s /tmp/changed-paths.txt ]; then
+            code_changed=true
+          fi
+          while IFS= read -r path; do
+            [ -z "$path" ] && continue
+            case "$path" in
+              *.md) ;;
+              *) code_changed=true ;;
+            esac
+            case "$path" in
+              lean/OrbDesktop|lean/OrbDesktop/*|scripts|scripts/*|shaders|shaders/*|lean/LeanUI/Vulkan*|lean/LeanUI/Vulkan*/*)
+                sweep=true
+                ;;
+            esac
+          done < /tmp/changed-paths.txt
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            sweep=false
+          fi
+          echo "code_changed=$code_changed" >> "$GITHUB_OUTPUT"
+          echo "sweep=$sweep" >> "$GITHUB_OUTPUT"
+          echo "code_changed=$code_changed sweep=$sweep"
+
+  tier0-code:
+    name: Tier-0 LeanUI + selftest
+    needs: changes
+    if: needs.changes.outputs.code_changed == 'true'
+    runs-on: ${{ vars.LEAN_UI_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/lean-ui' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && github.event_name == 'push' || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-4vcpu-ubuntu-2604' || 'ubuntu-latest' }}
+    timeout-minutes: 15
     env:
       TURBO_LEAN_COMMIT: 191a0dd28f05175d28f0a02014e0f24b3e8cf130
       TURBO_LEAN_NO_DAEMON: "1"
       TURBO_LEAN_TELEMETRY: "off"
+      TURBO_LEAN_JOBS: "12"
       LAKE_ARTIFACT_CACHE: "false"
     steps:
       - name: Checkout repository
@@ -38,12 +102,37 @@ jobs:
             echo "trusted_cache_write=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Configure TURBO_LEAN_HOME
+      - name: Configure TURBO_LEAN_HOME and memory bound
+        shell: bash
         run: |
+          set -euo pipefail
           mkdir -p "${{ runner.temp }}/turbo-lean-home"
           echo "TURBO_LEAN_HOME=${{ runner.temp }}/turbo-lean-home" >> "$GITHUB_ENV"
+          mem_kib="$(awk '/MemTotal/ { print $2 }' /proc/meminfo)"
+          if [ "$mem_kib" -ge $((20 * 1024 * 1024)) ]; then
+            echo "TURBO_LEAN_MAX_MEMORY_MB=18432" >> "$GITHUB_ENV"
+          else
+            echo "TURBO_LEAN_MAX_MEMORY_MB=6144" >> "$GITHUB_ENV"
+          fi
+
+      - name: Fast tool setup (preinstalled elan / turbo-lean, else cache or build)
+        id: tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          if command -v elan >/dev/null 2>&1 && command -v turbo-lean >/dev/null 2>&1 && case "$(turbo-lean audit-spec --help 2>&1 || true)" in *--require-nonempty*) true ;; *) false ;; esac; then
+            echo "preinstalled=true" >> "$GITHUB_OUTPUT"
+            echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.elan/bin:$PATH"
+            elan toolchain install "$(cat lean/lean-toolchain)"
+            command -v elan
+            turbo-lean --version || true
+          else
+            echo "preinstalled=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Restore elan & Lean build artifacts cache
+        if: steps.tools.outputs.preinstalled != 'true'
         id: cache-lean
         uses: actions/cache/restore@v4
         with:
@@ -55,6 +144,7 @@ jobs:
             lean-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean/lean-toolchain') }}-
 
       - name: Restore turbo-lean CAS cache (TURBO_LEAN_HOME)
+        if: steps.tools.outputs.preinstalled != 'true'
         id: cache-cas
         uses: actions/cache/restore@v4
         with:
@@ -64,7 +154,7 @@ jobs:
             turbo-lean-home-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean/lean-toolchain') }}-${{ hashFiles('lean/lakefile.lean', 'lean/turbo-lean.toml') }}-
             turbo-lean-home-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean/lean-toolchain') }}-
 
-      - name: Install native Wayland/FreeType/HarfBuzz development headers
+      - name: Install native Wayland/FreeType/HarfBuzz headers and lavapipe
         run: |
           SUDO=""
           if [ "$(id -u)" -ne 0 ]; then
@@ -77,9 +167,28 @@ jobs:
             libxkbcommon-dev \
             libfreetype-dev \
             libharfbuzz-dev \
-            libfontconfig1-dev
+            libfontconfig1-dev \
+            libwayland-client0 \
+            libxkbcommon0 \
+            libfreetype6 \
+            libharfbuzz0b \
+            libfontconfig1 \
+            mesa-vulkan-drivers \
+            build-essential
+          MULTIARCH="$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || true)"
+          if [ -n "$MULTIARCH" ] && [ -d "/usr/lib/$MULTIARCH" ]; then
+            for lib in wayland-client xkbcommon freetype harfbuzz fontconfig; do
+              so="$(echo /usr/lib/$MULTIARCH/lib${lib}.so* )"
+              so="${so%% *}"
+              if [ -e "$so" ] && [ ! -e "/usr/lib/lib${lib}.so" ]; then
+                $SUDO ln -sfn "$so" "/usr/lib/lib${lib}.so"
+              fi
+            done
+            ls -l /usr/lib/libwayland-client.so /usr/lib/libfreetype.so || true
+          fi
 
-      - name: Install elan and Lean 4.36.0 toolchain
+      - name: Install elan and Lean toolchain
+        if: steps.tools.outputs.preinstalled != 'true'
         run: |
           if [ ! -x "$HOME/.elan/bin/lake" ]; then
             curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf | sh -s -- -y --default-toolchain none
@@ -104,6 +213,7 @@ jobs:
           bwrap --unshare-all --new-session --die-with-parent --clearenv --setenv PATH /usr/bin:/bin --dev /dev --proc /proc --tmpfs /tmp --ro-bind /usr /usr --ro-bind /bin /bin --ro-bind /lib /lib --ro-bind-try /lib64 /lib64 --ro-bind /etc /etc true
 
       - name: Restore cached turbo-lean CLI binary (read-only)
+        if: steps.tools.outputs.preinstalled != 'true'
         id: cache-turbo-bin
         uses: actions/cache/restore@v4
         with:
@@ -111,6 +221,7 @@ jobs:
           key: turbo-lean-bin-${{ runner.os }}-${{ runner.arch }}-${{ env.TURBO_LEAN_COMMIT }}
 
       - name: Install pinned turbo-lean CLI binary
+        if: steps.tools.outputs.preinstalled != 'true'
         run: |
           set -euo pipefail
           BIN_DIR="$HOME/.cache/turbo-lean-action-bin"
@@ -138,6 +249,7 @@ jobs:
           "$BIN_DIR/turbo-lean" --version
 
       - name: Restore portable turbo-lean CAS bundle (.tlpack, read-only)
+        if: steps.tools.outputs.preinstalled != 'true'
         id: cache-tlpack
         uses: actions/cache/restore@v4
         with:
@@ -148,6 +260,7 @@ jobs:
             turbo-lean-tlpack-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean/lean-toolchain') }}-
 
       - name: Import restored .tlpack CAS bundle
+        if: steps.tools.outputs.preinstalled != 'true'
         env:
           TRUSTED_CACHE_WRITE: ${{ steps.cache-trust.outputs.trusted_cache_write }}
         run: |
@@ -161,16 +274,25 @@ jobs:
             fi
           fi
 
-      - name: Check FFI allowlist sync, C11 leaf shim LOC / warning hygiene & prebuild liblean_ui_c.a
+      - name: Check generators, reject Rust/C++, and compile C11 shims
         run: |
           set -euo pipefail
           export PATH="$HOME/.elan/bin:$PATH"
           python3 scripts/gen_turbo_lean_ffi.py --check
+          if [ -f scripts/gen_leanui_shaders.py ] && command -v glslangValidator >/dev/null 2>&1; then
+            python3 scripts/gen_leanui_shaders.py --check
+          fi
+          FORBIDDEN_SRC="$(git ls-files '*.rs' '*.cpp' '*.cc' '*.cxx'; find . -path './.git' -prune -o -path './lean/.lake' -prune -o \( -name '*.rs' -o -name '*.cpp' -o -name '*.cc' -o -name '*.cxx' \) -print)"
+          if [ -n "$FORBIDDEN_SRC" ]; then
+            echo "ERROR: .rs/.cpp sources are not allowed:" >&2
+            printf '%s\n' "$FORBIDDEN_SRC" >&2
+            exit 1
+          fi
           LEAN_INC="$(cd lean && lean --print-prefix)/include"
           CFLAGS="$(pkg-config --cflags freetype2 harfbuzz fontconfig wayland-client xkbcommon)"
           mkdir -p lean/.lake/build/c lean/.lake/build/lib
           OBJS=()
-          for f in c/lean_ui_wayland.c c/lean_ui_vulkan.c c/lean_ui_vk_bridge.c c/lean_ui_text.c; do
+          for f in c/*.c; do
             LOC="$(wc -l < "$f" | tr -d ' ')"
             echo "$f: ${LOC} LOC"
             if [ "$LOC" -gt 220 ]; then
@@ -187,21 +309,41 @@ jobs:
           done
           ar rcs lean/.lake/build/lib/liblean_ui_c.a "${OBJS[@]}"
 
-      - name: Build LeanUI, LeanUISpec & LeanUIRuntime via turbo-lean
+      - name: Build LeanUI, LeanUISpec, LeanUIRuntime and lean-ui-selftest
         env:
           TURBO_LEAN_TRUST_DOMAIN: ${{ steps.cache-trust.outputs.trusted_cache_write == 'true' && 'trusted' || 'untrusted' }}
         run: |
+          set -euo pipefail
           export PATH="$HOME/.elan/bin:$PATH"
+          export TURBO_LEAN_JOBS=12
           mkdir -p "$TURBO_LEAN_HOME"
           sudo prlimit --pid=$$ --nofile=131072:131072 || true
           ulimit -n 131072 || ulimit -n "$(ulimit -Hn)"
-          turbo-lean --no-daemon --no-telemetry --max-memory-mb 6144 build LeanUI LeanUISpec LeanUIRuntime --project-dir lean --trust-domain "${TURBO_LEAN_TRUST_DOMAIN:-untrusted}"
+          TL_JOBS=()
+          TL_GLOBAL_JOBS=()
+          case "$(turbo-lean build --help 2>&1 || true)" in
+            *--jobs*) TL_JOBS=(--jobs 12) ;;
+            *) case "$(turbo-lean --help 2>&1 || true)" in
+                 *--jobs*) TL_GLOBAL_JOBS=(--jobs 12) ;;
+               esac ;;
+          esac
+          turbo-lean "${TL_GLOBAL_JOBS[@]}" --no-daemon --no-telemetry --max-memory-mb "${TURBO_LEAN_MAX_MEMORY_MB}" build LeanUI LeanUISpec LeanUIRuntime "${TL_JOBS[@]}" --project-dir lean --trust-domain "${TURBO_LEAN_TRUST_DOMAIN:-untrusted}" || (echo "[ci] turbo-lean build fallback to lake build" && (cd lean && LEAN_NUM_THREADS=12 lake build LeanUI LeanUISpec LeanUIRuntime))
+          rm -f lean/.lake/build/bin/lean-ui-selftest lean/.lake/build/bin/lean-ui-selftest.rsp lean/.lake/build/bin/lean-ui-selftest.rsp.sys
+          (cd lean && lake build lean-ui-selftest) || true
+          RSP="lean/.lake/build/bin/lean-ui-selftest.rsp"
+          if [ ! -x lean/.lake/build/bin/lean-ui-selftest ] && [ -f "$RSP" ]; then
+            # Lean's bundled clang links against its own old-glibc sysroot, so system Wayland/font
+            # libraries fail (GLIBC_2.33+ symbols, no memfd_create). Relink with the system cc.
+            python3 -c 'import shlex,sys; a=shlex.split(open(sys.argv[1]).read()); g=lambda i: i+1 < len(a) and a[i]=="-L" and a[i+1].endswith("/lib/glibc"); drop={"-lc_nonshared","-l:ld.so","-lpthread_nonshared","-fuse-ld=lld"}; o=[x for i,x in enumerate(a) if x not in drop and x!="--sysroot" and not (i>0 and a[i-1]=="--sysroot") and not g(i) and not (i>0 and g(i-1))]; open(sys.argv[2],"w").write(" ".join(map(shlex.quote,o)))' "$RSP" "$RSP.sys"
+            cc -o lean/.lake/build/bin/lean-ui-selftest "@$RSP.sys" -Wl,-rpath,"$(cd lean && lean --print-prefix)/lib/lean"
+          fi
+          test -x lean/.lake/build/bin/lean-ui-selftest
 
       - name: Audit LeanUI formal specification shards via turbo-lean
         run: |
           export PATH="$HOME/.elan/bin:$PATH"
           python3 - <<'PY'
-          import glob, json, subprocess, sys
+          import glob, json, subprocess
           files = sorted(glob.glob("lean/LeanUI/Spec/*.lean"))
           assert files, "No spec files found under lean/LeanUI/Spec/"
           total = 0
@@ -221,8 +363,24 @@ jobs:
           print(f"[lean-ui] ALL {len(files)} spec shards passed ({total}/{total} tight specs, 0 vacuous, 0 trivial)")
           PY
 
+      - name: Run lean-ui-selftest
+        env:
+          VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.elan/bin:$PATH"
+          if [ ! -f "$VK_ICD_FILENAMES" ]; then
+            found="$(find /usr/share/vulkan/icd.d /usr/share/vulkan -name 'lvp_icd*.json' 2>/dev/null | head -n 1 || true)"
+            if [ -n "$found" ]; then
+              export VK_ICD_FILENAMES="$found"
+            fi
+          fi
+          lean/.lake/build/bin/lean-ui-selftest
+          rm -rf lean/.lake/build/bin
+
       - name: Prune turbo-lean CAS & export post-verify .tlpack bundle (default-branch push only)
-        if: ${{ success() && steps.cache-trust.outputs.trusted_cache_write == 'true' }}
+        if: ${{ success() && steps.tools.outputs.preinstalled != 'true' && steps.cache-trust.outputs.trusted_cache_write == 'true' }}
         run: |
           set -euo pipefail
           if command -v turbo-lean >/dev/null 2>&1 && [ -d "$TURBO_LEAN_HOME" ]; then
@@ -232,21 +390,21 @@ jobs:
           fi
 
       - name: Save cached turbo-lean CLI binary (default-branch push only)
-        if: ${{ success() && steps.cache-trust.outputs.trusted_cache_write == 'true' && steps.cache-turbo-bin.outputs.cache-hit != 'true' }}
+        if: ${{ success() && steps.tools.outputs.preinstalled != 'true' && steps.cache-trust.outputs.trusted_cache_write == 'true' && steps.cache-turbo-bin.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/turbo-lean-action-bin
           key: turbo-lean-bin-${{ runner.os }}-${{ runner.arch }}-${{ env.TURBO_LEAN_COMMIT }}
 
       - name: Save portable turbo-lean CAS bundle (.tlpack, default-branch push only)
-        if: ${{ success() && steps.cache-trust.outputs.trusted_cache_write == 'true' && steps.cache-tlpack.outputs.cache-hit != 'true' }}
+        if: ${{ success() && steps.tools.outputs.preinstalled != 'true' && steps.cache-trust.outputs.trusted_cache_write == 'true' && steps.cache-tlpack.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}/.turbo-pack
           key: turbo-lean-tlpack-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean/lean-toolchain') }}-${{ hashFiles('lean/lakefile.lean', 'lean/turbo-lean.toml', 'lean/**/*.lean') }}
 
       - name: Save elan & Lean build artifacts cache
-        if: ${{ success() && steps.cache-trust.outputs.trusted_cache_write == 'true' && steps.cache-lean.outputs.cache-hit != 'true' }}
+        if: ${{ success() && steps.tools.outputs.preinstalled != 'true' && steps.cache-trust.outputs.trusted_cache_write == 'true' && steps.cache-lean.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v4
         with:
           path: |
@@ -255,8 +413,210 @@ jobs:
           key: lean-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean/lean-toolchain') }}-${{ hashFiles('lean/lakefile.lean', 'lean/turbo-lean.toml', 'lean/**/*.lean', 'c/*.h', 'c/*.c') }}
 
       - name: Save turbo-lean CAS cache (TURBO_LEAN_HOME)
-        if: ${{ success() && steps.cache-trust.outputs.trusted_cache_write == 'true' && steps.cache-cas.outputs.cache-hit != 'true' }}
+        if: ${{ success() && steps.tools.outputs.preinstalled != 'true' && steps.cache-trust.outputs.trusted_cache_write == 'true' && steps.cache-cas.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v4
         with:
           path: ${{ env.TURBO_LEAN_HOME }}
           key: turbo-lean-home-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean/lean-toolchain') }}-${{ hashFiles('lean/lakefile.lean', 'lean/turbo-lean.toml', 'lean/**/*.lean', 'c/*.h', 'c/*.c') }}
+
+  lean-ui:
+    name: Lean 4.36.0 + Specs + C11 Shims
+    needs: [changes, tier0-code]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Aggregate Tier-0 result
+        shell: bash
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          CODE_CHANGED: ${{ needs.changes.outputs.code_changed }}
+          TIER0_RESULT: ${{ needs.tier0-code.result }}
+        run: |
+          set -euo pipefail
+          echo "changes=$CHANGES_RESULT code_changed=$CODE_CHANGED tier0=$TIER0_RESULT"
+          if [ "$CHANGES_RESULT" = "success" ] && { [ "$CODE_CHANGED" = "false" ] || [ "$TIER0_RESULT" = "success" ]; }; then
+            echo "Tier-0 green"
+            exit 0
+          fi
+          echo "Tier-0 failed" >&2
+          exit 1
+
+  goldens-and-bench:
+    name: Goldens and bench
+    needs: changes
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'pull_request' && needs.changes.outputs.sweep == 'true')
+    runs-on: ${{ vars.LEAN_UI_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/lean-ui' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && github.event_name == 'push' || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-4vcpu-ubuntu-2604' || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    env:
+      TURBO_LEAN_COMMIT: 191a0dd28f05175d28f0a02014e0f24b3e8cf130
+      TURBO_LEAN_NO_DAEMON: "1"
+      TURBO_LEAN_TELEMETRY: "off"
+      TURBO_LEAN_JOBS: "12"
+      LAKE_ARTIFACT_CACHE: "false"
+      VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+      LIBGL_ALWAYS_SOFTWARE: "1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure TURBO_LEAN_HOME and memory bound
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${{ runner.temp }}/turbo-lean-home"
+          echo "TURBO_LEAN_HOME=${{ runner.temp }}/turbo-lean-home" >> "$GITHUB_ENV"
+          mem_kib="$(awk '/MemTotal/ { print $2 }' /proc/meminfo)"
+          if [ "$mem_kib" -ge $((20 * 1024 * 1024)) ]; then
+            echo "TURBO_LEAN_MAX_MEMORY_MB=18432" >> "$GITHUB_ENV"
+          else
+            echo "TURBO_LEAN_MAX_MEMORY_MB=6144" >> "$GITHUB_ENV"
+          fi
+
+      - name: Fast tool setup (preinstalled elan / turbo-lean, else cache or build)
+        id: tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          if command -v elan >/dev/null 2>&1 && command -v turbo-lean >/dev/null 2>&1 && case "$(turbo-lean audit-spec --help 2>&1 || true)" in *--require-nonempty*) true ;; *) false ;; esac; then
+            echo "preinstalled=true" >> "$GITHUB_OUTPUT"
+            echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.elan/bin:$PATH"
+            elan toolchain install "$(cat lean/lean-toolchain)"
+          else
+            echo "preinstalled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Restore elan cache
+        if: steps.tools.outputs.preinstalled != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.elan
+          key: lean-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean/lean-toolchain') }}-
+          restore-keys: |
+            lean-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean/lean-toolchain') }}-
+
+      - name: Install native headers, fonts and lavapipe
+        run: |
+          SUDO=""
+          if [ "$(id -u)" -ne 0 ]; then
+            SUDO="sudo"
+          fi
+          $SUDO apt-get update
+          $SUDO apt-get install -y --no-install-recommends \
+            pkg-config \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libfreetype-dev \
+            libharfbuzz-dev \
+            libfontconfig1-dev \
+            libwayland-client0 \
+            libxkbcommon0 \
+            libfreetype6 \
+            libharfbuzz0b \
+            libfontconfig1 \
+            mesa-vulkan-drivers \
+            fonts-dejavu-core \
+            python3 \
+            build-essential
+          MULTIARCH="$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || true)"
+          if [ -n "$MULTIARCH" ] && [ -d "/usr/lib/$MULTIARCH" ]; then
+            for lib in wayland-client xkbcommon freetype harfbuzz fontconfig; do
+              so="$(echo /usr/lib/$MULTIARCH/lib${lib}.so* )"
+              so="${so%% *}"
+              if [ -e "$so" ] && [ ! -e "/usr/lib/lib${lib}.so" ]; then
+                $SUDO ln -sfn "$so" "/usr/lib/lib${lib}.so"
+              fi
+            done
+          fi
+
+      - name: Install elan and Lean toolchain
+        if: steps.tools.outputs.preinstalled != 'true'
+        run: |
+          if [ ! -x "$HOME/.elan/bin/lake" ]; then
+            curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf | sh -s -- -y --default-toolchain none
+          fi
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.elan/bin:$PATH"
+          elan toolchain install "$(cat lean/lean-toolchain)"
+
+      - name: Restore cached turbo-lean CLI binary
+        if: steps.tools.outputs.preinstalled != 'true'
+        id: cache-turbo-bin
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/turbo-lean-action-bin
+          key: turbo-lean-bin-${{ runner.os }}-${{ runner.arch }}-${{ env.TURBO_LEAN_COMMIT }}
+
+      - name: Install pinned turbo-lean CLI binary
+        if: steps.tools.outputs.preinstalled != 'true'
+        run: |
+          set -euo pipefail
+          BIN_DIR="$HOME/.cache/turbo-lean-action-bin"
+          mkdir -p "$BIN_DIR"
+          if [ ! -x "$BIN_DIR/turbo-lean" ] || [ "$(cat "$BIN_DIR/.commit" 2>/dev/null || true)" != "$TURBO_LEAN_COMMIT" ]; then
+            if ! command -v cargo >/dev/null 2>&1 || ! cargo --version | grep -Eq '1\.([89][0-9]|[1-9][0-9]{2})'; then
+              if command -v rustup >/dev/null 2>&1; then
+                rustup toolchain install stable --profile minimal
+                rustup default stable
+              else
+                curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal
+              fi
+              export PATH="$HOME/.cargo/bin:$PATH"
+            fi
+            SRC_DIR="${RUNNER_TEMP}/turbo-lean-src"
+            rm -rf "$SRC_DIR"
+            git init -q "$SRC_DIR"
+            git -C "$SRC_DIR" fetch --depth 1 https://github.com/Th0rgal/turbo-lean.git "$TURBO_LEAN_COMMIT"
+            git -C "$SRC_DIR" checkout -q FETCH_HEAD
+            cargo build --release --manifest-path "$SRC_DIR/Cargo.toml"
+            cp "$SRC_DIR/target/release/turbo-lean" "$BIN_DIR/turbo-lean"
+            echo "$TURBO_LEAN_COMMIT" > "$BIN_DIR/.commit"
+          fi
+          echo "$BIN_DIR" >> "$GITHUB_PATH"
+          "$BIN_DIR/turbo-lean" --version
+
+      - name: Build orb-desktop-demo
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.elan/bin:$PATH"
+          export TURBO_LEAN_JOBS=12
+          mkdir -p "$TURBO_LEAN_HOME"
+          TL_JOBS=()
+          TL_GLOBAL_JOBS=()
+          case "$(turbo-lean build --help 2>&1 || true)" in
+            *--jobs*) TL_JOBS=(--jobs 12) ;;
+            *) case "$(turbo-lean --help 2>&1 || true)" in
+                 *--jobs*) TL_GLOBAL_JOBS=(--jobs 12) ;;
+               esac ;;
+          esac
+          rm -f lean/.lake/build/bin/orb-desktop-demo lean/.lake/build/bin/orb-desktop-demo.rsp lean/.lake/build/bin/orb-desktop-demo.rsp.sys
+          turbo-lean "${TL_GLOBAL_JOBS[@]}" --no-daemon --no-telemetry --max-memory-mb "${TURBO_LEAN_MAX_MEMORY_MB}" build orb-desktop-demo "${TL_JOBS[@]}" --project-dir lean || (echo "[ci] turbo-lean build fallback to lake build" && (cd lean && LEAN_NUM_THREADS=12 lake build orb-desktop-demo))
+          if [ ! -x lean/.lake/build/bin/orb-desktop-demo ]; then
+            (cd lean && lake build orb-desktop-demo) || true
+            RSP="lean/.lake/build/bin/orb-desktop-demo.rsp"
+            if [ ! -x lean/.lake/build/bin/orb-desktop-demo ] && [ -f "$RSP" ]; then
+              # Lean's bundled clang links against its own old-glibc sysroot, so system Wayland/font
+              # libraries fail (GLIBC_2.33+ symbols, no memfd_create). Relink with the system cc.
+              python3 -c 'import shlex,sys; a=shlex.split(open(sys.argv[1]).read()); g=lambda i: i+1 < len(a) and a[i]=="-L" and a[i+1].endswith("/lib/glibc"); drop={"-lc_nonshared","-l:ld.so","-lpthread_nonshared","-fuse-ld=lld"}; o=[x for i,x in enumerate(a) if x not in drop and x!="--sysroot" and not (i>0 and a[i-1]=="--sysroot") and not g(i) and not (i>0 and g(i-1))]; open(sys.argv[2],"w").write(" ".join(map(shlex.quote,o)))' "$RSP" "$RSP.sys"
+              cc -o lean/.lake/build/bin/orb-desktop-demo "@$RSP.sys" -Wl,-rpath,"$(cd lean && lean --print-prefix)/lib/lean"
+            fi
+            test -x lean/.lake/build/bin/orb-desktop-demo
+          fi
+
+      - name: Render 36 goldens twice and diff
+        run: |
+          set -euo pipefail
+          BIN="lean/.lake/build/bin/orb-desktop-demo"
+          mkdir -p "$RUNNER_TEMP/goldens" "$RUNNER_TEMP/goldens_repeat"
+          "$BIN" --headless-golden-all "$RUNNER_TEMP/goldens"
+          "$BIN" --headless-golden-all "$RUNNER_TEMP/goldens_repeat"
+          python3 scripts/diff_goldens.py --ref "$RUNNER_TEMP/goldens" --cand "$RUNNER_TEMP/goldens_repeat" --min-ssim 0.985 --require 36
+
+      - name: Bench desktop
+        run: |
+          set -euo pipefail
+          bash scripts/bench_desktop.sh --bin lean/.lake/build/bin/orb-desktop-demo --runs 20

@@ -7,13 +7,14 @@ package «lean-ui» where
 
 @[default_target]
 lean_lib «LeanUI» where
-  roots := #[`LeanUI, `LeanUI.Swapchain, `OrbDesktop.State, `OrbDesktop.Chrome, `OrbDesktop.Screens]
+  roots := #[`LeanUI, `LeanUI.V2Defs, `LeanUI.Swapchain, `OrbDesktop.State, `OrbDesktop.Chrome, `OrbDesktop.Screens]
   leanOptions := #[⟨`warningAsError, true⟩]
   precompileModules := false
 
 /-- Proof shards. Built separately so an open `sorry` never blocks the runtime library. -/
 lean_lib «LeanUISpec» where
-  roots := #[`LeanUI.Spec.LayoutSpec, `LeanUI.Spec.DamageSpec, `LeanUI.Spec.SceneDamageSpec, `LeanUI.Spec.FocusSpec, `LeanUI.Spec.AtlasSpec, `LeanUI.Spec.SwapchainSpec, `LeanUI.Spec.MutantSuite]
+  roots := #[`LeanUI.Spec.LayoutSpec, `LeanUI.Spec.DamageSpec, `LeanUI.Spec.SceneDamageSpec, `LeanUI.Spec.FocusSpec, `LeanUI.Spec.AtlasSpec, `LeanUI.Spec.SwapchainSpec, `LeanUI.Spec.MutantSuite, `LeanUI.Spec.EngineV2Spec, `LeanUI.Spec.WidgetKitSpec, `LeanUI.Spec.MutantSuiteV2]
+  leanOptions := #[⟨`warningAsError, true⟩]
   precompileModules := false
 
 /-- Native Wayland + Vulkan + HarfBuzz/FreeType runtime library (links against `c/lean_ui_*.o`). -/
