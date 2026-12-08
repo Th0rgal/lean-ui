@@ -172,7 +172,8 @@ jobs:
             libharfbuzz0b \
             libfontconfig1 \
             mesa-vulkan-drivers \
-            gcc
+            gcc \
+            binutils
           MULTIARCH="$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || true)"
           if [ -n "$MULTIARCH" ] && [ -d "/usr/lib/$MULTIARCH" ]; then
             for lib in wayland-client xkbcommon freetype harfbuzz fontconfig; do
@@ -513,7 +514,8 @@ jobs:
             mesa-vulkan-drivers \
             fonts-dejavu-core \
             python3 \
-            gcc
+            gcc \
+            binutils
           MULTIARCH="$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || true)"
           if [ -n "$MULTIARCH" ] && [ -d "/usr/lib/$MULTIARCH" ]; then
             for lib in wayland-client xkbcommon freetype harfbuzz fontconfig; do
