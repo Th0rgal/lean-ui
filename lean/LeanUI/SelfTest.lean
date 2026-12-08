@@ -112,6 +112,7 @@ def imageTextureSelfTest : IO Unit := do
   check (pxAt (Vulkan.rasterizeScene vw vh 0 atlas hugeRadius #[img1]).1 vw 0 0 == (0, 0, 0, 0))
     "a huge radius leaves the corner transparent"
   -- An image inside nested opacity layers under a clip with a non-zero origin.
+  let clippedDisjoint : Scene := #[.quad ⟨0, 0, 200, 140⟩ 0x203040FF 0 0 0, .clipPush ⟨10, 10, 30, 40⟩, .quad ⟨10, 10, 80, 40⟩ 0xE05D5DFF 0 0 0, .clipPop, .quad ⟨120, 10, 40, 40⟩ 0x199E70FF 0 0 0]
   let layered : Scene := #[.quad ⟨0, 0, 200, 140⟩ 0x203040FF 0 0 0, .clipPush ⟨30, 20, 100, 80⟩,
     .layerPush 200, .layerPush 180, .image 0 ⟨0, 0, 0, 0⟩ ⟨40, 30, 64, 48⟩ 6 1, .layerPop, .layerPop, .clipPop]
   check (pxAt (Vulkan.rasterizeScene vw vh 0 atlas tooWide #[wide]).1 vw 0 15 == (0xC8, 0xD2, 0xE6, 0xFF))
@@ -141,7 +142,8 @@ def imageTextureSelfTest : IO Unit := do
           ("odd sizes with radii", atlas, rounded, #[img1]),
           ("radius past the SDF's integer range", atlas, hugeRadius, #[img1]),
           ("partial coverage at the largest radius", atlas, maxRadiusEdge, #[mkImage 1 1 1 0]),
-          ("circle cap at an inexact float32 square", atlas, circleCap, #[mkImage 1 1 1 0])] do
+          ("circle cap at an inexact float32 square", atlas, circleCap, #[mkImage 1 1 1 0]),
+          ("clipped disjoint adjacent quads", atlas, clippedDisjoint, #[])] do
         let (cpuFb, _) := Vulkan.rasterizeScene vw vh 0 ac sc imgs
         let (rb', res) ← Vk.renderOffscreenInstanced (← rbRef.get) vw vh 0 ac sc (images := imgs)
         rbRef.set rb'
@@ -154,7 +156,7 @@ def imageTextureSelfTest : IO Unit := do
             let y := (gpuFb.get! i).toNat
             maxD := max maxD (if x ≥ y then x - y else y - x)
           check (cpuFb.size == gpuFb.size && maxD ≤ 2) s!"CPU vs GPU delta {maxD} ({label})"
-      IO.println "lean-ui self-test: image texture: CPU vs GPU readback within 2 levels (16 cases)"
+      IO.println "lean-ui self-test: image texture: CPU vs GPU readback within 2 levels (17 cases)"
       -- Zero copy: the GPU imports a DMA-BUF (a LINEAR memfd here, which lavapipe accepts) with no
       -- CPU pixels at all, and must draw what the CPU draws from the same bytes. XB24's padding
       -- byte must read as opaque.

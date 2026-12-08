@@ -475,7 +475,7 @@ def widgetLocalKey (node : WidgetNode) : UInt64 :=
     let h2 := mixSubtree (mixSubtree h1 (if focusable then 1 else 0)) (if hit then 1 else 0)
     let h3 := fpNat (fpNat (fpNat h2 style.basis) style.grow) style.gap
     let h4 := fpColor (fpColor h3 style.background) style.border.color
-    mixSubtree h4 (hash (reprStr payload))
+    mixSubtree (mixSubtree h4 (hash (reprStr style))) (hash (reprStr payload))
 
 /-- Bottom-up subtree fingerprint: local paint, this node's rect, then each child's
 cached fingerprint. Comparing two of these rejects an unchanged subtree in `O(1)`

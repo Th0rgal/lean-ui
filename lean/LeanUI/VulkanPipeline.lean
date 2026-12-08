@@ -75,10 +75,6 @@ structure LoweredFrame where
   !inner.isEmpty && outer.x ≤ inner.x && outer.y ≤ inner.y &&
     inner.right ≤ outer.right && inner.bottom ≤ outer.bottom
 
-/-- Axis-aligned disjointness (`LeanUI.V2.rectsDisjoint`), decided on `Int` comparisons. -/
-@[inline] def rectsDisjointB (a b : Rect) : Bool :=
-  a.right ≤ b.x || b.right ≤ a.x || a.bottom ≤ b.y || b.bottom ≤ a.y
-
 /-- `vkCmdSetScissor` clips to the intersection of the dynamic scissor and the render area,
 so a widened scissor stays inside the active clip. -/
 @[inline] def widenScissor (sc1 sc2 activeClip : Rect) : Rect :=
@@ -115,13 +111,12 @@ private def countDrawBatches (ops : Array RenderOp) : Nat :=
 /-- Merge two adjacent instanced draws into one contiguous `vkCmdDraw` (`first`..`first+count`).
 Same-scissor draws merge when the instance ranges abut.
 A scissor union is taken only when every instance `dst` of both batches lies inside its own
-scissor, which is exactly the case where the two scissors differ because each was clamped to
-its own `dst`: widening to `Rect.union sc1 sc2 ∩ activeClip` then covers no new pixel
-(`roundedClipIdx` still clips rounded corners in the shader). A `dst` that sticks out of its
-scissor is a real clip and is never widened.
-Disjoint adjacent draws merge under the same rule when every `dst` pair is
-`LeanUI.V2.rectsDisjoint`. Overlapping draws are never swapped: a merge never looks past
-the previous op, so an intervening batch stays in place and is never drawn twice. -/
+scissor (`batchUnclipped`), which is exactly the case where the two scissors differ because each
+was clamped to its own `dst`: widening to `Rect.union sc1 sc2 ∩ activeClip` then covers no new
+pixel (`roundedClipIdx` still clips rounded corners in the shader). A `dst` that sticks out of
+its scissor is a real clip: `vkCmdSetScissor` is never widened when `!unionOk`.
+A merge never looks past the previous op, so an intervening batch stays in place and is never
+drawn twice. -/
 private def tryMergeDraws (insts : Array GpuPrimRecord) (activeClip : Rect)
     (d1 d2 : RenderOp) : Option RenderOp :=
   match d1, d2 with
@@ -130,18 +125,7 @@ private def tryMergeDraws (insts : Array GpuPrimRecord) (activeClip : Rect)
     else
       let same := sc1 == sc2
       let unionOk := batchUnclipped insts f1 c1 sc1 && batchUnclipped insts f2 c2 sc2
-      let disjointOk := Id.run do
-        let mut i := 0
-        while i < c1 do
-          let mut j := 0
-          while j < c2 do
-            let a := insts[f1 + i]?.map (·.dst) |>.getD ⟨0, 0, 0, 0⟩
-            let b := insts[f2 + j]?.map (·.dst) |>.getD ⟨0, 0, 0, 0⟩
-            if !rectsDisjointB a b then return false
-            j := j + 1
-          i := i + 1
-        return c1 > 0 && c2 > 0
-      if same || unionOk || disjointOk then
+      if same || unionOk then
         let sc := if same then sc1 else widenScissor sc1 sc2 activeClip
         some (.drawBatch f1 (c1 + c2) sc)
       else none
