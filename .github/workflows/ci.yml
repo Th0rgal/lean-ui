@@ -311,6 +311,10 @@ jobs:
           elif turbo-lean --help 2>&1 | grep -q -- '--jobs'; then
             TL_GLOBAL_JOBS=(--jobs 12)
           fi
+          MULTIARCH="$(gcc -print-multiarch 2>/dev/null || true)"
+          if [ -n "$MULTIARCH" ] && [ -d "/usr/lib/$MULTIARCH" ]; then
+            export LEAN_EXTRA_LINKER_FLAGS="-L/usr/lib/$MULTIARCH -Wl,-rpath,/usr/lib/$MULTIARCH"
+          fi
           turbo-lean "${TL_GLOBAL_JOBS[@]}" --no-daemon --no-telemetry --max-memory-mb "${TURBO_LEAN_MAX_MEMORY_MB}" build LeanUI LeanUISpec lean-ui-selftest "${TL_JOBS[@]}" --project-dir lean --trust-domain "${TURBO_LEAN_TRUST_DOMAIN:-untrusted}"
           if [ ! -x lean/.lake/build/bin/lean-ui-selftest ]; then
             (cd lean && lake build lean-ui-selftest)
@@ -554,6 +558,10 @@ jobs:
             TL_JOBS=(--jobs 12)
           elif turbo-lean --help 2>&1 | grep -q -- '--jobs'; then
             TL_GLOBAL_JOBS=(--jobs 12)
+          fi
+          MULTIARCH="$(gcc -print-multiarch 2>/dev/null || true)"
+          if [ -n "$MULTIARCH" ] && [ -d "/usr/lib/$MULTIARCH" ]; then
+            export LEAN_EXTRA_LINKER_FLAGS="-L/usr/lib/$MULTIARCH -Wl,-rpath,/usr/lib/$MULTIARCH"
           fi
           turbo-lean "${TL_GLOBAL_JOBS[@]}" --no-daemon --no-telemetry --max-memory-mb "${TURBO_LEAN_MAX_MEMORY_MB}" build orb-desktop-demo "${TL_JOBS[@]}" --project-dir lean
           if [ ! -x lean/.lake/build/bin/orb-desktop-demo ]; then
