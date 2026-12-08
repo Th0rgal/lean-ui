@@ -172,8 +172,7 @@ jobs:
             libharfbuzz0b \
             libfontconfig1 \
             mesa-vulkan-drivers \
-            gcc \
-            binutils
+            build-essential
           MULTIARCH="$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || true)"
           if [ -n "$MULTIARCH" ] && [ -d "/usr/lib/$MULTIARCH" ]; then
             for lib in wayland-client xkbcommon freetype harfbuzz fontconfig; do
@@ -326,11 +325,16 @@ jobs:
           fi
           turbo-lean "${TL_GLOBAL_JOBS[@]}" --no-daemon --no-telemetry --max-memory-mb "${TURBO_LEAN_MAX_MEMORY_MB}" build LeanUI LeanUISpec lean-ui-selftest "${TL_JOBS[@]}" --project-dir lean --trust-domain "${TURBO_LEAN_TRUST_DOMAIN:-untrusted}"
           if [ ! -x lean/.lake/build/bin/lean-ui-selftest ]; then
+            command -v cc
+            command -v ld
             MULTIARCH="$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || true)"
             (cd lean && lake build lean-ui-selftest) || true
             RSP="lean/.lake/build/bin/lean-ui-selftest.rsp"
             if [ ! -x lean/.lake/build/bin/lean-ui-selftest ] && [ -n "$MULTIARCH" ] && [ -f "$RSP" ]; then
-              cc -o lean/.lake/build/bin/lean-ui-selftest "@$RSP" -L"/usr/lib/$MULTIARCH" -Wl,-rpath,"/usr/lib/$MULTIARCH"
+              mapfile -t RSP_ARGS < <(grep -v '^-l' "$RSP")
+              cc -o lean/.lake/build/bin/lean-ui-selftest "${RSP_ARGS[@]}" \
+                -L"/usr/lib/$MULTIARCH" -Wl,-rpath,"/usr/lib/$MULTIARCH" \
+                -lwayland-client -lxkbcommon -lfreetype -lharfbuzz -lfontconfig -ldl -lpthread -lm
             fi
             test -x lean/.lake/build/bin/lean-ui-selftest
           fi
@@ -514,8 +518,7 @@ jobs:
             mesa-vulkan-drivers \
             fonts-dejavu-core \
             python3 \
-            gcc \
-            binutils
+            build-essential
           MULTIARCH="$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || true)"
           if [ -n "$MULTIARCH" ] && [ -d "/usr/lib/$MULTIARCH" ]; then
             for lib in wayland-client xkbcommon freetype harfbuzz fontconfig; do
@@ -592,7 +595,10 @@ jobs:
             (cd lean && lake build orb-desktop-demo) || true
             RSP="lean/.lake/build/bin/orb-desktop-demo.rsp"
             if [ ! -x lean/.lake/build/bin/orb-desktop-demo ] && [ -n "$MULTIARCH" ] && [ -f "$RSP" ]; then
-              cc -o lean/.lake/build/bin/orb-desktop-demo "@$RSP" -L"/usr/lib/$MULTIARCH" -Wl,-rpath,"/usr/lib/$MULTIARCH"
+              mapfile -t RSP_ARGS < <(grep -v '^-l' "$RSP")
+              cc -o lean/.lake/build/bin/orb-desktop-demo "${RSP_ARGS[@]}" \
+                -L"/usr/lib/$MULTIARCH" -Wl,-rpath,"/usr/lib/$MULTIARCH" \
+                -lwayland-client -lxkbcommon -lfreetype -lharfbuzz -lfontconfig -ldl -lpthread -lm
             fi
             test -x lean/.lake/build/bin/orb-desktop-demo
           fi
