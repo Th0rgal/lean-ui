@@ -17,7 +17,7 @@ mirroring `Th0rgal/orb` (`Orb.Scroll`, `Orb.Stream`, `Orb.Transcript`, `OrbClien
 and `OrbLocald.NativeChrome`) and driving all 9 canonical Orb Desktop screens across Dark/Light
 themes and `1.0x`/`2.0x` HiDPI scale factors.
 -/
-namespace OrbDesktop
+namespace LeanUIDemo
 
 open LeanUI
 open LeanUI.Widgets
@@ -515,4 +515,4 @@ def stepDesktopEvent (st : DesktopState) (ev : Event) : DesktopState × Damage :
       (st, none)
   | _ => (st, none)
 
-end OrbDesktop
+end LeanUIDemo

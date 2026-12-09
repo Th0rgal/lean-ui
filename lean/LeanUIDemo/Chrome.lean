@@ -5,7 +5,7 @@ import LeanUI.Layout
 import LeanUI.Scene
 import LeanUI.Widgets.Overlays
 import LeanUI.Widgets.Composer
-import OrbDesktop.State
+import LeanUIDemo.State
 /-!
 # OrbDesktop.Chrome — Pure Native Chrome (Sidebar, Header Bar, Modal Overlays & Toast Stack) (`0` FFI)
 
@@ -18,7 +18,7 @@ Implements the pure declarative `WidgetNode` builders for the Orb Desktop shell 
 - Modal overlay layer (`buildModalOverlayChrome`) for `SearchDialog` (`Cmd+K`) and `NewMissionDialog`
 - Floating toast stack (`buildToastStackChrome`) for live notifications
 -/
-namespace OrbDesktop
+namespace LeanUIDemo
 
 open LeanUI
 open LeanUI.Widgets
@@ -287,4 +287,4 @@ def buildModalOverlayChrome (theme : Theme) (availW : SubPx) (modal : ActiveModa
     let dialogNode := buildDialogWidget theme availW (pxToSub 330) dlg [f1, f2, s1]
     [dialogNode]
 
-end OrbDesktop
+end LeanUIDemo

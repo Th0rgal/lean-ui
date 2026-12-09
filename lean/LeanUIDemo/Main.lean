@@ -15,9 +15,9 @@ import LeanUI.Text
 import LeanUI.Vulkan
 import LeanUI.VulkanPipeline
 import LeanUI.Runtime
-import OrbDesktop.State
-import OrbDesktop.Chrome
-import OrbDesktop.Screens
+import LeanUIDemo.State
+import LeanUIDemo.Chrome
+import LeanUIDemo.Screens
 /-!
 # OrbDesktop.Main — Wave 3 Native Orb Desktop Shell Entry Point, 36-Golden Runner & Benchmark Harness
 
@@ -32,7 +32,7 @@ Wayland + Vulkan 1.3 + HarfBuzz/FreeType runtime (`LeanUI.Runtime`) to support:
   benchmark loop and prints JSON metrics (`cold_ms`, `frame_p50_ms`, `frame_p99_ms`,
   `quiescent_skips`, `work_units`, `error_count`).
 -/
-namespace OrbDesktop
+namespace LeanUIDemo
 
 open LeanUI
 open LeanUI.Widgets
@@ -124,7 +124,7 @@ def shapeDesktopRuns (ac : Text.GlyphAtlasCache) (font : Text.FontHandle)
   else
     return (ac, [overlaySynthRun style text])
 
-/-- Render one frame of `DesktopState` via `OrbDesktop.buildDesktopScreen`, `Layout.layoutNode`,
+/-- Render one frame of `DesktopState` via `LeanUIDemo.buildDesktopScreen`, `Layout.layoutNode`,
 `Scene.buildSceneFromLayout`, and HarfBuzz/FreeType glyph shaping (`shapeDesktopRuns` + `Text.layoutTextRun`). -/
 def renderDesktopFrame (rt : Runtime.RuntimeState DesktopState) : IO Runtime.FrameView := do
   let st := rt.app
@@ -494,8 +494,8 @@ def main (args : List String) : IO UInt32 := do
   Runtime.shutdownRuntime rt
   return 0
 
-end OrbDesktop
+end LeanUIDemo
 
 /-- Top-level C `main` entry point when linking `OrbDesktop/Main.lean` as the executable root. -/
 def main (args : List String) : IO UInt32 :=
-  OrbDesktop.main args
+  LeanUIDemo.main args

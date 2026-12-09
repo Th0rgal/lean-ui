@@ -7,7 +7,7 @@ package «lean-ui» where
 
 @[default_target]
 lean_lib «LeanUI» where
-  roots := #[`LeanUI, `LeanUI.V2Defs, `LeanUI.Swapchain, `LeanUI.Kit, `OrbDesktop.State, `OrbDesktop.Chrome, `OrbDesktop.Screens]
+  roots := #[`LeanUI, `LeanUI.V2Defs, `LeanUI.Swapchain, `LeanUI.Kit]
   leanOptions := #[⟨`warningAsError, true⟩]
   precompileModules := false
 
@@ -19,7 +19,13 @@ lean_lib «LeanUISpec» where
 
 /-- Native Wayland + Vulkan + HarfBuzz/FreeType runtime library (links against `c/lean_ui_*.o`). -/
 lean_lib «LeanUIRuntime» where
-  roots := #[`LeanUI.FFI, `LeanUI.Json, `LeanUI.WebView, `LeanUI.Wayland, `LeanUI.Text, `LeanUI.Shaders, `LeanUI.VulkanStructs, `LeanUI.VulkanDevice, `LeanUI.VulkanSwapchain, `LeanUI.VulkanPipeline, `LeanUI.Vulkan, `LeanUI.Runtime, `LeanUI.Canary, `LeanUI.SelfTest, `LeanUI.Kit.Shaper, `LeanUI.Kit.TokensMain, `LeanUI.Kit.GoldenDemo, `OrbDesktop.Main]
+  roots := #[`LeanUI.FFI, `LeanUI.Json, `LeanUI.WebView, `LeanUI.Wayland, `LeanUI.Text, `LeanUI.Shaders, `LeanUI.VulkanStructs, `LeanUI.VulkanDevice, `LeanUI.VulkanSwapchain, `LeanUI.VulkanPipeline, `LeanUI.Vulkan, `LeanUI.Runtime, `LeanUI.Canary, `LeanUI.SelfTest, `LeanUI.Kit.Shaper, `LeanUI.Kit.TokensMain, `LeanUI.Kit.GoldenDemo]
+  leanOptions := #[⟨`warningAsError, true⟩]
+  precompileModules := false
+
+/-- Reference demo shell (`LeanUIDemo.*`) kept separate so consumers defining `OrbDesktop.*` never collide. -/
+lean_lib «LeanUIDemo» where
+  roots := #[`LeanUIDemo.State, `LeanUIDemo.Chrome, `LeanUIDemo.Screens, `LeanUIDemo.Main]
   leanOptions := #[⟨`warningAsError, true⟩]
   precompileModules := false
 
@@ -50,7 +56,7 @@ extern_lib liblean_ui_c pkg := do
 
 /-- Reference shell: `--headless-golden(-all)` PNG runner and `--bench`. -/
 lean_exe «orb-desktop-demo» where
-  root := `OrbDesktop.Main
+  root := `LeanUIDemo.Main
   supportInterpreter := false
 
 /-- Headless renderer self-test: `Prim.image` CPU texels and CPU vs Vulkan readback, including

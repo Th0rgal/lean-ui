@@ -137,20 +137,26 @@ private theorem clean_not_dirty : ∀ t : DamageTree, allClean t → subtreeDirt
   | .leaf _ d sibs, h => by
       have h' : d = false ∧ ∀ u, u ∈ sibs → allClean u := by simpa [allClean] using h
       simp only [subtreeDirty, h'.1, Bool.false_or, List.any_eq_false, Bool.not_eq_true]
-      intro u hu
-      exact clean_not_dirty u (h'.2 u hu)
+      intro u _
+      exact clean_not_dirty u.val (h'.2 u.val u.property)
   | .node flag kids sibs, h => by
       have h' : flag = false ∧ (∀ u, u ∈ kids → allClean u) ∧ (∀ u, u ∈ sibs → allClean u) := by
         simpa [allClean] using h
-      have hkids : kids.any subtreeDirty = false := by
+      have hkids : kids.attach.any (fun ⟨t, _⟩ => subtreeDirty t) = false := by
         simp only [List.any_eq_false, Bool.not_eq_true]
-        intro u hu
-        simpa [Bool.not_eq_true] using clean_not_dirty u (h'.2.1 u hu)
-      have hsibs : sibs.any subtreeDirty = false := by
+        intro u _
+        simpa [Bool.not_eq_true] using clean_not_dirty u.val (h'.2.1 u.val u.property)
+      have hsibs : sibs.attach.any (fun ⟨t, _⟩ => subtreeDirty t) = false := by
         simp only [List.any_eq_false, Bool.not_eq_true]
-        intro u hu
-        simpa [Bool.not_eq_true] using clean_not_dirty u (h'.2.2 u hu)
+        intro u _
+        simpa [Bool.not_eq_true] using clean_not_dirty u.val (h'.2.2 u.val u.property)
       simp [subtreeDirty, h'.1, hkids, hsibs]
+  termination_by t => sizeOf t
+  decreasing_by
+    all_goals
+      simp_wf
+      have := List.sizeOf_lt_of_mem u.property
+      omega
 
 theorem dirty_all_clean : ∀ ts : List DamageTree,
     (∀ t, t ∈ ts → allClean t) → dirtyDeviceRects scale120 ts = []

@@ -9,8 +9,8 @@ import LeanUI.Widgets.DiffViewer
 import LeanUI.Widgets.MermaidSvg
 import LeanUI.Widgets.Overlays
 import LeanUI.Widgets.Composer
-import OrbDesktop.State
-import OrbDesktop.Chrome
+import LeanUIDemo.State
+import LeanUIDemo.Chrome
 /-!
 # OrbDesktop.Screens — Pure Declarative Builders for All 9 Canonical Orb Desktop Screens (`0` FFI)
 
@@ -25,7 +25,7 @@ Implements the 9 canonical screens (zero FFI, zero IO, kernel-verified):
 8. `08_new_mission_dialog` (`/?screen=control&modal=new-mission`)
 9. `09_toast_notifications` (`/?screen=control&fixture=toasts`)
 -/
-namespace OrbDesktop
+namespace LeanUIDemo
 
 open LeanUI
 open LeanUI.Widgets
@@ -660,4 +660,4 @@ def buildDesktopScreen (st : DesktopState) (availW availH : SubPx)
     (BoxStyle.row 0 |>.withFixedSize availW availH |>.withBg pal.canvas)
     [sidebarNode, rightColumn]
 
-end OrbDesktop
+end LeanUIDemo

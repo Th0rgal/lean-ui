@@ -59,7 +59,7 @@ jobs:
               *) code_changed=true ;;
             esac
             case "$path" in
-              lean/OrbDesktop|lean/OrbDesktop/*|scripts|scripts/*|shaders|shaders/*|lean/LeanUI/Vulkan*|lean/LeanUI/Vulkan*/*)
+              lean/LeanUIDemo|lean/LeanUIDemo/*|lean/OrbDesktop|lean/OrbDesktop/*|scripts|scripts/*|shaders|shaders/*|lean/LeanUI/Vulkan*|lean/LeanUI/Vulkan*/*)
                 sweep=true
                 ;;
             esac

@@ -62,13 +62,26 @@ inductive DamageTree where
   deriving Repr
 
 def subtreeDirty : DamageTree → Bool
-  | .leaf _ d rest => d || rest.any subtreeDirty
-  | .node flag kids rest => flag || kids.any subtreeDirty || rest.any subtreeDirty
+  | .leaf _ d rest => d || rest.attach.any (fun ⟨t, _⟩ => subtreeDirty t)
+  | .node flag kids rest =>
+    flag || kids.attach.any (fun ⟨t, _⟩ => subtreeDirty t) ||
+      rest.attach.any (fun ⟨t, _⟩ => subtreeDirty t)
+  termination_by t => sizeOf t
+  decreasing_by
+    all_goals
+      simp_wf
+      have := List.sizeOf_lt_of_mem ‹_›
+      omega
 
 /-- Dirty leaves of this node only. Siblings are a separate forest. -/
 def dirtyLeavesHere : DamageTree → List Rect
   | .leaf r d _ => if d then [r] else []
-  | .node _ kids _ => kids.flatMap dirtyLeavesHere
+  | .node _ kids _ => kids.attach.flatMap (fun ⟨t, _⟩ => dirtyLeavesHere t)
+  termination_by t => sizeOf t
+  decreasing_by
+    simp_wf
+    have := List.sizeOf_lt_of_mem ‹_›
+    omega
 
 def unionOf : List Rect → Option Rect
   | [] => none
