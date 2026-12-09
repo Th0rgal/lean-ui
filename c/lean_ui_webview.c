@@ -206,3 +206,14 @@ lean_obj_res lean_ui_wv_acquire_frame(size_t handle, lean_obj_arg w) {
     if (v->rgba && px <= v->rgba_cap) memcpy(d + 17, v->rgba, px);
     return lean_io_result_mk_ok(ba);
 }
+
+/* A renderer that cannot import another process's DMA-BUF (a CPU or Phase 1 backend, or one whose
+ * driver refused a frame) asks the host for shared-memory frames instead of drawing a placeholder. */
+lean_obj_res lean_ui_wv_set_zero_copy(size_t handle, uint32_t on, lean_obj_arg w) {
+    (void)w;
+    LeanUiWebView *v = (LeanUiWebView *)(uintptr_t)handle;
+    if (!v) return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("null webview")));
+    if (v->host && lean_ui_wvh_set_caps(v->host, on ? ORB_WV_CAP_DMABUF : 0) != 0)
+        return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("webview host is gone")));
+    return lean_io_result_mk_ok(lean_box(0));
+}

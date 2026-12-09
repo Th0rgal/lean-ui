@@ -27,7 +27,7 @@ typedef struct LeanUiWvHost {
     uint8_t *buf;
 } LeanUiWvHost;
 
-/* The web view handle Lean holds (lean_ui_webview.c, and the caps bridge in lean_ui_webview_ipc.c). */
+/* The web view handle Lean holds (lean_ui_webview.c). */
 typedef struct {
     uint32_t w, h, scale120;
     uint8_t dirty;
