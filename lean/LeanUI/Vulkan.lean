@@ -113,6 +113,10 @@ structure VulkanContext where
   partialFrames : Nat := 0
   /-- Images for `Prim.image`, indexed by `tex` (for example the web view's latest frame). -/
   images : ImageStore := #[]
+  /-- The GPU session can import another process's DMA-BUF as a sampled `Prim.image` texture, so a
+      web view may ask its host for zero-copy frames. `false` on the CPU and Phase 1 backends, which
+      draw pixels only: a DMA-BUF frame would show the placeholder there. -/
+  canImportDmabuf : Bool := false
   deriving Inhabited
 
 /-- Initialize the deterministic CPU reference context (headless / `--headless-golden*` /
@@ -172,6 +176,7 @@ def initVulkanSurface (width height : Nat) (wlDisplay wlSurface : USize)
           vkCreateInstance := wsi.dev.fns.createInstance
           vkEnumeratePhysicalDevices := wsi.dev.fns.enumeratePhysicalDevices
           backend := .vkInstanced
+          canImportDmabuf := wsi.dev.hasDmabufImport && wsi.dev.hasDrmModifiers
           icdName := wsi.dev.deviceName
           presentMode := pMode
           fallbackReason := none

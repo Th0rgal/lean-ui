@@ -135,6 +135,13 @@ def acquireFrame (h : Handle) : IO Frame := do
 /-- Gives a `.dmabuf` frame back to the host (no-op for an unknown id or another backend). -/
 def releaseFrame (h : Handle) (id : UInt32) : IO Unit := LeanUI.FFI.wvReleaseFrame h.raw id
 
+/-- Asks the host for zero-copy DMA-BUF frames (`true`) or shared-memory frames (`false`) from the
+    next frame it exports. A renderer that cannot import another process's DMA-BUF (a CPU or Phase 1
+    backend, or a driver that refused a frame) downgrades with this instead of drawing the
+    placeholder; frames already taken keep working until they are released. -/
+def setZeroCopy (h : Handle) (on : Bool) : IO Unit :=
+  LeanUI.FFI.wvSetZeroCopy h.raw (if on then 1 else 0)
+
 /-- The frame as a `Prim.image` texture at generation `gen` (`none` for `.none`). -/
 def Frame.toRasterImage (gen : Nat) : Frame → Option RasterImage
   | .none => Option.none

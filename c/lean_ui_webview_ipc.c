@@ -2,6 +2,7 @@
  * out of process), per lean_ui_webview_proto.h; process start/stop and eval are in
  * lean_ui_webview_spawn.c. Must stay <= 220 LOC and build with -Wall -Wextra -Werror. */
 #define _GNU_SOURCE
+#include "lean_ui.h"
 #include "lean_ui_webview_ipc.h"
 #include <errno.h>
 #include <poll.h>
@@ -144,4 +145,19 @@ int lean_ui_wvh_take_dmabuf(LeanUiWvHost *h, LeanUiWvFrame *out) {
 void lean_ui_wvh_release_id(LeanUiWvHost *h, uint32_t id) {
     for (int i = 0; h && i < ORB_WV_MAX_HELD; i++)
         if (h->held[i].type && h->held[i].dmabuf.id == id) lean_ui_wvh_release(h, &h->held[i]);
+}
+
+int lean_ui_wvh_set_caps(LeanUiWvHost *h, uint32_t caps) {
+    return lean_ui_wvh_send(h, ORB_WV_CAPS, &caps, sizeof caps, NULL, 0);
+}
+
+/* A renderer that cannot import another process's DMA-BUF (a CPU or Phase 1 backend, or one whose
+ * driver refused a frame) asks the host for shared-memory frames instead of drawing a placeholder. */
+lean_obj_res lean_ui_wv_set_zero_copy(size_t handle, uint32_t on, lean_obj_arg w) {
+    (void)w;
+    LeanUiWebView *v = (LeanUiWebView *)(uintptr_t)handle;
+    if (!v) return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("null webview")));
+    if (v->host && lean_ui_wvh_set_caps(v->host, on ? ORB_WV_CAP_DMABUF : 0) != 0)
+        return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("webview host is gone")));
+    return lean_io_result_mk_ok(lean_box(0));
 }

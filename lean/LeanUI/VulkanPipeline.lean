@@ -22,6 +22,17 @@ namespace LeanUI.Vk
 
 open LeanUI
 
+/-- Why the last DMA-BUF import failed and left a frame on the placeholder (`none` when the last one
+worked). The pipeline records it instead of failing the frame, so an app can poll it and ask its
+producer for frames it *can* draw. -/
+initialize dmabufImportFailure : IO.Ref (Option String) ← IO.mkRef none
+
+/-- Reads and clears `dmabufImportFailure`, so a per-frame poll downgrades exactly once. -/
+def takeDmabufImportFailure : IO (Option String) := do
+  let failure ← dmabufImportFailure.get
+  if failure.isSome then dmabufImportFailure.set none
+  return failure
+
 /-- Packed 80-byte GPU primitive record matching `struct PrimInstance` in `shaders/scene_sdf.glsl`. -/
 structure GpuPrimRecord where
   dst : Rect
@@ -1030,7 +1041,8 @@ private def recordImageSync (dev : VkDeviceCtx) (p : VkInstancedPipeline) (cb fe
       | .error e => pure e
     -- Not a device failure. A LINEAR buffer the driver cannot import as it is (without
     -- VK_EXT_image_drm_format_modifier, a pitch other than the driver's) is still readable: copy it.
-    -- Otherwise, without pixels to upload, this frame shows the placeholder.
+    -- Otherwise, without pixels to upload, this frame shows the placeholder — and the app is told, so
+    -- a web view can ask its host for shared-memory frames instead of drawing nothing.
     if !img.hasPixels then
       match d.planes[0]?, dmabufFormat d.fourcc with
       | some (fd, off, stride), some (fmt, solid) =>
@@ -1038,9 +1050,15 @@ private def recordImageSync (dev : VkDeviceCtx) (p : VkInstancedPipeline) (cb fe
           match ← (LeanUI.FFI.dmabufReadLinear fd off stride img.width.toUInt32 img.height.toUInt32
               (fmt == VK_FORMAT_B8G8R8A8_UNORM) solid).toBaseIO with
           | .ok px => img := { img with rgba := px }
-          | .error e2 => IO.eprintln s!"leanui: DMA-BUF import failed ({failure}) and reading it failed ({e2})"
-        else IO.eprintln s!"leanui: DMA-BUF import failed, showing the placeholder: {failure}"
-      | _, _ => IO.eprintln s!"leanui: DMA-BUF import failed, showing the placeholder: {failure}"
+          | .error e2 =>
+            IO.eprintln s!"leanui: DMA-BUF import failed ({failure}) and reading it failed ({e2})"
+            dmabufImportFailure.set (some s!"{failure}; {e2}")
+        else
+          IO.eprintln s!"leanui: DMA-BUF import failed, showing the placeholder: {failure}"
+          dmabufImportFailure.set (some failure)
+      | _, _ =>
+        IO.eprintln s!"leanui: DMA-BUF import failed, showing the placeholder: {failure}"
+        dmabufImportFailure.set (some failure)
   if !img.hasPixels then
     return ← if p.imageImported then retireImport p else pure (p, .ok 0)
   -- Upload the pixels, into a fresh texture when the size changed or the current one is imported.

@@ -27,6 +27,18 @@ typedef struct LeanUiWvHost {
     uint8_t *buf;
 } LeanUiWvHost;
 
+/* The web view handle Lean holds (lean_ui_webview.c, and the caps bridge in lean_ui_webview_ipc.c). */
+typedef struct {
+    uint32_t w, h, scale120;
+    uint8_t dirty;
+    LeanUiWvHost *host; /* NULL: software stand-in */
+    uint8_t *rgba;
+    size_t rgba_cap;
+    char *url;
+    char *inbox;
+    size_t inbox_len, inbox_cap;
+} LeanUiWebView;
+
 /* Path of the host binary: $ORB_WEBVIEW_HOST, else orb-webview-host next to this executable.
  * NULL when ORB_WEBVIEW_BACKEND=software or no executable host is found. */
 const char *lean_ui_wvh_path(void);
@@ -53,5 +65,9 @@ void lean_ui_wvh_release(LeanUiWvHost *h, LeanUiWvFrame *f);
 /* Evaluates a script and waits for its result or error message (malloc'd; *ok tells which).
  * NULL on timeout or host loss. */
 char *lean_ui_wvh_eval(LeanUiWvHost *h, const char *script, int timeout_ms, int *ok, LeanUiWvMsgFn on_msg, void *ctx);
+/* Re-announces capabilities mid-stream; the host honours them from the next frame it exports, so a
+ * renderer that cannot import another process's DMA-BUF can fall back to shared-memory frames.
+ * Returns -1 once the host is gone. */
+int lean_ui_wvh_set_caps(LeanUiWvHost *h, uint32_t caps);
 
 #endif

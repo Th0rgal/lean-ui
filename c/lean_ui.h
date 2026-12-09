@@ -151,4 +151,7 @@ lean_obj_res lean_ui_wv_send_input(size_t handle, uint32_t kind, int32_t a, int3
                                    uint32_t c, uint32_t mods, b_lean_obj_arg text, lean_obj_arg w);
 lean_obj_res lean_ui_wv_acquire_frame(size_t handle, lean_obj_arg w);
 lean_obj_res lean_ui_wv_release_frame(size_t handle, uint32_t id, lean_obj_arg w);
+/* Re-announces ORB_WV_CAP_DMABUF (`on`) or asks for shared-memory frames again (`off`): a renderer
+ * that cannot import another process's DMA-BUF downgrades instead of drawing the placeholder. */
+lean_obj_res lean_ui_wv_set_zero_copy(size_t handle, uint32_t on, lean_obj_arg w);
 #endif

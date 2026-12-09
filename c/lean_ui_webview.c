@@ -8,17 +8,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct {
-    uint32_t w, h, scale120;
-    uint8_t dirty;
-    LeanUiWvHost *host; /* NULL: software stand-in */
-    uint8_t *rgba;
-    size_t rgba_cap;
-    char *url;
-    char *inbox;
-    size_t inbox_len, inbox_cap;
-} LeanUiWebView;
-
 static void wv_append_inbox(LeanUiWebView *v, const char *s) {
     size_t n = strlen(s), need = v->inbox_len + n + 2;
     if (n == 0) return;

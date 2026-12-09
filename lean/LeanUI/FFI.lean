@@ -201,4 +201,8 @@ opaque wvAcquireFrame (handle : USize) : IO ByteArray
 @[extern "lean_ui_wv_release_frame"]
 opaque wvReleaseFrame (handle : USize) (id : UInt32) : IO Unit
 
+/-- Re-announces zero copy to the host mid-stream (`1` asks for DMA-BUF frames again). -/
+@[extern "lean_ui_wv_set_zero_copy"]
+opaque wvSetZeroCopy (handle : USize) (on : UInt32) : IO Unit
+
 end LeanUI.FFI
