@@ -252,7 +252,7 @@ jobs:
 
       - name: Install pinned cache transport
         id: cas-client
-        uses: Th0rgal/turbo-lean/.github/actions/install-cache-client@5482b1ef7ceda71c9784ea1750200af2ad11aa02
+        uses: Th0rgal/turbo-lean/.github/actions/install-cache-client@7fa70dcc0850a8e570caa89d2bc86568d01b6134
 
       - name: Pull Lean module cache (read-only)
         env:
@@ -411,12 +411,11 @@ jobs:
           if command -v turbo-lean >/dev/null 2>&1 && [ -d "$TURBO_LEAN_HOME" ]; then
             turbo-lean --no-daemon --no-telemetry --json gc --max-reclaimable-bytes 2147483648 || true
             mkdir -p "${RUNNER_TEMP}/.turbo-pack"
-            turbo-lean --no-daemon --no-telemetry --json export -o "${RUNNER_TEMP}/.turbo-pack/cache.tlpack"
             STAGE_DIR="${RUNNER_TEMP}/lean-ui-cas-stage"
             rm -rf "$STAGE_DIR"
             mkdir -p "$STAGE_DIR"
-            cp "${RUNNER_TEMP}/.turbo-pack/cache.tlpack" "$STAGE_DIR/cache.tlpack"
-            "${{ steps.cas-client.outputs.binary }}" --no-daemon cache scope --repo "$GITHUB_REPOSITORY" --project-dir . --out "$STAGE_DIR/scope.json"
+            "${{ steps.cas-client.outputs.binary }}" --no-daemon cache scope --repo "$GITHUB_REPOSITORY" --project-dir . --out "$STAGE_DIR/scope.json" --pack-out "$STAGE_DIR/cache.tlpack"
+            cp "$STAGE_DIR/cache.tlpack" "${RUNNER_TEMP}/.turbo-pack/cache.tlpack"
             cp "${{ steps.cas-client.outputs.binary }}" "$STAGE_DIR/turbo-lean"
             (cd "$STAGE_DIR" && sha256sum cache.tlpack scope.json turbo-lean > sha256sums.txt)
           fi
@@ -624,7 +623,7 @@ jobs:
 
       - name: Install pinned cache transport
         id: cas-client
-        uses: Th0rgal/turbo-lean/.github/actions/install-cache-client@5482b1ef7ceda71c9784ea1750200af2ad11aa02
+        uses: Th0rgal/turbo-lean/.github/actions/install-cache-client@7fa70dcc0850a8e570caa89d2bc86568d01b6134
 
       - name: Pull Lean module cache (read-only)
         env:
