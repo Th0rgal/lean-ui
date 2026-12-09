@@ -3,6 +3,7 @@ import LeanUI.FFI
 import LeanUI.Json
 import LeanUI.WebView
 import LeanUI.Text
+import LeanUI.V2Defs
 import LeanUI.Vulkan
 /-!
 # LeanUI.SelfTest — headless `Prim.image` and DMA-BUF import self-test (`lean-ui-selftest`)
@@ -18,6 +19,32 @@ Exit code 0 = pass.
 namespace LeanUI.SelfTest
 
 open LeanUI
+
+/-- Compare every intermediate recency ordering and lookup to the existing list model.
+The short hash space also exercises collisions and replacing a value at an existing hash. -/
+def indexedLruSelfTest : IO Unit := do
+  let hashKey := fun (n : Nat) => (n % 11).toUInt64
+  for cap in [0, 1, 2, 8, 1024, 4096] do
+    let mut model : LeanUI.V2.LruCache Nat := { cap }
+    let mut actual : IndexedLru Nat := { cap }
+    for i in [:256] do
+      let k := (i * 7 + i / 3) % 31
+      if i % 4 == 0 then
+        model := model.touch hashKey k
+        actual := actual.touch hashKey k
+      else
+        model := model.insert hashKey k i
+        actual := actual.insert hashKey k i
+      unless actual.entries == model.entries do
+        throw <| IO.userError s!"LRU order differs at cap {cap}, step {i}"
+      for j in [:13] do
+        unless actual.lookup hashKey j == model.lookup hashKey j do
+          throw <| IO.userError s!"LRU lookup differs at cap {cap}, step {i}, key {j}"
+    let smaller := cap / 2
+    let shrunk := ({ actual with cap := smaller }).insert hashKey 7 42
+    let expected := ({ model with cap := smaller }).insert hashKey 7 42
+    unless shrunk.entries == expected.entries do
+      throw <| IO.userError s!"LRU shrink differs at cap {smaller}"
 
 /-- `Prim.image`: CPU texels land exactly at 1:1,
     rounded corners and clips cut them, slot 0 only, a missing image keeps the placeholder, and the
@@ -257,6 +284,7 @@ def main : IO UInt32 := do
     let other ← LeanUI.FFI.fdSameFile a b
     for fd in [a, b, a2] do LeanUI.FFI.fdClose fd
     unless same && !other do throw (IO.userError s!"fdSameFile: dup {same}, other buffer {other}")
+    LeanUI.SelfTest.indexedLruSelfTest
     LeanUI.jsonSelfTest
     LeanUI.WebView.selfTest
     LeanUI.SelfTest.imageTextureSelfTest
