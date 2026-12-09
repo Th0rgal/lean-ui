@@ -1,3 +1,4 @@
+import LeanUI.IndexedLru
 import LeanUI.V2Defs
 import Std.Data.HashMap
 import LeanUI.Defs
@@ -398,9 +399,9 @@ structure GlyphAtlasCache where
   iconRasterPixels : Nat := 0
   maxIconRasterPixels : Nat := 0
   /-- Bounded HarfBuzz shaped-run LRU (`cap := 1024`). Values carry the exact key. -/
-  shapedRuns : LeanUI.V2.LruCache (ShapedRunKey × Array ShapedGlyph) := { cap := 1024 }
+  shapedRuns : LeanUI.IndexedLru (ShapedRunKey × Array ShapedGlyph) := { cap := 1024 }
   /-- Glyph-atlas recency (`cap := 4096`); the stored value is the exact `GlyphKey`. -/
-  glyphRecency : LeanUI.V2.LruCache GlyphKey := { cap := 4096 }
+  glyphRecency : LeanUI.IndexedLru GlyphKey := { cap := 4096 }
   shapeHits : Nat := 0
   shapeMisses : Nat := 0
   glyphHits : Nat := 0
@@ -409,15 +410,11 @@ structure GlyphAtlasCache where
 
 namespace GlyphAtlasCache
 
-/-- Promote `key` in `glyphRecency` after an exact-key check. A hash collision is replaced. -/
+/-- Promote `key` in `glyphRecency` and replace any hash collision with the actual glyph key. -/
 def touchGlyphRecency (ac : GlyphAtlasCache) (key : GlyphKey) : GlyphAtlasCache :=
-  let recency :=
-    match ac.glyphRecency.lookup hashGlyphKey key with
-    | some stored =>
-      if stored == key then ac.glyphRecency.touch hashGlyphKey key
-      else ac.glyphRecency.insert hashGlyphKey key key
-    | none => ac.glyphRecency.insert hashGlyphKey key key
-  { ac with glyphHits := ac.glyphHits + 1, glyphRecency := recency }
+  { ac with
+    glyphHits := ac.glyphHits + 1
+    glyphRecency := ac.glyphRecency.insert hashGlyphKey key key }
 
 /-- Record a glyph-atlas miss and insert `key` as most-recent. -/
 def noteGlyphMiss (ac : GlyphAtlasCache) (key : GlyphKey) : GlyphAtlasCache :=
@@ -591,7 +588,7 @@ def insertShapedRun (ac : GlyphAtlasCache) (key : ShapedRunKey) (shaped : Array 
     shapedRuns := ac.shapedRuns.insert hashShapedRunKey key (key, shaped)
     shapeMisses := ac.shapeMisses + 1 }
 
-/-- Shape text through `GlyphAtlasCache.shapedRuns` (`LeanUI.V2.LruCache`, `cap := 1024`).
+/-- Shape text through `GlyphAtlasCache.shapedRuns` (`LeanUI.IndexedLru`, `cap := 1024`).
 Lookup hits promote only when `entry.1 == key`, so a hash collision cannot return another run.
 Non-empty HarfBuzz feature strings and texts longer than `maxShapeCacheBytes` bypass the LRU
 (the key has no feature field; growing replies must not evict reusable labels). -/
@@ -601,11 +598,12 @@ def shapeTextCached (ac : GlyphAtlasCache) (f : FontHandle) (size64 : UInt32) (t
   if features != "" || text.utf8ByteSize > maxShapeCacheBytes then
     return (ac, ← shapeText f size64 text features)
   let key : ShapedRunKey := { fontId := f.fontId.toUInt32, sizeSub := size64.toNat, text := text }
-  match ac.shapedRuns.lookup hashShapedRunKey key with
+  let h := hashShapedRunKey key
+  match ac.shapedRuns.lookup id h with
   | some entry =>
     if entry.1 == key then
       return ({ ac with
-        shapedRuns := ac.shapedRuns.touch hashShapedRunKey key
+        shapedRuns := ac.shapedRuns.insert id h entry
         shapeHits := ac.shapeHits + 1 }, entry.2)
     else
       let shaped ← shapeText f size64 text features
