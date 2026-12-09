@@ -250,6 +250,10 @@ jobs:
           echo "$BIN_DIR" >> "$GITHUB_PATH"
           "$BIN_DIR/turbo-lean" --version
 
+      - name: Install pinned cache transport
+        id: cas-client
+        uses: Th0rgal/turbo-lean/.github/actions/install-cache-client@5482b1ef7ceda71c9784ea1750200af2ad11aa02
+
       - name: Pull Lean module cache (read-only)
         env:
           LEANCI_CACHE_PROXY_URL: https://cas.lean.ci
@@ -262,7 +266,7 @@ jobs:
           if [ "$TRUSTED_CACHE_WRITE" = "true" ]; then
             TRUST_DOMAIN="trusted"
           fi
-          turbo-lean --no-daemon --no-telemetry --json cache pull --project-dir . --tag turbo-lean-cache --trust-domain "$TRUST_DOMAIN" \
+          "${{ steps.cas-client.outputs.binary }}" --no-daemon --no-telemetry --json cache pull --project-dir . --tag turbo-lean-cache --trust-domain "$TRUST_DOMAIN" \
             || echo "::warning::turbo-lean cache pull skipped (no published cache pack yet or offline)"
           echo "TURBO_LEAN_NO_AUTO_PULL=1" >> "$GITHUB_ENV"
 
@@ -412,8 +416,9 @@ jobs:
             rm -rf "$STAGE_DIR"
             mkdir -p "$STAGE_DIR"
             cp "${RUNNER_TEMP}/.turbo-pack/cache.tlpack" "$STAGE_DIR/cache.tlpack"
-            cp "$(command -v turbo-lean)" "$STAGE_DIR/turbo-lean"
-            (cd "$STAGE_DIR" && sha256sum cache.tlpack turbo-lean > sha256sums.txt)
+            "${{ steps.cas-client.outputs.binary }}" --no-daemon cache scope --repo "$GITHUB_REPOSITORY" --project-dir . --out "$STAGE_DIR/scope.json"
+            cp "${{ steps.cas-client.outputs.binary }}" "$STAGE_DIR/turbo-lean"
+            (cd "$STAGE_DIR" && sha256sum cache.tlpack scope.json turbo-lean > sha256sums.txt)
           fi
 
       - name: Upload SHA-256-verified CAS bundle for rolling release publish (default-branch push only)
@@ -617,6 +622,10 @@ jobs:
           echo "$BIN_DIR" >> "$GITHUB_PATH"
           "$BIN_DIR/turbo-lean" --version
 
+      - name: Install pinned cache transport
+        id: cas-client
+        uses: Th0rgal/turbo-lean/.github/actions/install-cache-client@5482b1ef7ceda71c9784ea1750200af2ad11aa02
+
       - name: Pull Lean module cache (read-only)
         env:
           LEANCI_CACHE_PROXY_URL: https://cas.lean.ci
@@ -633,7 +642,7 @@ jobs:
           if [ "$IS_FORK" = "false" ] && [ "$GITHUB_REPO" = "Th0rgal/lean-ui" ] && [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF_FULL" = "refs/heads/${DEFAULT_BRANCH}" ]; then
             TRUST_DOMAIN="trusted"
           fi
-          turbo-lean --no-daemon --no-telemetry --json cache pull --project-dir . --tag turbo-lean-cache --trust-domain "$TRUST_DOMAIN" \
+          "${{ steps.cas-client.outputs.binary }}" --no-daemon --no-telemetry --json cache pull --project-dir . --tag turbo-lean-cache --trust-domain "$TRUST_DOMAIN" \
             || echo "::warning::turbo-lean cache pull skipped (no published cache pack yet or offline)"
           echo "TURBO_LEAN_NO_AUTO_PULL=1" >> "$GITHUB_ENV"
 
@@ -747,7 +756,7 @@ jobs:
           export TURBO_LEAN_HOME="${RUNNER_TEMP}/turbo-lean-home"
           mkdir -p "$TURBO_LEAN_HOME"
           "$STAGE_DIR/turbo-lean" --json import "$STAGE_DIR/cache.tlpack" --allow-unattested-trusted
-          "$STAGE_DIR/turbo-lean" --json cache push --project-dir . --tag turbo-lean-cache --keep 5
+          "$STAGE_DIR/turbo-lean" --json cache push --scope "$STAGE_DIR/scope.json" --project-dir . --tag turbo-lean-cache --keep 5
 
       - name: Verify the published commit from an empty CAS
         env:

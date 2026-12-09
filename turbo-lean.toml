@@ -9,6 +9,7 @@ reject_unused_param_defs = true
 reject_size_only_parsers = true
 
 [cache]
+url = "https://cas.lean.ci"
 auto_pull = true
 repo = "Th0rgal/lean-ui"
 tag = "turbo-lean-cache"
