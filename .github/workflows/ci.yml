@@ -252,7 +252,7 @@ jobs:
 
       - name: Install pinned cache transport
         id: cas-client
-        uses: Th0rgal/turbo-lean/.github/actions/install-cache-client@087cde5ec7db9d75be3067a0c88d9d12aeb7f31b
+        uses: Th0rgal/turbo-lean/.github/actions/install-cache-client@b058245639dd8546e6a8cae2a40fa85fe1e6e05a
 
       - name: Pull Lean module cache (read-only)
         env:
@@ -416,8 +416,7 @@ jobs:
             mkdir -p "$STAGE_DIR"
             "${{ steps.cas-client.outputs.binary }}" --no-daemon cache scope --repo "$GITHUB_REPOSITORY" --project-dir . --out "$STAGE_DIR/scope.json" --pack-out "$STAGE_DIR/cache.tlpack"
             cp "$STAGE_DIR/cache.tlpack" "${RUNNER_TEMP}/.turbo-pack/cache.tlpack"
-            cp "${{ steps.cas-client.outputs.binary }}" "$STAGE_DIR/turbo-lean"
-            (cd "$STAGE_DIR" && sha256sum cache.tlpack scope.json turbo-lean > sha256sums.txt)
+            (cd "$STAGE_DIR" && sha256sum cache.tlpack scope.json > sha256sums.txt)
           fi
 
       - name: Upload SHA-256-verified CAS bundle for rolling release publish (default-branch push only)
@@ -623,7 +622,7 @@ jobs:
 
       - name: Install pinned cache transport
         id: cas-client
-        uses: Th0rgal/turbo-lean/.github/actions/install-cache-client@087cde5ec7db9d75be3067a0c88d9d12aeb7f31b
+        uses: Th0rgal/turbo-lean/.github/actions/install-cache-client@b058245639dd8546e6a8cae2a40fa85fe1e6e05a
 
       - name: Pull Lean module cache (read-only)
         env:
@@ -739,6 +738,10 @@ jobs:
           name: lean-ui-cas-pack
           path: ${{ runner.temp }}/lean-ui-cas-stage
 
+      - name: Install publisher from pinned source
+        id: publisher
+        uses: Th0rgal/turbo-lean/.github/actions/install-cache-client@b058245639dd8546e6a8cae2a40fa85fe1e6e05a
+
       - name: Verify bundle and publish both caches
         env:
           LEANCI_CACHE_PROXY_URL: https://cas.lean.ci
@@ -751,11 +754,10 @@ jobs:
           set -euo pipefail
           STAGE_DIR="${RUNNER_TEMP}/lean-ui-cas-stage"
           (cd "$STAGE_DIR" && sha256sum -c sha256sums.txt)
-          chmod +x "$STAGE_DIR/turbo-lean"
           export TURBO_LEAN_HOME="${RUNNER_TEMP}/turbo-lean-home"
           mkdir -p "$TURBO_LEAN_HOME"
-          "$STAGE_DIR/turbo-lean" --json import "$STAGE_DIR/cache.tlpack" --allow-unattested-trusted
-          "$STAGE_DIR/turbo-lean" --json cache push --scope "$STAGE_DIR/scope.json" --project-dir . --tag turbo-lean-cache --keep 5
+          "${{ steps.publisher.outputs.binary }}" --json import "$STAGE_DIR/cache.tlpack" --allow-unattested-trusted
+          "${{ steps.publisher.outputs.binary }}" --json cache push --scope "$STAGE_DIR/scope.json" --project-dir . --tag turbo-lean-cache --keep 5
 
       - name: Verify the published commit from an empty CAS
         env:
@@ -765,7 +767,7 @@ jobs:
         run: |
           set -euo pipefail
           export TURBO_LEAN_HOME="$(mktemp -d "$RUNNER_TEMP/lean-ui-cas-verify.XXXXXX")"
-          "$RUNNER_TEMP/lean-ui-cas-stage/turbo-lean" --json cache pull --project-dir . --trust-domain untrusted \
+          "${{ steps.publisher.outputs.binary }}" --json cache pull --project-dir . --trust-domain untrusted \
             | tee "$RUNNER_TEMP/lean-ui-cas-restore.json"
           jq -e --arg sha "$GITHUB_SHA" '.source == "cas" and .commit == $sha and .imported_actions > 0 and .imported_blobs > 0' \
             "$RUNNER_TEMP/lean-ui-cas-restore.json"
