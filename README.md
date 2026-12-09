@@ -97,4 +97,4 @@ Pull requests are mechanically triaged into `tier:docs-only`, `tier:mechanical-o
 turbo-lean cache pull --project-dir lean && turbo-lean pr-verify --project-dir lean
 ```
 
-See [**`CONTRIBUTING.md`**](CONTRIBUTING.md) for the PR lanes & rules, and [**`ROADMAP.md`**](ROADMAP.md) for active tracks to avoid overlapping and self-contained targets ready to grab.
+[Find available work, see who has claimed it, or request a maintainer decision.](CONTRIBUTING.md#start-here)
