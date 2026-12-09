@@ -253,6 +253,8 @@ jobs:
       - name: Pull Lean module cache (read-only)
         env:
           LEANCI_CACHE_PROXY_URL: https://cas.lean.ci
+          LEANCI_CACHE_PROXY_TOKEN: ""
+          TURBO_LEAN_REMOTE_TOKEN: ""
           TRUSTED_CACHE_WRITE: ${{ steps.cache-trust.outputs.trusted_cache_write }}
         run: |
           set -euo pipefail
@@ -618,6 +620,8 @@ jobs:
       - name: Pull Lean module cache (read-only)
         env:
           LEANCI_CACHE_PROXY_URL: https://cas.lean.ci
+          LEANCI_CACHE_PROXY_TOKEN: ""
+          TURBO_LEAN_REMOTE_TOKEN: ""
           EVENT_NAME: ${{ github.event_name }}
           GITHUB_REF_FULL: ${{ github.ref }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
@@ -730,6 +734,8 @@ jobs:
       - name: Verify bundle and publish both caches
         env:
           LEANCI_CACHE_PROXY_URL: https://cas.lean.ci
+          LEANCI_CACHE_PROXY_TOKEN: ""
+          TURBO_LEAN_REMOTE_TOKEN: ""
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TURBO_LEAN_NO_DAEMON: "1"
           TURBO_LEAN_TELEMETRY: "off"
@@ -742,3 +748,16 @@ jobs:
           mkdir -p "$TURBO_LEAN_HOME"
           "$STAGE_DIR/turbo-lean" --json import "$STAGE_DIR/cache.tlpack" --allow-unattested-trusted
           "$STAGE_DIR/turbo-lean" --json cache push --project-dir . --tag turbo-lean-cache --keep 5
+
+      - name: Verify the published commit from an empty CAS
+        env:
+          LEANCI_CACHE_PROXY_URL: https://cas.lean.ci
+          LEANCI_CACHE_PROXY_TOKEN: ""
+          TURBO_LEAN_REMOTE_TOKEN: ""
+        run: |
+          set -euo pipefail
+          export TURBO_LEAN_HOME="$(mktemp -d "$RUNNER_TEMP/lean-ui-cas-verify.XXXXXX")"
+          "$RUNNER_TEMP/lean-ui-cas-stage/turbo-lean" --json cache pull --project-dir . --trust-domain untrusted \
+            | tee "$RUNNER_TEMP/lean-ui-cas-restore.json"
+          jq -e --arg sha "$GITHUB_SHA" '.source == "cas" and .commit == $sha and .imported_actions > 0 and .imported_blobs > 0' \
+            "$RUNNER_TEMP/lean-ui-cas-restore.json"
