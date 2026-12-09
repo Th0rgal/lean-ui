@@ -2,15 +2,29 @@
 
 _Layer 1 — Pure Lean 4 GPU-Accelerated Native UI Engine_
 
+## Start here
+
+| What you need | Where to go |
+| --- | --- |
+| Available work | Check [contribution targets](ROADMAP.md) and [unassigned help-wanted issues](https://github.com/Th0rgal/lean-ui/issues?q=is%3Aissue+is%3Aopen+no%3Aassignee+label%3A%22help+wanted%22). Each issue should name the problem, a contact and one way to verify the result. |
+| Claimed work | Check [open PRs, including drafts](https://github.com/Th0rgal/lean-ui/pulls) and the owner or claim comment on the issue. Claim a target by commenting on its issue with a branch or draft PR; a maintainer can assign the issue. |
+| Needs a maintainer decision | Use the existing [question queue](https://github.com/Th0rgal/lean-ui/issues?q=is%3Aissue+is%3Aopen+label%3Aquestion). Link the PR, state the decision needed and identify who can make it. |
+
+GitHub applies PR triage labels automatically. For a fixture or measurement, give the reviewer the input, command and observed result. Changes to proof assumptions, acceptance criteria or trusted code follow the protected review lane below. Cite the commit reviewed; identify agent-assisted reviews when posting with a maintainer account.
+
+The PR owner follows the change through its consumer check. When a job or reviewer is pending, link it on the PR with one owner and the next action. Reuse that handoff if an agent stops or a provider cools down.
+
+For a rendering change, replay the affected scene through the CPU reference and the target graphics backend. Link the golden comparison and record the renderer, scale and device. For input or layout changes, record the affected interaction in a consuming app.
+
 ## PR Lanes, Warm Cache & Controlled Spec Evolution
 
-### 60-Second Warm Build & Local Verification
+### Local verification with a warm cache
 
-Every merge to `main` updates a portable `.tlpack` CAS bundle so you never pay for a cold build:
+Restore available build artifacts before running the verifier:
 
 ```bash
 turbo-lean cache pull --project-dir lean
-turbo-lean cache pull --project-dir lean && turbo-lean pr-verify --project-dir lean
+turbo-lean pr-verify --project-dir lean
 ```
 
 ### Three Automatic PR Lanes
