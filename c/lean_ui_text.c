@@ -12,6 +12,7 @@ typedef struct {
   FT_Face ft;
   hb_font_t *hb;
   uint32_t size64;
+  uint32_t strike64;
 } ui_face_t;
 
 static FT_Library g_ft = NULL;
@@ -21,27 +22,30 @@ static lean_obj_res io_err(const char *msg) {
   return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(msg)));
 }
 
+static inline int32_t scale_strike(const ui_face_t *f, int32_t v) {
+  if (!f || !f->strike64 || !f->size64 || f->strike64 == f->size64) return v;
+  int64_t num = (int64_t)v * f->size64, den = f->strike64;
+  return (int32_t)((num >= 0 ? num + den / 2 : num - den / 2) / den);
+}
+
 static int set_face_size(ui_face_t *f, uint32_t size64) {
-  if (f->size64 == size64)
-    return 0;
+  if (f->size64 == size64) return 0;
   if (FT_IS_SCALABLE(f->ft)) {
     FT_Size_RequestRec req = {FT_SIZE_REQUEST_TYPE_NOMINAL, (FT_Long)size64, (FT_Long)size64, 0, 0};
-    if (FT_Request_Size(f->ft, &req))
-      return -1;
+    if (FT_Request_Size(f->ft, &req)) return -1;
+    f->strike64 = size64;
   } else if (f->ft->num_fixed_sizes > 0) {
     int best = 0;
     long target = (long)size64, best_diff = 0x7fffffffL;
     for (int i = 0; i < f->ft->num_fixed_sizes; i++) {
-      long d = (long)f->ft->available_sizes[i].y_ppem - target;
-      if (d < 0)
-        d = -d;
-      if (d < best_diff) {
-        best_diff = d;
-        best = i;
-      }
+      long d = labs((long)f->ft->available_sizes[i].y_ppem - target);
+      if (d < best_diff) { best_diff = d; best = i; }
     }
-    if (FT_Select_Size(f->ft, best))
-      return -1;
+    if (FT_Select_Size(f->ft, best)) return -1;
+    long sp = (long)f->ft->available_sizes[best].y_ppem;
+    f->strike64 = sp > 0 ? (uint32_t)sp : (f->ft->size->metrics.y_ppem > 0 ? (uint32_t)f->ft->size->metrics.y_ppem * 64u : size64);
+  } else {
+    f->strike64 = size64;
   }
   f->size64 = size64;
   hb_ft_font_changed(f->hb);
@@ -106,9 +110,11 @@ lean_obj_res lean_ui_font_metrics(size_t face, uint32_t size64, lean_obj_arg w) 
   if (!f || set_face_size(f, size64))
     return io_err("lean_ui_font_metrics: invalid face or size");
   FT_Size_Metrics *m = &f->ft->size->metrics;
-  int32_t out[5] = {(int32_t)m->ascender, (int32_t)m->descender, (int32_t)m->height,
-                    (int32_t)FT_MulFix(f->ft->underline_position, m->y_scale),
-                    (int32_t)FT_MulFix(f->ft->underline_thickness, m->y_scale)};
+  int32_t out[5] = {scale_strike(f, (int32_t)m->ascender),
+                    scale_strike(f, (int32_t)m->descender),
+                    scale_strike(f, (int32_t)m->height),
+                    scale_strike(f, (int32_t)FT_MulFix(f->ft->underline_position, m->y_scale)),
+                    scale_strike(f, (int32_t)FT_MulFix(f->ft->underline_thickness, m->y_scale))};
   lean_obj_res arr = lean_alloc_sarray(1, 20, 20);
   memcpy(lean_sarray_cptr(arr), out, 20);
   return lean_io_result_mk_ok(arr);
@@ -131,15 +137,11 @@ lean_obj_res lean_ui_shape(size_t face, uint32_t size64, b_lean_obj_arg text,
   unsigned int nfeats = 0;
   const char *p = lean_string_cstr(features);
   while (*p && nfeats < 32) {
-    while (*p == ' ' || *p == ',')
-      p++;
-    if (!*p)
-      break;
+    while (*p == ' ' || *p == ',') p++;
+    if (!*p) break;
     const char *e = p;
-    while (*e && *e != ',')
-      e++;
-    if (hb_feature_from_string(p, (int)(e - p), &feats[nfeats]))
-      nfeats++;
+    while (*e && *e != ',') e++;
+    if (hb_feature_from_string(p, (int)(e - p), &feats[nfeats])) nfeats++;
     p = e;
   }
   hb_shape(f->hb, g_buf, feats, nfeats);
@@ -149,8 +151,9 @@ lean_obj_res lean_ui_shape(size_t face, uint32_t size64, b_lean_obj_arg text,
   lean_obj_res arr = lean_alloc_sarray(1, (size_t)n * 24, (size_t)n * 24);
   uint8_t *dst = lean_sarray_cptr(arr);
   for (unsigned int i = 0; i < n; i++) {
-    int32_t rec[6] = {(int32_t)info[i].codepoint, (int32_t)info[i].cluster, pos[i].x_advance,
-                      pos[i].y_advance,           pos[i].x_offset,          pos[i].y_offset};
+    int32_t rec[6] = {(int32_t)info[i].codepoint, (int32_t)info[i].cluster,
+                      scale_strike(f, pos[i].x_advance), scale_strike(f, pos[i].y_advance),
+                      scale_strike(f, pos[i].x_offset), scale_strike(f, pos[i].y_offset)};
     memcpy(dst + (size_t)i * 24, rec, 24);
   }
   return lean_io_result_mk_ok(arr);
@@ -176,22 +179,40 @@ lean_obj_res lean_ui_rasterize(size_t face, uint32_t size64, uint32_t glyph, uin
   FT_Bitmap *bm = &slot->bitmap;
   uint32_t bw = bm->width, bh = bm->rows;
   uint8_t is_color = (bm->pixel_mode == FT_PIXEL_MODE_BGRA) ? 1 : 0;
-  size_t bpp = is_color ? 4 : 1, pix_sz = (size_t)bw * bh * bpp;
+  int sc = is_color && f->strike64 && f->size64 && f->strike64 != f->size64 && bw && bh;
+  uint32_t dw = sc ? (uint32_t)(scale_strike(f, (int32_t)bw) > 0 ? scale_strike(f, (int32_t)bw) : 1) : bw;
+  uint32_t dh = sc ? (uint32_t)(scale_strike(f, (int32_t)bh) > 0 ? scale_strike(f, (int32_t)bh) : 1) : bh;
+  size_t bpp = is_color ? 4 : 1, pix_sz = (size_t)dw * dh * bpp;
   lean_obj_res arr = lean_alloc_sarray(1, 17 + pix_sz, 17 + pix_sz);
-  uint8_t *dst = lean_sarray_cptr(arr);
-  int32_t hdr[4] = {(int32_t)bw, (int32_t)bh, (int32_t)slot->bitmap_left, (int32_t)slot->bitmap_top};
+  uint8_t *dst = lean_sarray_cptr(arr), *out = dst + 17;
+  int32_t hdr[4] = {(int32_t)dw, (int32_t)dh, sc ? scale_strike(f, slot->bitmap_left) : slot->bitmap_left,
+                    sc ? scale_strike(f, slot->bitmap_top) : slot->bitmap_top};
   memcpy(dst, hdr, 16);
   dst[16] = is_color;
-  uint8_t *out = dst + 17;
   memset(out, 0, pix_sz);
-  for (uint32_t r = 0; r < bh; r++) {
-    const uint8_t *src = bm->buffer + (bm->pitch >= 0 ? (int)r * bm->pitch : (int)(bh - 1 - r) * (-bm->pitch));
-    uint8_t *row = out + (size_t)r * bw * bpp;
-    if (bm->pixel_mode == FT_PIXEL_MODE_BGRA || bm->pixel_mode == FT_PIXEL_MODE_GRAY) {
-      memcpy(row, src, (size_t)bw * bpp);
-    } else if (bm->pixel_mode == FT_PIXEL_MODE_MONO) {
-      for (uint32_t c = 0; c < bw; c++)
-        row[c] = (src[c >> 3] & (0x80 >> (c & 7))) ? 255 : 0;
+  if (sc) {
+    for (uint32_t dr = 0; dr < dh; dr++) {
+      uint32_t sy0 = (uint32_t)((uint64_t)dr * bh / dh), sy1 = (uint32_t)(((uint64_t)(dr + 1) * bh + dh - 1) / dh);
+      if (sy1 > bh) sy1 = bh;
+      for (uint32_t dc = 0; dc < dw; dc++) {
+        uint32_t sx0 = (uint32_t)((uint64_t)dc * bw / dw), sx1 = (uint32_t)(((uint64_t)(dc + 1) * bw + dw - 1) / dw);
+        if (sx1 > bw) sx1 = bw;
+        uint64_t ch[4] = {0, 0, 0, 0}, n = 0;
+        for (uint32_t sy = sy0; sy < sy1; sy++) {
+          const uint8_t *sr = bm->buffer + (bm->pitch >= 0 ? (int)sy * bm->pitch : (int)(bh - 1 - sy) * (-bm->pitch));
+          for (uint32_t sx = sx0; sx < sx1; sx++, n++)
+            for (int k = 0; k < 4; k++) ch[k] += sr[(size_t)sx * 4 + k];
+        }
+        for (int k = 0; n && k < 4; k++) out[((size_t)dr * dw + dc) * 4 + k] = (uint8_t)((ch[k] + n / 2) / n);
+      }
+    }
+  } else {
+    for (uint32_t r = 0; r < bh; r++) {
+      const uint8_t *src = bm->buffer + (bm->pitch >= 0 ? (int)r * bm->pitch : (int)(bh - 1 - r) * (-bm->pitch));
+      uint8_t *row = out + (size_t)r * bw * bpp;
+      if (bm->pixel_mode == FT_PIXEL_MODE_BGRA || bm->pixel_mode == FT_PIXEL_MODE_GRAY) memcpy(row, src, (size_t)bw * bpp);
+      else if (bm->pixel_mode == FT_PIXEL_MODE_MONO)
+        for (uint32_t c = 0; c < bw; c++) row[c] = (src[c >> 3] & (0x80 >> (c & 7))) ? 255 : 0;
     }
   }
   return lean_io_result_mk_ok(arr);
