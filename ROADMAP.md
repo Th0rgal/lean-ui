@@ -1,21 +1,20 @@
-<!-- active-globs: lean/LeanUI/V2Defs.lean, lean/LeanUI/Widgets/**, docs/ROADMAP_V2.md -->
 # `lean-ui` Roadmap & Non-Overlapping Contribution Targets
 
 _Layer 1 — Pure Lean 4 GPU-Accelerated Native UI Engine_
 
 > Architectural & milestone specifications: [`docs/ROADMAP_V2.md`](docs/ROADMAP_V2.md).
 
-This file maps **what is actively in flight** (so contributors do not collide with ongoing waves) and **self-contained targets that are safe to grab right now** via the fast-tracked `tier:mechanical-only` PR lane (see [`CONTRIBUTING.md`](CONTRIBUTING.md)).
+This file maps **what is already on `main`** and **self-contained targets that are safe to grab right now** via the fast-tracked `tier:mechanical-only` PR lane (see [`CONTRIBUTING.md`](CONTRIBUTING.md)).
 
 ---
 
-## 1. Active Tracks (In-Flight — Avoid Overlapping Here)
+## 1. Completed tracks
 
-PRs touching the active path globs below are automatically tagged `warn:active-overlap` by `.github/workflows/triage.yml`.
+Nothing is in flight on these files. `.github/workflows/triage.yml` no longer tags an active-overlap glob for them.
 
-| Active Track | Active Path Globs | Current Scope |
+| Track | Status | Evidence on `main` |
 | :--- | :--- | :--- |
-| `lean-ui` v2 Engine & Shared Widget Kit (`#6`) | `lean/LeanUI/V2Defs.lean`, `lean/LeanUI/Widgets/**`, `docs/ROADMAP_V2.md` | Flat-arena flex layout, damage culling, HarfBuzz LRU, and shared desktop widgets |
+| `lean-ui` v2 engine & shared widget kit | **DONE** | Wave 1–2 merged in [#6](https://github.com/Th0rgal/lean-ui/pull/6) (`d4c2cdf`). Spec lock, Wave 3 lavapipe parity (`36/36`, `min SSIM = 0.999895`) and the hybrid `lean-native` receipt are recorded in [`docs/ROADMAP_V2.md`](docs/ROADMAP_V2.md). `LeanUI.Kit` and the Dec 2026 engine are on `main` at `9d45fee`. |
 
 ---
 
