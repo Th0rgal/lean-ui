@@ -278,6 +278,23 @@ int orb_shell_configure(WebKitWebView *web, WebKitUserContentManager *ucm) {
     g_object_set(wks, "enable-media-stream", TRUE, "enable-webaudio", TRUE,
                  "enable-webgl", FALSE, "enable-page-cache", FALSE, "enable-smooth-scrolling", FALSE,
                  "media-playback-requires-user-gesture", FALSE, "javascript-can-access-clipboard", TRUE, NULL);
+    /* LEANUI_WEBVIEW_FEATURES="Name=0,Other=1": override WebKit feature flags (diagnostics). */
+    const char *feat = getenv("LEANUI_WEBVIEW_FEATURES");
+    if (feat && *feat) {
+        WebKitFeatureList *all = webkit_settings_get_all_features();
+        gchar **pairs = g_strsplit(feat, ",", -1);
+        for (gchar **p = pairs; *p; p++) {
+            gchar **kv = g_strsplit(*p, "=", 2);
+            for (gsize i = 0; kv[0] && kv[1] && i < webkit_feature_list_get_length(all); i++) {
+                WebKitFeature *f = webkit_feature_list_get(all, i);
+                if (!g_strcmp0(webkit_feature_get_identifier(f), kv[0]))
+                    webkit_settings_set_feature_enabled(wks, f, atoi(kv[1]) != 0);
+            }
+            g_strfreev(kv);
+        }
+        g_strfreev(pairs);
+        webkit_feature_list_unref(all);
+    }
     const char *dbg = getenv("ORB_DEBUG");
     if (dbg && *dbg && strcmp(dbg, "0") != 0)
         g_object_set(wks, "enable-developer-extras", TRUE, "enable-write-console-messages-to-stdout", TRUE, NULL);

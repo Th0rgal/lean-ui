@@ -901,6 +901,20 @@ def runWindow {σ : Type} (rt0 : RuntimeState σ)
     (animationPeriodMs : RuntimeState σ → Nat := fun _ => 16) :
     IO (RuntimeState σ) := withWindowWait rt0 wakeFd (extraFd := extraFd) fun timedWait => do
   let mut rt := rt0
+  -- `LEANUI_STATS=<path>` (or `1` for `$XDG_RUNTIME_DIR/leanui-stats.log`): one line per presented
+  -- frame with the app poll time, the render time and the time since the previous frame.
+  let statsOut : Option IO.FS.Handle ← do
+    match (← IO.getEnv "LEANUI_STATS") with
+    | none | some "" | some "0" => pure none
+    | some v =>
+      let dir := (← IO.getEnv "XDG_RUNTIME_DIR").getD "/tmp"
+      let path := if v == "1" then s!"{dir}/leanui-stats.log" else v
+      try
+        let h ← IO.FS.Handle.mk path .write
+        h.putStrLn "t_ms poll_us render_us since_prev_us damage_px"
+        pure (some h)
+      catch _ => pure none
+  let mut statsPrevNs : Nat := 0
   while rt.running do
     if !rt.wayland.configured then
       Wayland.waitEvents rt.wayland
@@ -910,7 +924,9 @@ def runWindow {σ : Type} (rt0 : RuntimeState σ)
         rt := rt.stepEvent (onEvent rt) ev
     else
       let before := rt.app
+      let pollT0 ← IO.monoNanosNow
       let (app, damage) ← pollFrame rt
+      let pollNs := (← IO.monoNanosNow) - pollT0
       -- The app asked to move the window (a drag on its own title area): the compositor takes over.
       let app ← match takeWindowMove app with
         | some app' => Wayland.beginMove rt.wayland; pure app'
@@ -926,7 +942,15 @@ def runWindow {σ : Type} (rt0 : RuntimeState σ)
         rt := { rt with lastImeOwner := some externalTextOwner, lastImeContext := imeSessionKey rt.app }
       -- Textures for `Prim.image` (a web view's latest frame), read by every render path.
       rt := { rt with vulkan := { rt.vulkan with images := images rt.app } }
+      let damageArea := match rt.damage with | some r => (r.w * r.h).toNat | none => 0
       rt ← stepFrameWithRegions rt onEvent view focusChange focusTraps imeSessionKey clearPreedit
+      if let some h := statsOut then
+        if rt.framesRendered != rendered then
+          let now ← IO.monoNanosNow
+          let since := if statsPrevNs == 0 then 0 else now - statsPrevNs
+          statsPrevNs := now
+          h.putStrLn s!"{now / 1000000} {pollNs / 1000} {rt.lastFrameTotalNs.toNat / 1000} {since / 1000} {damageArea}"
+          h.flush
       -- `cursor-shape-v1` shape: the app's choice when it has one (a web view's CSS cursor).
       let shape : UInt32 := if let some s := cursorShape rt then s else
         if rt.activeScrollbarDrag.isSome then 1
