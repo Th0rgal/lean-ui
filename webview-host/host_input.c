@@ -33,8 +33,9 @@ void orb_input_release_secondary(void) {
 
 /* Coalesce high-frequency touchpad scroll events so at most one JS scroll dispatch is in flight
  * at a time; queued deltas accumulate without loss and flush immediately on completion.
- * Sliding 85 ms velocity window + supra-linear flick acceleration + chained-flick momentum
- * stacking + 60 Hz exponential coasting (tau = 420 ms) on wl_pointer.axis_stop (or 32 ms fallback). */
+ * Sliding 110 ms velocity window with lift-off deceleration trimming + supra-linear flick
+ * acceleration + chained-flick momentum stacking + 125 Hz exponential coasting (tau = 380 ms)
+ * with sub-pixel JS remainder accumulation on wl_pointer.axis_stop (or 32 ms fallback). */
 static int scroll_inflight, scroll_coasting, scroll_explicit_stop;
 static double scroll_dx, scroll_dy;
 static guint32 scroll_mods;
@@ -42,38 +43,93 @@ static double kinetic_vx, kinetic_vy;           /* logical px / ms */
 static double prev_kinetic_vx, prev_kinetic_vy; /* saved coast velocity for chained-flick stacking */
 static gint64 scroll_last_us, kinetic_last_us, prev_kinetic_us;
 static guint kinetic_timer_id;
-static struct { gint64 t; double dx, dy; } sring[12];
+static struct { gint64 t; double dx, dy; } sring[16];
 static int sring_n, sring_head;
+
+static int scroll_trace_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *e = g_getenv("ORB_SCROLL_TRACE");
+        cached = (e && e[0] && e[0] != '0') ? 1 : 0;
+    }
+    return cached;
+}
 
 static void clear_sring(void) { sring_n = sring_head = 0; }
 
 static void push_sring(gint64 t, double dx, double dy) {
     sring[sring_head].t = t; sring[sring_head].dx = dx; sring[sring_head].dy = dy;
-    sring_head = (sring_head + 1) % 12;
-    if (sring_n < 12) sring_n++;
+    sring_head = (sring_head + 1) % 16;
+    if (sring_n < 16) sring_n++;
 }
 
-/* Estimate fling velocity (logical px / ms) from recent samples in [now - 85 ms, now],
- * excluding a trailing slow lift-off dip when enough earlier samples exist, with smooth
- * supra-linear flick acceleration above 0.55 px/ms while keeping slow precision 1:1. */
+/* Estimate fling velocity (logical px / ms) from recent samples in [now - 110 ms, now].
+ * Trims up to 2 trailing soft lift-off samples (< 35% of recent peak or < 1.0 px) when
+ * fingers relax so subtle releases preserve a smooth natural glide instead of collapsing to 0. */
 static void estimate_fling_vel(gint64 now, double *out_vx, double *out_vy) {
     *out_vx = *out_vy = 0.0;
-    if (sring_n < 2) return;
-    double sx = 0.0, sy = 0.0;
-    gint64 t_min = now, t_max = 0;
-    int cnt = 0;
+    if (sring_n < 1) return;
+    int idxs[16];
+    int m = 0;
+    double peak_mag = 0.0;
+    gint64 latest_t = sring[(sring_head - 1 + 16) % 16].t;
     for (int i = 0; i < sring_n; i++) {
-        int idx = (sring_head - 1 - i + 12) % 12;
-        if (now - sring[idx].t > 85000) break;
-        if (i == 0 && sring_n >= 3 && hypot(sring[idx].dx, sring[idx].dy) < 1.0) continue;
-        sx += sring[idx].dx; sy += sring[idx].dy;
-        if (sring[idx].t < t_min) t_min = sring[idx].t;
-        if (sring[idx].t > t_max) t_max = sring[idx].t;
-        cnt++;
+        int idx = (sring_head - 1 - i + 16) % 16;
+        if (latest_t - sring[idx].t > 110000) break;
+        double mag = hypot(sring[idx].dx, sring[idx].dy);
+        if (mag > peak_mag) peak_mag = mag;
+        idxs[m++] = idx; /* newest first */
     }
-    if (cnt < 2 || t_max - t_min < 4000) return;
-    double span_ms = (t_max - t_min) / 1000.0;
-    double vx = sx / span_ms, vy = sy / span_ms;
+    if (m == 0) return;
+    /* Trim up to 2 trailing lift-off deceleration samples when fingers relax. */
+    int start = 0;
+    while (start < 2 && m - start >= 3) {
+        int idx = idxs[start];
+        double mag = hypot(sring[idx].dx, sring[idx].dy);
+        if (latest_t - sring[idx].t <= 45000 && (mag < 1.0 || (peak_mag > 0.0 && mag < peak_mag * 0.35)))
+            start++;
+        else
+            break;
+    }
+    int cnt = m - start;
+    double vx = 0.0, vy = 0.0;
+    if (cnt >= 2) {
+        /* Use inter-sample intervals (excluding oldest sample's pre-window displacement)
+         * with gentle recency weighting relative to latest_t. */
+        double wsum_x = 0.0, wsum_y = 0.0, wtot = 0.0;
+        for (int k = start; k < m - 1; k++) {
+            int newer = idxs[k];
+            int older = idxs[k + 1];
+            double dt_ms = (sring[newer].t - sring[older].t) / 1000.0;
+            if (dt_ms < 2.0) dt_ms = 2.0;
+            double age_ms = (latest_t - sring[newer].t) / 1000.0;
+            double w = exp(-age_ms / 55.0);
+            wsum_x += (sring[newer].dx / dt_ms) * w;
+            wsum_y += (sring[newer].dy / dt_ms) * w;
+            wtot += w;
+        }
+        if (wtot > 0.0) {
+            vx = wsum_x / wtot;
+            vy = wsum_y / wtot;
+        }
+    } else if (cnt == 1) {
+        /* Single coalesced gentle gesture within 55 ms: give a subtle bounded initial glide. */
+        int idx = idxs[start];
+        if (now - sring[idx].t <= 55000 && hypot(sring[idx].dx, sring[idx].dy) >= 1.5) {
+            vx = fmax(-0.6, fmin(0.6, sring[idx].dx / 16.0));
+            vy = fmax(-0.6, fmin(0.6, sring[idx].dy / 16.0));
+        }
+    }
+    /* Smoothly attenuate over a relaxed finger-lift gap (35..115 ms) instead of a hard 60 ms cliff. */
+    if (scroll_last_us && now > scroll_last_us) {
+        double gap_ms = (now - scroll_last_us) / 1000.0;
+        if (gap_ms > 115.0) { vx = vy = 0.0; }
+        else if (gap_ms > 35.0) {
+            double atten = exp(-(gap_ms - 35.0) / 80.0);
+            vx *= atten;
+            vy *= atten;
+        }
+    }
     double speed = hypot(vx, vy);
     if (speed > 0.55) {
         double gain = 1.0 + 0.42 * fmin((speed - 0.55) / 1.8, 2.4);
@@ -114,17 +170,24 @@ static gboolean on_kinetic_tick(gpointer data) {
         if (scroll_explicit_stop || now - scroll_last_us < 32000) { kinetic_last_us = now; return G_SOURCE_CONTINUE; }
         estimate_fling_vel(now, &kinetic_vx, &kinetic_vy);
         stack_momentum(now, &kinetic_vx, &kinetic_vy);
-        if (hypot(kinetic_vx, kinetic_vy) < 0.06) { stop_kinetic(); return G_SOURCE_REMOVE; }
+        if (hypot(kinetic_vx, kinetic_vy) < 0.025) { stop_kinetic(); return G_SOURCE_REMOVE; }
         scroll_coasting = 1;
-        kinetic_last_us = now - 16000;
+        kinetic_last_us = now - 8000;
+        if (scroll_trace_enabled())
+            fprintf(stderr, "[orb-scroll] coast-start(fallback) vx=%.3f vy=%.3f ring=%d\n", kinetic_vx, kinetic_vy, sring_n);
     }
     double dt_ms = (now - kinetic_last_us) / 1000.0;
     kinetic_last_us = now;
-    if (dt_ms <= 0.0 || dt_ms > 80.0) dt_ms = 16.0;
-    double decay = exp(-dt_ms / 420.0);
+    if (dt_ms <= 0.0 || dt_ms > 80.0) dt_ms = 8.0;
+    double decay = exp(-dt_ms / 380.0);
     double step_x = kinetic_vx * dt_ms, step_y = kinetic_vy * dt_ms;
     kinetic_vx *= decay; kinetic_vy *= decay;
-    if (hypot(kinetic_vx, kinetic_vy) < 0.015) { stop_kinetic(); return G_SOURCE_REMOVE; }
+    if (hypot(kinetic_vx, kinetic_vy) < 0.012) {
+        if (scroll_trace_enabled())
+            fprintf(stderr, "[orb-scroll] coast-end vx=%.4f vy=%.4f\n", kinetic_vx, kinetic_vy);
+        stop_kinetic();
+        return G_SOURCE_REMOVE;
+    }
     scroll_dx += step_x; scroll_dy += step_y;
     flush_scroll();
     return G_SOURCE_CONTINUE;
@@ -157,13 +220,20 @@ static void flush_scroll(void) {
     g_variant_dict_insert(&args, "m", "u", m);
     static const char js[] =
         "const fn=window.__orbWpeScroll||(window.__orbWpeScroll=(x,y,dx,dy,m)=>{"
-        "const c=window.__orbWpeScrollCache||(window.__orbWpeScrollCache={x:-1,y:-1,t:0,el:null,sc:null,ct:false,ax:0});"
+        "const c=window.__orbWpeScrollCache||(window.__orbWpeScrollCache={x:-1,y:-1,t:0,el:null,sc:null,ct:false,ax:0,rx:0,ry:0});"
         "const now=performance.now();const lk=!!(m&16);"
         "const same=c.el&&c.el.isConnected&&(lk||(Math.abs(c.x-x)<2&&Math.abs(c.y-y)<2&&now-c.t<180));"
+        "if(!same){c.rx=0;c.ry=0;}"
         "const el=same?c.el:(document.elementFromPoint(x,y)||document.documentElement);"
         "const ev=new WheelEvent('wheel',{bubbles:true,cancelable:true,clientX:x,clientY:y,deltaX:dx,deltaY:dy,"
         "deltaMode:0,ctrlKey:!!(m&1),shiftKey:!!(m&2),altKey:!!(m&4),metaKey:!!(m&8)});"
         "if(!el.dispatchEvent(ev))return;"
+        "const apply=(n,sx,sy)=>{"
+        "c.rx+=sx;c.ry+=sy;"
+        "const ix=c.rx>=0?Math.floor(c.rx):Math.ceil(c.rx);"
+        "const iy=c.ry>=0?Math.floor(c.ry):Math.ceil(c.ry);"
+        "c.rx-=ix;c.ry-=iy;"
+        "if(ix||iy)n.scrollBy({left:ix,top:iy,behavior:'instant'});};"
         "const can=(n,dx,dy)=>{if(!n)return 0;"
         "const y=dy&&(dy<0?n.scrollTop>0:n.scrollTop+n.clientHeight<n.scrollHeight-0.5)?1:0;"
         "const x=dx&&(dx<0?n.scrollLeft>0:n.scrollLeft+n.clientWidth<n.scrollWidth-0.5)?2:0;return y|x;};"
@@ -171,7 +241,7 @@ static void flush_scroll(void) {
         "clientX:x,clientY:y,deltaX:dx,deltaY:dy,deltaMode:0,ctrlKey:!!(m&1),shiftKey:!!(m&2),altKey:!!(m&4),metaKey:!!(m&8)}));};"
         "const want=(Math.abs(dx)>Math.abs(dy)*1.2)?2:(Math.abs(dy)>Math.abs(dx)*1.2)?1:3;"
         "if(same&&c.sc&&c.sc.isConnected){const f=can(c.sc,dx,dy);"
-        "if(f&&(f&want)){c.t=now;wheelTo(c.sc);c.sc.scrollBy({left:(f&2)?dx:0,top:(f&1)?dy:0,behavior:'instant'});return;}"
+        "if(f&&(f&want)){c.t=now;wheelTo(c.sc);apply(c.sc,(f&2)?dx:0,(f&1)?dy:0);return;}"
         "if(lk||(c.ct&&(c.ax&want))){c.t=now;return;}}"
         "let cur=el,sc=null,ct=false,ax=0;"
         "while(cur&&cur!==document.documentElement&&cur!==document.body){"
@@ -182,10 +252,10 @@ static void flush_scroll(void) {
         "const f=can(cur,sx?dx:0,sy?dy:0);"
         "const b=(sy&&dy&&(cs.overscrollBehaviorY==='contain'||cs.overscrollBehaviorY==='none'))||"
         "(sx&&dx&&(cs.overscrollBehaviorX==='contain'||cs.overscrollBehaviorX==='none'));"
-        "if(f){sc=cur;ct=b;ax=(sx?2:0)|(sy?1:0);wheelTo(cur);cur.scrollBy({left:(f&2)?dx:0,top:(f&1)?dy:0,behavior:'instant'});break;}"
+        "if(f){sc=cur;ct=b;ax=(sx?2:0)|(sy?1:0);wheelTo(cur);apply(cur,(f&2)?dx:0,(f&1)?dy:0);break;}"
         "if(b){sc=cur;ct=true;ax=(sx?2:0)|(sy?1:0);break;}"
         "cur=(cur.classList&&(cur.classList.contains('dock')||cur.classList.contains('btw-composer-dock'))&&cur.previousElementSibling)?cur.previousElementSibling:cur.parentElement;}"
-        "if(!sc){sc=document.scrollingElement||document.documentElement;ax=3;sc.scrollBy({left:dx,top:dy,behavior:'instant'});}"
+        "if(!sc){sc=document.scrollingElement||document.documentElement;ax=3;apply(sc,dx,dy);}"
         "c.x=x;c.y=y;c.t=now;c.el=el;c.sc=sc;c.ct=ct;c.ax=ax;});"
         "fn(x,y,dx,dy,m);";
     webkit_web_view_call_async_javascript_function(orb_host.web, js, -1, g_variant_dict_end(&args),
@@ -286,14 +356,19 @@ void orb_view_input(uint32_t kind, int32_t a, int32_t b, uint32_t c, uint32_t mo
             double vx = 0.0, vy = 0.0;
             estimate_fling_vel(now, &vx, &vy);
             stack_momentum(now, &vx, &vy);
-            if (hypot(vx, vy) < 0.06 || (scroll_last_us && now - scroll_last_us > 60000)) {
+            if (hypot(vx, vy) < 0.025) {
+                if (scroll_trace_enabled())
+                    fprintf(stderr, "[orb-scroll] stop-no-coast vx=%.4f vy=%.4f ring=%d gap=%.1fms\n",
+                            vx, vy, sring_n, scroll_last_us ? (now - scroll_last_us) / 1000.0 : -1.0);
                 stop_kinetic();
                 return;
             }
             kinetic_vx = vx; kinetic_vy = vy;
             scroll_coasting = 1;
-            kinetic_last_us = now - 16000;
-            if (!kinetic_timer_id) kinetic_timer_id = g_timeout_add(16, on_kinetic_tick, NULL);
+            kinetic_last_us = now - 8000;
+            if (scroll_trace_enabled())
+                fprintf(stderr, "[orb-scroll] coast-start(axis_stop) vx=%.3f vy=%.3f ring=%d\n", vx, vy, sring_n);
+            if (!kinetic_timer_id) kinetic_timer_id = g_timeout_add(8, on_kinetic_tick, NULL);
             on_kinetic_tick(NULL); /* start coasting immediately at 0 ms latency */
             return;
         }
@@ -328,8 +403,8 @@ void orb_view_input(uint32_t kind, int32_t a, int32_t b, uint32_t c, uint32_t mo
             scroll_last_us = now;
             kinetic_last_us = now;
             scroll_explicit_stop = 0;
-            if (!kinetic_timer_id && sring_n >= 2) {
-                kinetic_timer_id = g_timeout_add(16, on_kinetic_tick, NULL);
+            if (!kinetic_timer_id && sring_n >= 1) {
+                kinetic_timer_id = g_timeout_add(8, on_kinetic_tick, NULL);
             }
         }
         scroll_dx += dx;

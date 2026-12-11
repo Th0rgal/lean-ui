@@ -647,6 +647,12 @@ structure WaylandClient where
   pointerYSub : Int := 0
   /-- Last `wl_pointer.axis_source` (`0` wheel, `1` finger, `2` continuous, `3` wheel_tilt); defaults to finger. -/
   axisSource : UInt32 := 1
+  /-- Per-`wl_pointer.frame` staged axis deltas, timestamp, source, and stop flag. -/
+  pendingAxisDx : Int := 0
+  pendingAxisDy : Int := 0
+  pendingAxisMs : Option UInt32 := none
+  pendingAxisStop : Bool := false
+  pendingAxisSource : Option UInt32 := none
   pendingW : Nat := 1470
   pendingH : Nat := 923
   scale120 : Nat := 120
@@ -1053,19 +1059,42 @@ def stepWireEvent (c : WaylandClient) (ev : WlWireEvent) (nowMs : Nat := 0) : IO
       if let (some (WlWireArg.uint ms), some (WlWireArg.uint axis), some (WlWireArg.fixed v)) := (ev.arg? 0, ev.arg? 1, ev.arg? 2) then
         let q := wlFixedToSub v
         let d := if q != 0 then q else if v > 0 then 1 else if v < 0 then -1 else 0
-        out := out.push (.time ms)
-        if d == 0 then
-          out := out.push (.scrollStop false)
-        else
+        -- Ignore zero-delta axis events: compositors emit `axis(0)` on secondary axes or during
+        -- finger lift-off, and treating them as non-finger stops destroys kinetic inertia.
+        if d != 0 then
           let (dx, dy) := if axis == 0 then (0, d) else (d, 0)
-          out := out.push (.scroll st.pointerXSub st.pointerYSub dx dy)
+          st := {
+            st with
+            pendingAxisDx := st.pendingAxisDx + dx
+            pendingAxisDy := st.pendingAxisDy + dy
+            pendingAxisMs := some ms
+          }
+    else if ev.opcode == 5 then
+      -- `wl_pointer.frame`: commit staged axis deltas and stop with the frame's authoritative `axis_source`.
+      let effSrc := st.pendingAxisSource.getD st.axisSource
+      let isFinger := effSrc == 1 || effSrc == 2
+      if st.pendingAxisDx != 0 || st.pendingAxisDy != 0 then
+        if let some ms := st.pendingAxisMs then
+          out := out.push (.time ms)
+        out := out.push (.scroll st.pointerXSub st.pointerYSub st.pendingAxisDx st.pendingAxisDy)
+      if st.pendingAxisStop then
+        out := out.push (.scrollStop isFinger)
+      st := {
+        st with
+        axisSource := effSrc
+        pendingAxisDx := 0
+        pendingAxisDy := 0
+        pendingAxisMs := none
+        pendingAxisStop := false
+        pendingAxisSource := none
+      }
     else if ev.opcode == 6 then
       if let some (WlWireArg.uint src) := ev.arg? 0 then
-        st := { st with axisSource := src }
+        st := { st with axisSource := src, pendingAxisSource := some src }
     else if ev.opcode == 7 then
-      out := out.push (.scrollStop (st.axisSource == 1 || st.axisSource == 2))
+      st := { st with pendingAxisStop := true }
     else if ev.opcode == 8 then
-      st := { st with axisSource := 0 }
+      st := { st with axisSource := 0, pendingAxisSource := some 0 }
   else if ev.tag == tagPointerHold then
     if ev.opcode == 0 then
       -- Multi-finger touchpad hold (`zwp_pointer_gesture_hold_v1.begin`): brake kinetic scroll immediately.
