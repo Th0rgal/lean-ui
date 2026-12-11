@@ -646,6 +646,56 @@ int main(int argc, char **argv) {
           "click-then-drag 10px below at 1.6x after right-click selects inline .file-reference on Line 2 without snapping to Line 1");
     free(r);
 
+    /* Quick click then drag 7 CSS px right within 150 ms at 1.6x must NOT relocate press onto
+     * previous click or turn the drag into text drag-and-drop; and orb_view_resize resets click history. */
+    r = lean_ui_wvh_eval(h,
+        "document.body.innerHTML = '<div style=\"padding:10px 20px;font:13px/20px monospace\">"
+        "<span id=\"qa\">A</span><span id=\"qb\">QUICK_DRAG_TARGET</span></div>';"
+        "window.__dragged = 0; window.__lastMd = '';"
+        "document.addEventListener('dragstart', () => window.__dragged++);"
+        "document.addEventListener('mousedown', e => window.__lastMd = e.target.id + ':' + e.detail);"
+        "(() => { const a = document.getElementById('qa').getBoundingClientRect();"
+        "const b = document.getElementById('qb').getBoundingClientRect();"
+        "return Math.round(a.left + 3) + ',' + Math.round(a.top + 8) + ',' + Math.round(b.left + 2) + ',' + Math.round(b.right - 2); })()",
+        2000, &ok, on_msg, NULL);
+    int qax = 0, qay = 0, qbx0 = 0, qbx1 = 0;
+    if (r) sscanf(r, "%d,%d,%d,%d", &qax, &qay, &qbx0, &qbx1);
+    free(r);
+    input(h, ORB_WV_IN_MOVE, (int)(qax * 1.6), (int)(qay * 1.6), 0);
+    input(h, ORB_WV_IN_BUTTON, (int)(qax * 1.6), (int)(qay * 1.6), 0x110 | 0x10000);
+    input(h, ORB_WV_IN_BUTTON, (int)(qax * 1.6), (int)(qay * 1.6), 0x110);
+    for (double end = now_s() + 0.12; now_s() < end;) lean_ui_wvh_pump(h, 15, on_msg, NULL), take_any(h);
+    input(h, ORB_WV_IN_MOVE, (int)(qbx0 * 1.6), (int)(qay * 1.6), 0);
+    input(h, ORB_WV_IN_BUTTON, (int)(qbx0 * 1.6), (int)(qay * 1.6), 0x110 | 0x10000);
+    for (double end = now_s() + 0.03; now_s() < end;) lean_ui_wvh_pump(h, 15, on_msg, NULL), take_any(h);
+    input(h, ORB_WV_IN_MOVE, (int)(((qbx0 + qbx1) / 2) * 1.6), (int)(qay * 1.6), 0);
+    for (double end = now_s() + 0.03; now_s() < end;) lean_ui_wvh_pump(h, 15, on_msg, NULL), take_any(h);
+    input(h, ORB_WV_IN_MOVE, (int)(qbx1 * 1.6), (int)(qay * 1.6), 0);
+    for (double end = now_s() + 0.03; now_s() < end;) lean_ui_wvh_pump(h, 15, on_msg, NULL), take_any(h);
+    input(h, ORB_WV_IN_BUTTON, (int)(qbx1 * 1.6), (int)(qay * 1.6), 0x110);
+    for (double end = now_s() + 0.08; now_s() < end;) lean_ui_wvh_pump(h, 15, on_msg, NULL), take_any(h);
+    r = lean_ui_wvh_eval(h, "window.__lastMd + '|' + window.__dragged + '|' + window.getSelection().toString()", 2000, &ok, on_msg, NULL);
+    printf("     1.6x quick click-then-drag: '%s'\n", r ? r : "(null)");
+    check(r && strncmp(r, "qb:", 3) == 0 && strstr(r, "|0|") != NULL && strstr(r, "QUICK_DRAG_TARGET") != NULL,
+          "quick click-then-drag 7px away at 1.6x lands on qb without relocating or triggering dragstart");
+    free(r);
+
+    /* Resize resets click history: click qa, resize by -10 device px, click qb within 120 ms -> detail=1 on qb. */
+    input(h, ORB_WV_IN_MOVE, (int)(qax * 1.6), (int)(qay * 1.6), 0);
+    input(h, ORB_WV_IN_BUTTON, (int)(qax * 1.6), (int)(qay * 1.6), 0x110 | 0x10000);
+    input(h, ORB_WV_IN_BUTTON, (int)(qax * 1.6), (int)(qay * 1.6), 0x110);
+    uint32_t frac_sel2[3] = {630, 320, 192};
+    lean_ui_wvh_send(h, ORB_WV_RESIZE, frac_sel2, sizeof frac_sel2, NULL, 0);
+    for (double end = now_s() + 0.12; now_s() < end;) lean_ui_wvh_pump(h, 15, on_msg, NULL), take_any(h);
+    input(h, ORB_WV_IN_MOVE, (int)(qbx0 * 1.6), (int)(qay * 1.6), 0);
+    input(h, ORB_WV_IN_BUTTON, (int)(qbx0 * 1.6), (int)(qay * 1.6), 0x110 | 0x10000);
+    input(h, ORB_WV_IN_BUTTON, (int)(qbx0 * 1.6), (int)(qay * 1.6), 0x110);
+    for (double end = now_s() + 0.08; now_s() < end;) lean_ui_wvh_pump(h, 15, on_msg, NULL), take_any(h);
+    r = lean_ui_wvh_eval(h, "window.__lastMd", 2000, &ok, on_msg, NULL);
+    printf("     1.6x post-resize click: '%s'\n", r ? r : "(null)");
+    check(r && strcmp(r, "qb:1") == 0, "orb_view_resize clears click history so post-resize click is detail=1 at cursor");
+    free(r);
+
     inbox[0] = '\0';
     lean_ui_wvh_send(h, ORB_WV_LOAD_HTML, page, strlen(page), NULL, 0);
     check(wait_msg(h, "{\"command\":\"__leanui_loaded\"}", 10), "reloading the page emits __leanui_loaded again");

@@ -225,6 +225,7 @@ void orb_view_resize(uint32_t width, uint32_t height, uint32_t scale120) {
     int lw = (int)(width / orb_host.wpe_scale + 0.5);
     int lh = (int)(height / orb_host.wpe_scale + 0.5);
     wpe_toplevel_resize(top, lw > 0 ? lw : 1, lh > 0 ? lh : 1);
+    orb_input_reset_resize();
 }
 
 /* WebKit's cursor (a CSS name) reaches LeanUI as an orbNative-style message, which LeanUI maps to

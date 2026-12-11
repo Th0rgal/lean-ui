@@ -13,7 +13,7 @@ lean_lib «LeanUI» where
 
 /-- Proof shards. Built separately so an open `sorry` never blocks the runtime library. -/
 lean_lib «LeanUISpec» where
-  roots := #[`LeanUI.Spec.LayoutSpec, `LeanUI.Spec.DamageSpec, `LeanUI.Spec.SceneDamageSpec, `LeanUI.Spec.FocusSpec, `LeanUI.Spec.AtlasSpec, `LeanUI.Spec.SwapchainSpec, `LeanUI.Spec.MutantSuite, `LeanUI.Spec.EngineV2Spec, `LeanUI.Spec.WidgetKitSpec, `LeanUI.Spec.SelectionSpec, `LeanUI.Spec.MutantSuiteV2]
+  roots := #[`LeanUI.Spec.LayoutSpec, `LeanUI.Spec.DamageSpec, `LeanUI.Spec.SceneDamageSpec, `LeanUI.Spec.FocusSpec, `LeanUI.Spec.AtlasSpec, `LeanUI.Spec.SwapchainSpec, `LeanUI.Spec.MutantSuite, `LeanUI.Spec.EngineV2Spec, `LeanUI.Spec.WidgetKitSpec, `LeanUI.Spec.SelectionSpec, `LeanUI.Spec.MutantSuiteV2, `LeanUI.Spec.PointerInputSpec]
   leanOptions := #[⟨`warningAsError, true⟩]
   precompileModules := false
 

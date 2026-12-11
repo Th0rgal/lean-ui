@@ -11,10 +11,10 @@ static guint wpe_button(uint32_t b) {
     }
 }
 
-/* Last pointer position (logical px), clickpad wobble state, and held button modifier bits. */
-static double pointer_x, pointer_y, press_x, press_y, raw_press_x, raw_press_y, last_click_x, last_click_y;
+/* Last pointer position (WPE logical px), clickpad wobble state, and held button modifier bits. */
+static double pointer_x, pointer_y, press_x, press_y, last_click_x, last_click_y;
 static guint32 last_click_ms, last_click_btn;
-static int press_active, press_dragging, press_snapped;
+static int press_active, press_dragging;
 static WPEModifiers pointer_buttons;
 
 void orb_input_release_secondary(void) {
@@ -262,6 +262,23 @@ static void flush_scroll(void) {
                                                    NULL, NULL, NULL, on_scroll_done, NULL);
 }
 
+static double current_page_zoom(void) {
+    double ws = orb_host.wpe_scale > 0.0 ? orb_host.wpe_scale : 1.0;
+    double sc = orb_host.scale > 0.0 ? orb_host.scale : 1.0;
+    double uz = orb_host.user_zoom > 0.0 ? orb_host.user_zoom : 1.0;
+    return (sc / ws) * uz;
+}
+
+void orb_input_reset_resize(void) {
+    /* A window resize or display-scale change invalidates prior click coordinates: a click after
+     * resize must never combine with a pre-resize click or wobble-snap to stale coordinates. */
+    stop_kinetic();
+    last_click_ms = 0;
+    last_click_btn = 0;
+    press_active = 0;
+    press_dragging = 0;
+}
+
 void orb_view_input(uint32_t kind, int32_t a, int32_t b, uint32_t c, uint32_t mods, const char *text, size_t len) {
     WPEView *v = orb_host.view;
     guint32 t = (guint32)(g_get_monotonic_time() / 1000);
@@ -272,27 +289,9 @@ void orb_view_input(uint32_t kind, int32_t a, int32_t b, uint32_t c, uint32_t mo
     switch (kind) {
     case ORB_WV_IN_MOVE: {
         if (press_active && !press_dragging) {
-            double zoom = orb_host.scale > 0.0 ? (orb_host.scale / ws) : 1.0;
-            double ref_x = press_snapped ? raw_press_x : press_x;
-            double ref_y = press_snapped ? raw_press_y : press_y;
-            if (hypot(x - ref_x, y - ref_y) <= 2.5 * zoom) return;
+            double page_zoom = current_page_zoom();
+            if (hypot(x - press_x, y - press_y) <= 2.5 * page_zoom) return;
             press_dragging = 1;
-            if (press_snapped) {
-                /* User moved between click 1 and press 2 and is now dragging: re-anchor character
-                 * selection at the actual press point instead of keeping the snapped multi-click anchor. */
-                WPEModifiers rel_mods = m | (pointer_buttons & ~WPE_MODIFIER_POINTER_BUTTON1);
-                WPEEvent *up = wpe_event_pointer_button_new(WPE_EVENT_POINTER_UP, v, WPE_INPUT_SOURCE_MOUSE, t,
-                                                            m | pointer_buttons, WPE_BUTTON_PRIMARY, press_x, press_y, 0);
-                wpe_view_event(v, up);
-                wpe_event_unref(up);
-                WPEEvent *dn = wpe_event_pointer_button_new(WPE_EVENT_POINTER_DOWN, v, WPE_INPUT_SOURCE_MOUSE, t,
-                                                            rel_mods, WPE_BUTTON_PRIMARY, raw_press_x, raw_press_y, 1);
-                wpe_view_event(v, dn);
-                wpe_event_unref(dn);
-                press_x = last_click_x = pointer_x = raw_press_x;
-                press_y = last_click_y = pointer_y = raw_press_y;
-                press_snapped = 0;
-            }
         }
         double dx = x - pointer_x, dy = y - pointer_y;
         if (scroll_coasting && hypot(dx, dy) > 0.5) stop_kinetic();
@@ -307,28 +306,25 @@ void orb_view_input(uint32_t kind, int32_t a, int32_t b, uint32_t c, uint32_t mo
                           : btn == WPE_BUTTON_MIDDLE ? WPE_MODIFIER_POINTER_BUTTON2
                           : btn == WPE_BUTTON_SECONDARY ? WPE_MODIFIER_POINTER_BUTTON3 : 0;
         WPEModifiers ev_mods = m | pointer_buttons;
-        double zoom = orb_host.scale > 0.0 ? (orb_host.scale / ws) : 1.0;
+        double page_zoom = current_page_zoom();
         stop_kinetic();
         if (down) {
-            double rx = x, ry = y;
-            int snapped = 0, multi = 0;
+            int multi = 0;
             pointer_buttons |= bbit;
+            /* Never relocate press coordinates onto the previous click (which displaces selection
+             * and turns subsequent drags into WebKit text drag-and-drop); keep exact cursor coords
+             * and only preserve multi-click press count within the clickpad drift window. */
             if (btn == last_click_btn && last_click_ms && (t - last_click_ms) <= 420 &&
-                fabs(x - last_click_x) <= 8.5 * zoom && fabs(y - last_click_y) <= 5.0 * zoom) {
+                fabs(x - last_click_x) <= 8.5 * page_zoom && fabs(y - last_click_y) <= 5.0 * page_zoom) {
                 multi = 1;
-                snapped = hypot(x - last_click_x, y - last_click_y) > 3.0 * zoom;
-                x = last_click_x;
-                y = last_click_y;
-            } else {
-                last_click_x = x;
-                last_click_y = y;
             }
+            last_click_x = x;
+            last_click_y = y;
             last_click_btn = btn;
             last_click_ms = t;
             if (btn == WPE_BUTTON_PRIMARY) {
-                raw_press_x = rx; raw_press_y = ry;
                 press_x = x; press_y = y;
-                press_active = 1; press_dragging = 0; press_snapped = snapped;
+                press_active = 1; press_dragging = 0;
             }
             guint wpe_cnt = wpe_view_compute_press_count(v, x, y, btn, t);
             count = multi ? (wpe_cnt > 1 ? wpe_cnt : 2) : 1;
@@ -336,7 +332,7 @@ void orb_view_input(uint32_t kind, int32_t a, int32_t b, uint32_t c, uint32_t mo
             pointer_buttons &= ~bbit;
             if (btn == WPE_BUTTON_PRIMARY) {
                 if (press_active && !press_dragging) { x = press_x; y = press_y; }
-                press_active = 0; press_dragging = 0; press_snapped = 0;
+                press_active = 0; press_dragging = 0;
             }
         }
         pointer_x = x, pointer_y = y;
@@ -494,7 +490,7 @@ void orb_view_input(uint32_t kind, int32_t a, int32_t b, uint32_t c, uint32_t mo
         WPEToplevel *top = wpe_view_get_toplevel(v);
         if (top) wpe_toplevel_state_changed(top, a ? WPE_TOPLEVEL_STATE_ACTIVE : WPE_TOPLEVEL_STATE_NONE);
         if (a) { orb_clipboard_sync(); wpe_view_focus_in(v); }
-        else { stop_kinetic(); pointer_buttons = 0; press_active = press_dragging = press_snapped = 0; wpe_view_focus_out(v); }
+        else { stop_kinetic(); pointer_buttons = 0; press_active = press_dragging = 0; wpe_view_focus_out(v); }
         if (orb_host.web)
             webkit_web_view_evaluate_javascript(orb_host.web,
                 a ? "document.documentElement&&(document.documentElement.dataset.windowFocused='true');window.dispatchEvent(new CustomEvent('orb:window-focus',{detail:true}))"
