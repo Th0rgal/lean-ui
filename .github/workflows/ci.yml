@@ -75,7 +75,7 @@ jobs:
     name: Tier-0 LeanUI + selftest
     needs: changes
     if: needs.changes.outputs.code_changed == 'true'
-    runs-on: ${{ vars.LEAN_UI_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/lean-ui' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && github.event_name == 'push' || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-4vcpu-ubuntu-2604' || 'ubuntu-latest' }}
+    runs-on: ${{ vars.LEAN_UI_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/lean-ui' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && github.event_name == 'push' || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-auto-max4c-max8g-ubuntu-2604' || 'ubuntu-latest' }}
     timeout-minutes: 15
     env:
       TURBO_LEAN_COMMIT: 9842c3dfbb928cc4b5343d94ea490bbf1bf558a3
@@ -500,7 +500,7 @@ jobs:
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
       (github.event_name == 'pull_request' && needs.changes.outputs.sweep == 'true')
-    runs-on: ${{ vars.LEAN_UI_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/lean-ui' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && github.event_name == 'push' || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-4vcpu-ubuntu-2604' || 'ubuntu-latest' }}
+    runs-on: ${{ vars.LEAN_UI_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/lean-ui' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && github.event_name == 'push' || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-auto-max4c-max8g-ubuntu-2604' || 'ubuntu-latest' }}
     timeout-minutes: 30
     env:
       TURBO_LEAN_COMMIT: 9842c3dfbb928cc4b5343d94ea490bbf1bf558a3
