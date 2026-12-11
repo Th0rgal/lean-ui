@@ -133,9 +133,17 @@ def applyScrollDelta (sp : ScrollPhysics) (dySub : Int) (nowMs : Nat) (isTouchpa
   let rawNext : Int := (sp.offsetPx : Int) + wholePx
   let clamped : Nat := (max 0 (min rawNext (sp.limitPx : Int))).toNat
   let dtMs : Nat := if sp.lastEventMs > 0 && nowMs > sp.lastEventMs then min 64 (nowMs - sp.lastEventMs) else 16
-  let instVel : Float := Float.ofInt wholePx / Float.ofNat (max 1 dtMs)
+  let instVel : Float := Float.ofInt scaledSub / (64.0 * Float.ofNat (max 2 dtMs))
+  let isLiftDip : Bool :=
+    isTouchpad && Float.abs sp.velPxPerMs ≥ 0.06 &&
+    Float.abs instVel < Float.abs sp.velPxPerMs * 0.35 &&
+    sp.velPxPerMs * instVel ≥ 0.0 && dtMs ≤ 45
   let blendedVel : Float :=
-    if isTouchpad then sp.velPxPerMs * 0.45 + instVel * 0.55 else 0.0
+    if !isTouchpad then 0.0
+    else if isLiftDip then sp.velPxPerMs * 0.85
+    else if sp.lastEventMs > 0 && nowMs - sp.lastEventMs ≤ 120 then
+      sp.velPxPerMs * 0.45 + instVel * 0.55
+    else instVel
   { sp with
     offsetPx := clamped
     remSub := nextRem
@@ -146,24 +154,29 @@ def applyScrollDelta (sp : ScrollPhysics) (dySub : Int) (nowMs : Nat) (isTouchpa
 
 /-- Handle `Event.scrollStop`: launch kinetic coasting on touchpad lift, or brake immediately on hold. -/
 def onScrollStop (sp : ScrollPhysics) (launchInertia : Bool) (nowMs : Nat) : ScrollPhysics :=
-  if launchInertia && Float.abs sp.velPxPerMs ≥ 0.08 then
-    { sp with coasting := true, lastEventMs := nowMs }
+  let gapMs := if sp.lastEventMs > 0 && nowMs > sp.lastEventMs then nowMs - sp.lastEventMs else 0
+  let vel :=
+    if gapMs > 115 then 0.0
+    else if gapMs > 35 then sp.velPxPerMs * Float.exp (-(Float.ofNat (gapMs - 35)) / 80.0)
+    else sp.velPxPerMs
+  if launchInertia && Float.abs vel ≥ 0.025 then
+    { sp with coasting := true, velPxPerMs := vel, lastEventMs := nowMs }
   else
     { sp with coasting := false, velPxPerMs := 0.0, remSub := 0 }
 
-/-- Advance kinetic coasting at `nowMs` (`~60 Hz` exponential friction `0.92^(dt/16ms)`). -/
+/-- Advance kinetic coasting at `nowMs` (`~125 Hz` exponential friction `tau = 380 ms`). -/
 def stepCoast (sp : ScrollPhysics) (nowMs : Nat) : ScrollPhysics × Bool :=
   if !sp.coasting then (sp, false)
   else
-    let dt := if sp.lastEventMs > 0 && nowMs > sp.lastEventMs then min 50 (nowMs - sp.lastEventMs) else 16
-    let decay := Float.pow 0.92 (Float.ofNat dt / 16.0)
+    let dt := if sp.lastEventMs > 0 && nowMs > sp.lastEventMs then min 50 (nowMs - sp.lastEventMs) else 8
+    let decay := Float.exp (-(Float.ofNat dt) / 380.0)
     let nextVel := sp.velPxPerMs * decay
-    let stepSub : Int := (nextVel * Float.ofNat dt * 64.0).toInt64.toInt
+    let stepSub : Int := (sp.velPxPerMs * Float.ofNat dt * 64.0).toInt64.toInt
     let acc := sp.remSub + stepSub
     let wholePx := acc.tdiv 64
     let rawNext : Int := (sp.offsetPx : Int) + wholePx
     let clamped : Nat := (max 0 (min rawNext (sp.limitPx : Int))).toNat
-    if Float.abs nextVel < 0.02 || (wholePx != 0 && clamped == sp.offsetPx) then
+    if Float.abs nextVel < 0.012 || (wholePx != 0 && clamped == sp.offsetPx) then
       ({ sp with offsetPx := clamped, coasting := false, velPxPerMs := 0.0, remSub := 0, lastEventMs := nowMs },
        clamped != sp.offsetPx)
     else

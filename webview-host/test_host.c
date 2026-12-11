@@ -401,6 +401,24 @@ int main(int argc, char **argv) {
     check(chained_flick > single_flick * 7 / 5, "chained same-direction flicks stack kinetic momentum");
     free(r);
 
+    /* Gentle scroll + soft lift-off deceleration samples + 70 ms lift-off gap still glides subtly. */
+    input(h, ORB_WV_IN_SCROLL, 0, 0, wheel_stop);
+    r = lean_ui_wvh_eval(h, "window.scrollTo(0, 0); 'ok'", 2000, &ok, on_msg, NULL);
+    free(r);
+    const int gentle_deltas[5] = { 6 * 64, 6 * 64, 5 * 64, 48, 24 }; /* raw sum ~18 px */
+    for (int i = 0; i < 5; i++) {
+        input(h, ORB_WV_IN_SCROLL, 0, gentle_deltas[i], subpx_finger);
+        for (double end = now_s() + 0.016; now_s() < end;) lean_ui_wvh_pump(h, 4, on_msg, NULL), take_any(h);
+    }
+    for (double end = now_s() + 0.070; now_s() < end;) lean_ui_wvh_pump(h, 10, on_msg, NULL), take_any(h);
+    input(h, ORB_WV_IN_SCROLL, 0, 0, subpx_stop);
+    for (double end = now_s() + 0.65; now_s() < end;) lean_ui_wvh_pump(h, 20, on_msg, NULL), take_any(h);
+    r = lean_ui_wvh_eval(h, "String(Math.round(scrollY))", 2000, &ok, on_msg, NULL);
+    int gentle_y = r ? atoi(r) : 0;
+    printf("     relaxed-finger gentle scrollY (raw ~18px): %d\n", gentle_y);
+    check(gentle_y > 35, "relaxed-finger gentle scroll preserves subtle inertia past lift-off dip");
+    free(r);
+
     /* Opposite-direction scroll while coasting brakes momentum immediately (never stacks forward). */
     input(h, ORB_WV_IN_SCROLL, 0, 0, wheel_stop);
     r = lean_ui_wvh_eval(h, "window.scrollTo(0, 1000); 'ok'", 2000, &ok, on_msg, NULL);
