@@ -252,7 +252,8 @@ int main(int argc, char **argv) {
                             "addEventListener('wheel', () => window.__wheels++, {passive: true}); 'ok'", 5000, &ok, on_msg, NULL);
     free(r);
     input(h, ORB_WV_IN_MOVE, 80, 60, 0);
-    for (int i = 0; i < 3; i++) input(h, ORB_WV_IN_SCROLL, 0, 120, 0);
+    /* Discrete wheel ticks, not the legacy finger encoding that adds inertia. */
+    for (int i = 0; i < 3; i++) input(h, ORB_WV_IN_SCROLL, 0, 60 * 64, 1);
     for (double end = now_s() + 1; now_s() < end;) lean_ui_wvh_pump(h, 50, on_msg, NULL), take_any(h);
     r = lean_ui_wvh_eval(h, "scrollY + ',' + window.__wheels", 2000, &ok, on_msg, NULL);
     int sy = 0, wc = 0;
@@ -695,6 +696,40 @@ int main(int argc, char **argv) {
     printf("     1.6x post-resize click: '%s'\n", r ? r : "(null)");
     check(r && strcmp(r, "qb:1") == 0, "orb_view_resize clears click history so post-resize click is detail=1 at cursor");
     free(r);
+
+    /* At 1.6x, a stationary pointer must follow the visible account after scroll/reversal. */
+    r = lean_ui_wvh_eval(h,
+        "document.body.innerHTML='<div id=pane style=position:fixed;inset:0;overflow:auto></div>';"
+        "for(let i=0;i<30;i++)pane.innerHTML+='<div class=row style=height:40px>'+i+'</div>'; 'ok'",
+        2000, &ok, on_msg, NULL);
+    free(r);
+    input(h, ORB_WV_IN_MOVE, 64, 48, 0);
+    for (double end = now_s() + 0.25; now_s() < end;) lean_ui_wvh_pump(h, 15, on_msg, NULL), take_any(h);
+    for (int step = 0; step < 2; step++) {
+        input(h, ORB_WV_IN_SCROLL, 0, (step ? -120 : 120) * 64, 1);
+        for (double end = now_s() + 0.25; now_s() < end;) lean_ui_wvh_pump(h, 15, on_msg, NULL), take_any(h);
+        r = lean_ui_wvh_eval(h,
+            "[document.querySelector('.row:hover')?.textContent,document.elementFromPoint(40,30)?.textContent].join(',')",
+            2000, &ok, on_msg, NULL);
+        printf("     hover and hit: %s\n", r ? r : "(null)");
+        check(r && !strcmp(r, step ? "0,0" : "3,3"), "stationary hover matches the row under the pointer");
+        free(r);
+    }
+    r = lean_ui_wvh_eval(h,
+        "pane.innerHTML='<textarea id=edit style=width:180px;height:60px></textarea><div style=height:800px></div>';"
+        "edit.value='long '.repeat(500);edit.scrollTop=0;pane.scrollTop=0;'ok'", 2000, &ok, on_msg, NULL);
+    free(r);
+    for (int step = 0; step < 3; step++) {
+        input(h, ORB_WV_IN_SCROLL, 0, 50 * 64, 1);
+        for (double end = now_s() + 0.2; now_s() < end;) lean_ui_wvh_pump(h, 15, on_msg, NULL), take_any(h);
+        r = lean_ui_wvh_eval(h, step == 0 ? "[pane.scrollTop,edit.scrollTop].join(',')" : "String(pane.scrollTop)",
+                             2000, &ok, on_msg, NULL);
+        printf("     editor scroll check: %s\n", r ? r : "(null)");
+        check(r && !strcmp(r, step ? "0" : "0,50"), "editor scroll is applied once and never chains");
+        free(r);
+        r = lean_ui_wvh_eval(h, step ? "edit.value='short'" : "edit.scrollTop=1e6", 2000, &ok, on_msg, NULL);
+        free(r);
+    }
 
     inbox[0] = '\0';
     lean_ui_wvh_send(h, ORB_WV_LOAD_HTML, page, strlen(page), NULL, 0);
