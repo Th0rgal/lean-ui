@@ -161,8 +161,14 @@ theorem move_never_emits_synthetic_button (st : PointerState) (x y : Int) (wobbl
   split
   · split
     · intro ev hev; simp at hev
-    · intro ev hev; simp at hev; subst hev; trivial
-  · intro ev hev; simp at hev; subst hev; trivial
+    · intro ev hev
+      simp at hev
+      subst hev
+      trivial
+  · intro ev hev
+    simp at hev
+    subst hev
+    trivial
 
 /-- `onResize` always clears click history and active press state. -/
 theorem resize_clears_click_history (st : PointerState) :
