@@ -826,17 +826,14 @@ def lowerWidgetPair (scale120 : Nat) (focusState : FocusState) (theme : Theme)
           if alpha == 0 then [] else
           [Prim.quad thumbDev thumbCol (scaleSubPx scale120 (pxToSub 3)) 0 0]
       | _, _ => []
-    let allPrims :=
-      layerPushPrims ++
-        selfBoxPrims ++
-        clipPushPrims ++
-        (match payload with
-         | .iconMask _ _ _ (some _) => childPrims ++ selfPayloadPrims
-         | _ => selfPayloadPrims ++ childPrims) ++
-        scrollbarPrims ++
-        clipPopPrims ++
-        focusPrim ++
-        layerPopPrims
+    -- List append traverses its left operand. Build the short trailing
+    -- decorations first and reuse the payload list if no decoration follows.
+    let trailing := scrollbarPrims ++ (clipPopPrims ++ (focusPrim ++ layerPopPrims))
+    let body := match payload with
+      | .iconMask _ _ _ (some _) => childPrims ++ selfPayloadPrims
+      | _ => selfPayloadPrims ++ childPrims
+    let content := if trailing.isEmpty then body else body ++ trailing
+    let allPrims := layerPushPrims ++ (selfBoxPrims ++ (clipPushPrims ++ content))
     (allPrims,
      selfFocusOrder ++ childFocusOrder,
      selfHitSub ++ childHitsSub,
