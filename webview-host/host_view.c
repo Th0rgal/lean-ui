@@ -184,7 +184,12 @@ static void sync_window_focus_js(WebKitWebView *web) {
 static void on_load(WebKitWebView *web, WebKitLoadEvent ev, gpointer data) {
     (void)data;
     if (ev == WEBKIT_LOAD_STARTED || ev == WEBKIT_LOAD_COMMITTED) orb_view_apply_zoom();
-    if (ev == WEBKIT_LOAD_COMMITTED) sync_window_focus_js(web);
+    if (ev == WEBKIT_LOAD_COMMITTED) {
+        const char *uri = webkit_web_view_get_uri(web);
+        if (uri && *uri && strcmp(uri, "about:blank") != 0)
+            g_clear_pointer(&orb_host.inline_html, g_free);
+        sync_window_focus_js(web);
+    }
     send_u32(ORB_WV_LOAD_STATE, (uint32_t)ev);
     if (ev == WEBKIT_LOAD_FINISHED) {
         orb_view_apply_zoom();
@@ -200,7 +205,8 @@ static void on_crash(WebKitWebView *web, WebKitWebProcessTerminationReason reaso
     orb_ime_reset_crash();
     send_u32(ORB_WV_CRASHED, (uint32_t)reason);
     for (int i = 0; i < ORB_WV_MAX_HELD; i++) g_clear_object(&orb_host.held[i].buffer);
-    webkit_web_view_reload(web);
+    if (orb_host.inline_html) webkit_web_view_load_html(web, orb_host.inline_html, NULL);
+    else webkit_web_view_reload(web);
 }
 
 void orb_view_apply_zoom(void) {

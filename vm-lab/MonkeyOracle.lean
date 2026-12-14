@@ -205,12 +205,12 @@ def runMonkey (seed : UInt64) (steps : Nat) : IO UInt32 := do
           return 1
 
       else if domain == 2 then
-        -- Composer editing + periodic HarfBuzz WISIWIS hit-test bijection check
-        let (op, r2) := rng.nextNat 7
+        -- Composer editing + word-motion + CapsLock + selection-aware newline + HarfBuzz WISIWIS hit-test bijection
+        let (op, r2) := rng.nextNat 9
         rng := r2
         let textLen := composer.text.length
         if op == 0 then
-          let ( idx, r3 ) := rng.nextNat corpusSnippets.size
+          let (idx, r3) := rng.nextNat corpusSnippets.size
           rng := r3
           if textLen < 320 then
             composer := composer.insertTextReplacingSelection corpusSnippets[idx]!
@@ -232,7 +232,20 @@ def runMonkey (seed : UInt64) (steps : Nat) : IO UInt32 := do
         else if op == 4 then
           composer := composer.selectAll
         else if op == 5 then
-          composer := composer.applyImeBatch 0 0 "é" ""
+          composer := composer.applyImeBatchReplacingSelection 0 0 "é" ""
+        else if op == 6 then
+          composer := composer.insertNewline
+          if composer.hasSelection then
+            IO.eprintln s!"FAIL seed={seed} step={step}: insertNewline left active selection"
+            return 1
+        else if op == 7 then
+          -- Word motion / word deletion / CapsLock combinations
+          let syms : Array UInt32 := #[0xff51, 0xff53, 0xff08, 0xffff, 0x77, 0x7a, 0x79]
+          let modChoices : Array UInt32 := #[2, 3, 4, 5, 0x10, 0x12, 0x13]
+          let (si, r3) := rng.nextNat syms.size
+          let (mi, r4) := r3.nextNat modChoices.size
+          rng := r4
+          composer := (composer.editKey? syms[si]! modChoices[mi]!).getD composer
         else
           let syms : Array UInt32 := #[0xff51, 0xff53, 0xff50, 0xff57, 0xff08]
           let (si, r3) := rng.nextNat syms.size
@@ -246,6 +259,11 @@ def runMonkey (seed : UInt64) (steps : Nat) : IO UInt32 := do
           if anc > composer.text.length then
             IO.eprintln s!"FAIL seed={seed} step={step}: selectionAnchor {anc} > length {composer.text.length}"
             return 1
+        let (surText, curByte, ancByte) := composer.surroundingUtf8
+        if curByte > surText.utf8ByteSize || ancByte > surText.utf8ByteSize ||
+            ((curByte == ancByte) != !composer.hasSelection) then
+          IO.eprintln s!"FAIL seed={seed} step={step}: surroundingUtf8 {(curByte, ancByte)} inconsistent with hasSelection={composer.hasSelection}"
+          return 1
         -- Every 250 steps, run full HarfBuzz shaping + clickAt round-trip WISIWIS check at random scale
         if step % 250 == 0 then
           let (si, r3) := rng.nextNat scales.size

@@ -82,11 +82,37 @@ def selectionRange? (buf : ComposerBuffer) : Option (Nat × Nat) :=
 @[inline] def hasSelection (buf : ComposerBuffer) : Bool :=
   buf.selectionRange?.isSome
 
+/-- Tail-recursive UTF-8 `String.Pos.Raw` stepper (100% kernel-reducible & compiles to a C `goto` loop). -/
+def advancePosByScalarsAux (s : String) (endBytes : Nat) (pos : String.Pos.Raw) : Nat → String.Pos.Raw
+  | 0 => pos
+  | k + 1 =>
+    if pos.byteIdx < endBytes then
+      advancePosByScalarsAux s endBytes (pos.next s) k
+    else pos
+
+/-- Advance a UTF-8 `String.Pos.Raw` by `count` Unicode scalars without allocating `List Char`. -/
+@[inline] def advancePosByScalars (s : String) (start : String.Pos.Raw) (count : Nat) : String.Pos.Raw :=
+  advancePosByScalarsAux s s.utf8ByteSize start count
+
+/-- UTF-8 byte position of Unicode scalar index `scalarIdx` (`0` heap allocations). -/
+@[inline] def bytePosOfScalar (s : String) (scalarIdx : Nat) : String.Pos.Raw :=
+  advancePosByScalarsAux s s.utf8ByteSize ⟨0⟩ scalarIdx
+
+/-- Splice `ins` over scalar range `[lo, hi)` in `s` in one UTF-8 pass (`0` `List Char` cells). -/
+def utf8SpliceScalars (s : String) (lo hi : Nat) (ins : String) : String :=
+  let endPos : String.Pos.Raw := ⟨s.utf8ByteSize⟩
+  let pLo := bytePosOfScalar s lo
+  let pHi := if hi ≤ lo then pLo else advancePosByScalars s pLo (hi - lo)
+  String.Pos.Raw.extract s ⟨0⟩ pLo ++ ins ++ String.Pos.Raw.extract s pHi endPos
+
 /-- Substring currently selected in `buf` (`""` when no non-empty selection is active). -/
 def selectedText (buf : ComposerBuffer) : String :=
   match buf.selectionRange? with
   | none => ""
-  | some (lo, hi) => String.ofList ((buf.text.toList.drop lo).take (hi - lo))
+  | some (lo, hi) =>
+    let pLo := bytePosOfScalar buf.text lo
+    let pHi := advancePosByScalars buf.text pLo (hi - lo)
+    String.Pos.Raw.extract buf.text pLo pHi
 
 /-- Clear any active selection without moving `cursorOffset`. -/
 @[inline] def clearSelection (buf : ComposerBuffer) : ComposerBuffer :=
@@ -106,9 +132,8 @@ def selectAll (buf : ComposerBuffer) : ComposerBuffer :=
 def displayText (buf : ComposerBuffer) : String :=
   if buf.imePreeditText.isEmpty then buf.text
   else
-    let chars := buf.text.toList
     let cur := clampCursor buf.text buf.cursorOffset
-    String.ofList (chars.take cur) ++ buf.imePreeditText ++ String.ofList (chars.drop cur)
+    utf8SpliceScalars buf.text cur cur buf.imePreeditText
 
 /-- Record the current `(text, cursorOffset)` onto `undoStack` (bounded by `maxUndoDepth`) and clear `redoStack`. -/
 def pushUndoSnapshot (buf : ComposerBuffer) : ComposerBuffer :=
@@ -179,7 +204,7 @@ def applyImeBatch (buf : ComposerBuffer) (delBefore delAfter : Nat)
       (coveredChars delAfter (chars.drop cur)) commitStr
   edited.setPreedit preeditStr
 
-/-- Undo the most recent edit, pushing the current state onto `redoStack`. -/
+/-- Undo the most recent edit, pushing the current state onto `redoStack` and clearing selection. -/
 def undo (buf : ComposerBuffer) : ComposerBuffer :=
   match buf.undoStack with
   | [] => buf
@@ -187,6 +212,7 @@ def undo (buf : ComposerBuffer) : ComposerBuffer :=
     let curSnap : ComposerSnapshot := { text := buf.text, cursorOffset := buf.cursorOffset }
     let nextRedo := (curSnap :: buf.redoStack).take (max 1 buf.maxUndoDepth)
     { buf with
+      selectionAnchor := none
       wheelTop := none
       preferredX := none
       text := prev.text
@@ -196,7 +222,7 @@ def undo (buf : ComposerBuffer) : ComposerBuffer :=
       imePreeditLen := 0
       imePreeditText := "" }
 
-/-- Redo the most recently undone edit, pushing the current state back onto `undoStack`. -/
+/-- Redo the most recently undone edit, pushing the current state back onto `undoStack` and clearing selection. -/
 def redo (buf : ComposerBuffer) : ComposerBuffer :=
   match buf.redoStack with
   | [] => buf
@@ -204,6 +230,7 @@ def redo (buf : ComposerBuffer) : ComposerBuffer :=
     let curSnap : ComposerSnapshot := { text := buf.text, cursorOffset := buf.cursorOffset }
     let nextUndo := (curSnap :: buf.undoStack).take (max 1 buf.maxUndoDepth)
     { buf with
+      selectionAnchor := none
       wheelTop := none
       preferredX := none
       text := next.text
@@ -216,12 +243,24 @@ def redo (buf : ComposerBuffer) : ComposerBuffer :=
 /-- Insert text, replacing the active selection as one undoable edit if a selection is active. -/
 def insertTextReplacingSelection (buf : ComposerBuffer) (inserted : String) : ComposerBuffer :=
   match buf.selectionRange? with
-  | none => (buf.insertText inserted).clearSelection
+  | none =>
+    if inserted.isEmpty then buf.clearSelection
+    else
+      let cur := clampCursor buf.text buf.cursorOffset
+      let nextCur := cur + inserted.length
+      { buf.pushUndoSnapshot with
+        text := utf8SpliceScalars buf.text cur cur inserted
+        selectionAnchor := none
+        wheelTop := none
+        preferredX := none
+        cursorOffset := nextCur
+        imePreeditOffset := nextCur
+        imePreeditLen := 0
+        imePreeditText := "" }
   | some (lo, hi) =>
-    let chars := buf.text.toList
     let nextCur := lo + inserted.length
     { buf.pushUndoSnapshot with
-      text := String.ofList (chars.take lo ++ inserted.toList ++ chars.drop hi)
+      text := utf8SpliceScalars buf.text lo hi inserted
       selectionAnchor := none
       wheelTop := none
       preferredX := none
@@ -234,9 +273,8 @@ def insertTextReplacingSelection (buf : ComposerBuffer) (inserted : String) : Co
 def deleteSelectionOrAround (buf : ComposerBuffer) (delBefore delAfter : Nat) : ComposerBuffer :=
   match buf.selectionRange? with
   | some (lo, hi) =>
-    let chars := buf.text.toList
     { buf.pushUndoSnapshot with
-      text := String.ofList (chars.take lo ++ chars.drop hi)
+      text := utf8SpliceScalars buf.text lo hi ""
       selectionAnchor := none
       wheelTop := none
       preferredX := none
@@ -244,7 +282,37 @@ def deleteSelectionOrAround (buf : ComposerBuffer) (delBefore delAfter : Nat) : 
       imePreeditOffset := lo
       imePreeditLen := 0
       imePreeditText := "" }
-  | none => buf.deleteAroundCursor delBefore delAfter
+  | none =>
+    let cur := clampCursor buf.text buf.cursorOffset
+    let lo := cur - delBefore
+    let hi := min buf.text.length (cur + delAfter)
+    if lo == hi then buf
+    else
+      { buf.pushUndoSnapshot with
+        text := utf8SpliceScalars buf.text lo hi ""
+        selectionAnchor := none
+        wheelTop := none
+        preferredX := none
+        cursorOffset := lo
+        imePreeditOffset := lo
+        imePreeditLen := 0
+        imePreeditText := "" }
+
+/-- Apply an atomic `zwp-text-input-v3` `done` batch, replacing any active selection first when
+    `delBefore == 0 && delAfter == 0` and commit/preedit text is non-empty (`Quorum Q5-5`). -/
+def applyImeBatchReplacingSelection (buf : ComposerBuffer) (delBefore delAfter : Nat)
+    (commitStr preeditStr : String) : ComposerBuffer :=
+  if delBefore == 0 && delAfter == 0 && buf.hasSelection then
+    if !commitStr.isEmpty then
+      (buf.insertTextReplacingSelection commitStr).setPreedit preeditStr
+    else if !preeditStr.isEmpty then
+      (buf.deleteSelectionOrAround 0 0).setPreedit preeditStr
+    else
+      buf
+  else if delBefore == 0 && delAfter == 0 then
+    (buf.insertTextReplacingSelection commitStr).setPreedit preeditStr
+  else
+    (buf.applyImeBatch delBefore delAfter commitStr preeditStr).clearSelection
 
 /-- Map a display-space scalar index (which includes spliced `imePreeditText`) back to a committed
     buffer scalar index without splitting an active IME composition (`Quorum Q3`). -/
@@ -291,10 +359,6 @@ def dragTo (buf : ComposerBuffer) (rows : List EditorRow) (relXSub relYSub : Int
       selectionAnchor := if anc == pos then some anc else some anc
       preferredX := none }
 
-/-- Word character predicate for double-click word selection. -/
-private def isWordChar (c : Char) : Bool :=
-  c.isAlphanum || c == '_' || c.toNat ≥ 0x80
-
 /-- Select the word (or contiguous whitespace/punctuation span) under `(relXSub, relYSub)`. -/
 def doubleClickAt (buf : ComposerBuffer) (rows : List EditorRow) (relXSub relYSub : Int) :
     ComposerBuffer := Id.run do
@@ -302,12 +366,12 @@ def doubleClickAt (buf : ComposerBuffer) (rows : List EditorRow) (relXSub relYSu
   let chars := buf.text.toList.toArray
   let n := chars.size
   let hit := min (n - 1) (buf.displayToCommittedScalar (hitTestEditorRows rows relXSub relYSub))
-  let cls := isWordChar chars[hit]!
+  let cls := LeanUI.isWordChar chars[hit]!
   let mut lo := hit
-  while lo > 0 && isWordChar chars[lo - 1]! == cls && chars[lo - 1]! != '\n' do
+  while lo > 0 && LeanUI.isWordChar chars[lo - 1]! == cls && chars[lo - 1]! != '\n' do
     lo := lo - 1
   let mut hi := hit + 1
-  while hi < n && isWordChar chars[hi]! == cls && chars[hi]! != '\n' do
+  while hi < n && LeanUI.isWordChar chars[hi]! == cls && chars[hi]! != '\n' do
     hi := hi + 1
   return {
     buf with
@@ -337,20 +401,26 @@ def tripleClickAt (buf : ComposerBuffer) (rows : List EditorRow) (relXSub relYSu
     imePreeditOffset := hi
     preferredX := none }
 
-/-- Edit an active text field using XKB navigation, Shift-selection, and editing keys. Leave IME
+/-- Edit an active text field using XKB navigation, `Ctrl/Alt` word motion & word deletion,
+    `Shift`-selection, and CapsLock-clean modifier masking (`maskKeyMods`). Leave IME
     preedit to the input method until it commits or cancels. -/
 def editKey? (buf : ComposerBuffer) (key mods : UInt32)
     (rows : List EditorRow := []) : Option ComposerBuffer := Id.run do
   if !buf.imePreeditText.isEmpty then return none
-  let shiftHeld := (mods &&& 1) != 0
-  let primaryHeld := ((mods &&& 2) != 0 || (mods &&& 8) != 0) && (mods &&& 4) == 0
+  let kmods := maskKeyMods mods
+  let shiftHeld := (kmods &&& 1) != 0
+  let ctrlHeld := (kmods &&& 2) != 0
+  let altHeld := (kmods &&& 4) != 0
+  let logoHeld := (kmods &&& 8) != 0
+  let primaryHeld := (ctrlHeld || logoHeld) && !altHeld
+  let wordMod := (ctrlHeld || altHeld) && !logoHeld
+  let plainNav := !ctrlHeld && !altHeld && !logoHeld
   let lower := if 0x41 ≤ key && key ≤ 0x5a then key + 0x20 else key
   if primaryHeld && !shiftHeld then
-    if lower == 0x7a then return some buf.undo.clearSelection
-    if lower == 0x79 then return some buf.redo.clearSelection
+    if lower == 0x7a then return some buf.undo
+    if lower == 0x79 then return some buf.redo
     if lower == 0x61 then return some buf.selectAll
-  if primaryHeld && shiftHeld && lower == 0x7a then return some buf.redo.clearSelection
-  if mods != 0 && mods != 1 then return none
+  if primaryHeld && shiftHeld && lower == 0x7a then return some buf.redo
   let cur := clampCursor buf.text buf.cursorOffset
   let len := buf.text.length
   let withMoved (pos : Nat) (keepGoal : Option SubPx := none) : ComposerBuffer :=
@@ -365,12 +435,39 @@ def editKey? (buf : ComposerBuffer) (key mods : UInt32)
       selectionAnchor := nextAnc
       preferredX := keepGoal
       wheelTop := none }
+  -- Readline / GTK `Ctrl+W` deletes previous word (or active selection).
+  if ctrlHeld && !altHeld && !logoHeld && !shiftHeld && lower == 0x77 then
+    if buf.hasSelection then return some (buf.deleteSelectionOrAround 0 0)
+    if cur == 0 then return some buf
+    let prev := prevWordPos buf.text.toList.toArray cur
+    return some (buf.deleteSelectionOrAround (cur - prev) 0)
   if key == 0xff08 then
-    if buf.hasSelection then return some (buf.deleteSelectionOrAround 0 0)
-    return some (if cur == 0 then buf else buf.deleteAroundCursor 1 0)
+    if wordMod && !shiftHeld then
+      if buf.hasSelection then return some (buf.deleteSelectionOrAround 0 0)
+      if cur == 0 then return some buf
+      let prev := prevWordPos buf.text.toList.toArray cur
+      return some (buf.deleteSelectionOrAround (cur - prev) 0)
+    if plainNav then
+      if buf.hasSelection then return some (buf.deleteSelectionOrAround 0 0)
+      return some (if cur == 0 then buf else buf.deleteSelectionOrAround 1 0)
+    return none
   if key == 0xffff then
-    if buf.hasSelection then return some (buf.deleteSelectionOrAround 0 0)
-    return some (if cur == len then buf else buf.deleteAroundCursor 0 1)
+    if wordMod && !shiftHeld then
+      if buf.hasSelection then return some (buf.deleteSelectionOrAround 0 0)
+      if cur == len then return some buf
+      let nxt := nextWordPos buf.text.toList.toArray cur
+      return some (buf.deleteSelectionOrAround 0 (nxt - cur))
+    if plainNav then
+      if buf.hasSelection then return some (buf.deleteSelectionOrAround 0 0)
+      return some (if cur == len then buf else buf.deleteSelectionOrAround 0 1)
+    return none
+  if wordMod && (key == 0xff51 || key == 0xff53) then
+    let chars := buf.text.toList.toArray
+    let pos := if key == 0xff51 then prevWordPos chars cur else nextWordPos chars cur
+    return some (withMoved pos)
+  if ctrlHeld && !altHeld && !logoHeld && (key == 0xff50 || key == 0xff57) then
+    return some (withMoved (if key == 0xff50 then 0 else len))
+  if !plainNav then return none
   if (key == 0xff52 || key == 0xff54) && !rows.isEmpty then
     if len == 0 then return some (buf.clearSelection)
     let i := editorRowIndex rows cur
@@ -409,33 +506,51 @@ def removeAttachment (buf : ComposerBuffer) (attId : Nat) : ComposerBuffer :=
 @[inline] def setDragHover (buf : ComposerBuffer) (hover : Bool) : ComposerBuffer :=
   { buf with dragHoverActive := hover }
 
-/-- UTF-8 byte length of the Unicode scalars before `cursorOffset`. -/
-private def cursorUtf8Bytes (buf : ComposerBuffer) : Nat :=
-  let cur := clampCursor buf.text buf.cursorOffset
-  (buf.text.toList.take cur).foldl (fun n c => n + c.utf8Size) 0
-
-/-- Surrounding text for `zwp_text_input_v3_set_surrounding_text`: the buffer text and the
-caret as a UTF-8 byte offset (cursor and anchor are the same; there is no selection). -/
+/-- Surrounding text for `zwp_text_input_v3_set_surrounding_text`: returns `(text, cursorByte, anchorByte)`
+    computed in one zero-allocation UTF-8 pass (`cursorByte ≠ anchorByte` iff a selection is active). -/
 def surroundingUtf8 (buf : ComposerBuffer) : String × Nat × Nat :=
-  let byte := cursorUtf8Bytes buf
-  (buf.text, byte, byte)
-
-/-- `(line, column)` of the caret. Both are 0-based Unicode-scalar offsets; a line ends at `'\n'`. -/
-def cursorLineCol (buf : ComposerBuffer) : Nat × Nat :=
   let cur := clampCursor buf.text buf.cursorOffset
-  let before := buf.text.toList.take cur
-  let line := before.count '\n'
-  let col := (before.reverse.takeWhile (· != '\n')).length
-  (line, col)
+  let anc := buf.selectionAnchor.map (clampCursor buf.text) |>.getD cur
+  let lo := min cur anc
+  let hi := max cur anc
+  let pLo := bytePosOfScalar buf.text lo
+  let pHi := if hi == lo then pLo else advancePosByScalars buf.text pLo (hi - lo)
+  let curByte := if cur ≤ anc then pLo.byteIdx else pHi.byteIdx
+  let ancByte := if cur ≤ anc then pHi.byteIdx else pLo.byteIdx
+  (buf.text, curByte, ancByte)
 
-/-- Number of lines in the buffer, counting a trailing newline as an extra empty line. -/
+private def cursorLineColAux (s : String) (endBytes : Nat) (pos : String.Pos.Raw)
+    (line col : Nat) : Nat → Nat × Nat
+  | 0 => (line, col)
+  | rem + 1 =>
+    if pos.byteIdx < endBytes then
+      if pos.get s == '\n' then
+        cursorLineColAux s endBytes (pos.next s) (line + 1) 0 rem
+      else
+        cursorLineColAux s endBytes (pos.next s) line (col + 1) rem
+    else (line, col)
+
+/-- `(line, column)` of the caret in one zero-allocation UTF-8 pass. Both are 0-based Unicode-scalar offsets. -/
+def cursorLineCol (buf : ComposerBuffer) : Nat × Nat :=
+  cursorLineColAux buf.text buf.text.utf8ByteSize ⟨0⟩ 0 0 buf.cursorOffset
+
+private def lineCountAux (s : String) (endBytes : Nat) (pos : String.Pos.Raw)
+    (acc : Nat) : Nat → Nat
+  | 0 => acc
+  | fuel + 1 =>
+    if pos.byteIdx < endBytes then
+      let nextAcc := if pos.get s == '\n' then acc + 1 else acc
+      lineCountAux s endBytes (pos.next s) nextAcc fuel
+    else acc
+
+/-- Number of lines in the buffer in one zero-allocation UTF-8 pass, counting a trailing newline as an extra empty line. -/
 def lineCount (buf : ComposerBuffer) : Nat :=
-  let n := buf.text.toList.count '\n'
-  if buf.text.isEmpty then 1 else n + 1
+  if buf.text.isEmpty then 1
+  else lineCountAux buf.text buf.text.utf8ByteSize ⟨0⟩ 1 buf.text.utf8ByteSize
 
-/-- Insert a newline at the caret as one undoable edit. -/
+/-- Insert a newline at the caret (replacing any active selection) as one undoable edit. -/
 def insertNewline (buf : ComposerBuffer) : ComposerBuffer :=
-  buf.insertText "\n"
+  buf.insertTextReplacingSelection "\n"
 
 end ComposerBuffer
 

@@ -21,6 +21,7 @@ typedef struct {
     double user_zoom;      /* User Ctrl+=/Ctrl+-/Ctrl+0 multiplier (default 1.0) */
     int dmabuf_ok;         /* LeanUI announced ORB_WV_CAP_DMABUF */
     int focused;           /* Latest ORB_WV_IN_FOCUS state, re-applied across page navigations */
+    char *inline_html;     /* Latest ORB_WV_LOAD_HTML document (NULL after ORB_WV_LOAD_URI) for crash reload */
 } OrbHost;
 
 extern OrbHost orb_host;

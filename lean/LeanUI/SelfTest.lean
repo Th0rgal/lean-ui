@@ -6,6 +6,9 @@ import LeanUI.Text
 import LeanUI.V2Defs
 import LeanUI.Vulkan
 import LeanUI.Runtime
+import LeanUI.Widgets.Composer
+import LeanUI.Kit.SidebarTree
+import LeanUI.Kit.CommandPalette
 /-!
 # LeanUI.SelfTest — headless `Prim.image` and DMA-BUF import self-test (`lean-ui-selftest`)
 
@@ -87,6 +90,54 @@ def runtimeLifecycleSelfTest : IO Unit := do
   unless caret == some ⟨240, 720, 600, 42⟩ do
     throw (IO.userError s!"native IME cursor rect mismatch: {reprStr caret}")
   IO.println "lean-ui self-test: focus-loss press reset, scale drag reset, and native IME cursor rect"
+
+def wordMotionAndSelectionSelfTest : IO Unit := do
+  -- 1. Word motion & word deletion (`Ctrl+Left`, `Ctrl+Shift+Left`, `Ctrl+Backspace`, `Ctrl+W`, `Ctrl+Delete`)
+  let b0 : Widgets.ComposerBuffer := { text := "alpha beta_2 -> gamma\ndelta", cursorOffset := 27 }
+  let some b1 := b0.editKey? 0xff51 2 -- Ctrl+Left -> start of "delta" (22)
+    | throw (IO.userError "Ctrl+Left failed")
+  unless b1.cursorOffset == 22 do throw (IO.userError s!"Ctrl+Left expected 22, got {b1.cursorOffset}")
+  let some b2 := b1.editKey? 0xff51 2 -- Ctrl+Left across '\n' -> 21
+    | throw (IO.userError "Ctrl+Left across newline failed")
+  unless b2.cursorOffset == 21 do throw (IO.userError s!"Ctrl+Left newline expected 21, got {b2.cursorOffset}")
+  let some b3 := b2.editKey? 0xff51 3 -- Ctrl+Shift+Left selects "gamma" (16..21)
+    | throw (IO.userError "Ctrl+Shift+Left failed")
+  unless b3.selectedText == "gamma" do
+    throw (IO.userError s!"Ctrl+Shift+Left selectedText mismatch: {reprStr b3.selectedText}")
+  -- 2. `surroundingUtf8` reports distinct `(cursorByte, anchorByte)` on active selection
+  let (_, curB, ancB) := b3.surroundingUtf8
+  unless curB == 16 && ancB == 21 do
+    throw (IO.userError s!"surroundingUtf8 selection bytes mismatch: {(curB, ancB)}")
+  -- 3. `insertNewline` replaces active selection cleanly and clears `selectionAnchor`
+  let b4 := b3.insertNewline
+  unless b4.text == "alpha beta_2 -> \n\ndelta" && !b4.hasSelection do
+    throw (IO.userError s!"insertNewline failed to replace selection: {reprStr b4.text}")
+  -- 4. CapsLock (`0x10`) never disables Backspace or arrow navigation
+  let some b5 := ({ text := "hello", cursorOffset := 5 } : Widgets.ComposerBuffer).editKey? 0xff08 0x10
+    | throw (IO.userError "CapsLock blocked Backspace")
+  unless b5.text == "hell" do throw (IO.userError s!"CapsLock Backspace got {reprStr b5.text}")
+  -- 5. `InlineRenameState` & `CommandPalette` `Ctrl+Backspace` delete one word (not entire text)
+  let ir0 := Kit.SidebarTree.InlineRenameState.start "id" "my-project-note.md"
+  let ir1 := { ir0 with selectAll := false, cursor := 18 }
+  match ir1.onKey 0xff08 2 with
+  | .editing ir2 =>
+    unless ir2.text == "my-project-note." && ir2.cursor == 16 do
+      throw (IO.userError s!"InlineRename Ctrl+Backspace wiped filename: {reprStr ir2.text}")
+  | _ => throw (IO.userError "InlineRename Ctrl+Backspace unexpected outcome")
+  let cp0 : Kit.CommandPalette.PaletteState := { isOpen := true, query := "open recent file" }
+  let (cp1, _, _) := cp0.onKey #[] 0xff08 2
+  unless cp1.query == "open recent " do
+    throw (IO.userError s!"CommandPalette Ctrl+Backspace wiped query: {reprStr cp1.query}")
+  -- 6. Quorum Q5-5 & Q5-6: IME commit replaces active selection; NBSP `U+00A0` acts as word boundary
+  let imeSel := ({ text := "a界z", cursorOffset := 2, selectionAnchor := some 1 } : Widgets.ComposerBuffer)
+  let imeRes := imeSel.applyImeBatchReplacingSelection 0 0 "é" ""
+  unless imeRes.text == "aéz" && !imeRes.hasSelection && imeRes.surroundingUtf8 == ("aéz", 3, 3) do
+    throw (IO.userError s!"applyImeBatchReplacingSelection failed: {reprStr imeRes.text}")
+  let some nbspRes := ({ text := "foo\u00A0bar", cursorOffset := 7 } : Widgets.ComposerBuffer).editKey? 0xff08 2
+    | throw (IO.userError "Ctrl+Backspace on NBSP failed")
+  unless nbspRes.text == "foo\u00A0" do
+    throw (IO.userError s!"NBSP merged words on Ctrl+Backspace: {reprStr nbspRes.text}")
+  IO.println "lean-ui self-test: word motion, CapsLock hygiene, selection-aware insertNewline & surroundingUtf8"
 
 /-- Compare every intermediate recency ordering and lookup to the existing list model.
 The short hash space also exercises collisions and replacing a value at an existing hash. -/
@@ -355,6 +406,7 @@ def main : IO UInt32 := do
     LeanUI.SelfTest.mixedScrollSelfTest
     LeanUI.SelfTest.hoverDamageSelfTest
     LeanUI.SelfTest.runtimeLifecycleSelfTest
+    LeanUI.SelfTest.wordMotionAndSelectionSelfTest
     LeanUI.SelfTest.indexedLruSelfTest
     LeanUI.jsonSelfTest
     LeanUI.WebView.selfTest

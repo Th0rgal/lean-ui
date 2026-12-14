@@ -108,8 +108,13 @@ def onScroll (st : PaletteState) (filteredCount : Nat) (dySub : Int) : PaletteSt
 Returns `(nextState, activatedItem?, consumed)`. -/
 def onKey (st : PaletteState) (filtered : Array PaletteItem) (sym mods : UInt32)
     (isRepeat : Bool := false) : PaletteState × Option PaletteItem × Bool := Id.run do
-  let shift := (mods &&& 1) != 0
-  let primary := ((mods &&& 2) != 0 || (mods &&& 8) != 0) && (mods &&& 4) == 0
+  let kmods := maskKeyMods mods
+  let shift := (kmods &&& 1) != 0
+  let ctrl := (kmods &&& 2) != 0
+  let alt := (kmods &&& 4) != 0
+  let logo := (kmods &&& 8) != 0
+  let primary := (ctrl || logo) && !alt
+  let wordMod := (ctrl || alt) && !logo
   let lower := if 0x41 ≤ sym && sym ≤ 0x5a then sym + 0x20 else sym
   -- Toggle on Cmd/Ctrl+K (`0x6b`) or Cmd/Ctrl+Shift+F (`0x66`)
   if (primary && !shift && lower == 0x6b) || (primary && shift && lower == 0x66) then
@@ -140,9 +145,15 @@ def onKey (st : PaletteState) (filtered : Array PaletteItem) (sym mods : UInt32)
   | _ => pure ()
   if primary && !shift && lower == 0x61 then -- Cmd/Ctrl+A
     return ({ st with selectedAll := !st.query.isEmpty }, none, true)
-  if sym == 0xff08 || (st.selectedAll && sym == 0xffff) || (primary && !shift && lower == 0x75) then
+  let isCtrlU := primary && !shift && lower == 0x75
+  let isCtrlW := ctrl && !alt && !logo && !shift && lower == 0x77
+  if sym == 0xff08 || (st.selectedAll && sym == 0xffff) || isCtrlU || isCtrlW then
     let nextQ :=
-      if primary || st.selectedAll then ""
+      if isCtrlU || st.selectedAll || (sym == 0xff08 && logo && !ctrl && !alt) then ""
+      else if isCtrlW || (sym == 0xff08 && wordMod) then
+        let cs := st.query.toList
+        let arr := cs.toArray
+        String.ofList (cs.take (prevWordPos arr arr.size))
       else String.ofList st.query.toList.dropLast
     return ({ st with query := nextQ, selectedIdx := 0, selectedAll := false }, none, true)
   return (st, none, true)

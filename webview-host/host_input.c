@@ -14,7 +14,7 @@ static guint wpe_button(uint32_t b) {
 /* Last pointer position (WPE logical px), clickpad wobble state, and held button modifier bits. */
 static double pointer_x, pointer_y, press_x, press_y, last_click_x, last_click_y;
 static guint32 press_ms, last_click_ms, last_click_btn, last_click_count;
-static int press_active, press_dragging;
+static int press_active, press_dragging, kinetic_brake_active;
 static WPEModifiers pointer_buttons, pointer_mods;
 static int pointer_known;
 
@@ -166,6 +166,7 @@ static void stack_momentum(gint64 now, double *vx, double *vy) {
 
 static void stop_kinetic(void) {
     if (kinetic_timer_id) { g_source_remove(kinetic_timer_id); kinetic_timer_id = 0; }
+    if (scroll_coasting) { scroll_dx = scroll_dy = 0.0; }
     kinetic_vx = kinetic_vy = 0.0;
     prev_kinetic_vx = prev_kinetic_vy = 0.0;
     prev_kinetic_us = 0;
@@ -321,6 +322,7 @@ void orb_input_reset_resize(void) {
     last_click_count = 0;
     press_active = 0;
     press_dragging = 0;
+    kinetic_brake_active = 0;
     refresh_hover();
 }
 
@@ -334,10 +336,24 @@ void orb_view_input(uint32_t kind, int32_t a, int32_t b, uint32_t c, uint32_t mo
     switch (kind) {
     case ORB_WV_IN_MOVE: {
         if (press_active && !press_dragging) {
-            /* Suppress only instantaneous (<= 55 ms), small (<= 2.3 dev px) clickpad tap wobble;
-             * never multiply by page_zoom or block deliberate 1-char narrow glyph drags (Bug L7). */
-            if ((t - press_ms) <= 55 && hypot(x - press_x, y - press_y) * ws <= 2.3) return;
+            /* Suppress instantaneous (<= 55 ms), small (<= 2.3 dev px) clickpad tap wobble; while a
+             * kinetic brake is captured, require real spatial displacement (> 2.3 dev px regardless of
+             * elapsed hold time) so a long stationary braking tap never turns into a phantom click (Q5-2). */
+            double dist_dev = hypot(x - press_x, y - press_y) * ws;
+            if (kinetic_brake_active ? (dist_dev <= 2.3) : ((t - press_ms) <= 55 && dist_dev <= 2.3)) return;
             press_dragging = 1;
+            if (kinetic_brake_active) {
+                /* Promote a captured kinetic-brake press into a real POINTER_DOWN once the user drags,
+                 * setting BUTTON1 only on promotion so interleaved buttons never see phantom BUTTON1 (Q5-1). */
+                kinetic_brake_active = 0;
+                pointer_buttons |= WPE_MODIFIER_POINTER_BUTTON1;
+                last_click_x = press_x; last_click_y = press_y;
+                last_click_btn = WPE_BUTTON_PRIMARY; last_click_ms = press_ms; last_click_count = 1;
+                WPEEvent *dn = wpe_event_pointer_button_new(WPE_EVENT_POINTER_DOWN, v,
+                    WPE_INPUT_SOURCE_MOUSE, press_ms, m | pointer_buttons, WPE_BUTTON_PRIMARY, press_x, press_y, 1);
+                wpe_view_event(v, dn);
+                wpe_event_unref(dn);
+            }
         }
         if (pointer_buttons) {
             double page_zoom = current_page_zoom();
@@ -357,7 +373,26 @@ void orb_view_input(uint32_t kind, int32_t a, int32_t b, uint32_t c, uint32_t mo
                           : btn == WPE_BUTTON_MIDDLE ? WPE_MODIFIER_POINTER_BUTTON2
                           : btn == WPE_BUTTON_SECONDARY ? WPE_MODIFIER_POINTER_BUTTON3 : 0;
         double page_zoom = current_page_zoom();
+        int was_fast_coasting = scroll_coasting && hypot(kinetic_vx, kinetic_vy) >= 0.20;
         stop_kinetic();
+        if (down && btn == WPE_BUTTON_PRIMARY && was_fast_coasting) {
+            /* Tap-to-brake (`touchpad.tap_to_click = true` @ >= 200 logical px/s): halt coasting
+             * immediately without setting BUTTON1 or clicking moving links; promotes on drag (Q5-1/W5-3). */
+            last_click_ms = 0; last_click_btn = 0; last_click_count = 0;
+            press_x = x; press_y = y; press_ms = t;
+            press_active = 1; press_dragging = 0;
+            kinetic_brake_active = 1;
+            pointer_x = x; pointer_y = y; pointer_mods = m; pointer_known = 1;
+            return;
+        }
+        if (!down && btn == WPE_BUTTON_PRIMARY && kinetic_brake_active) {
+            pointer_buttons &= ~bbit;
+            kinetic_brake_active = 0;
+            press_active = 0; press_dragging = 0;
+            pointer_x = x; pointer_y = y; pointer_mods = m; pointer_known = 1;
+            refresh_hover();
+            return;
+        }
         if (down) {
             pointer_buttons |= bbit;
             /* Track coherent spatial+temporal click count in host state: wpe_view_compute_press_count
@@ -544,7 +579,7 @@ void orb_view_input(uint32_t kind, int32_t a, int32_t b, uint32_t c, uint32_t mo
         WPEToplevel *top = wpe_view_get_toplevel(v);
         if (top) wpe_toplevel_state_changed(top, a ? WPE_TOPLEVEL_STATE_ACTIVE : WPE_TOPLEVEL_STATE_NONE);
         if (a) { orb_clipboard_sync(); wpe_view_focus_in(v); }
-        else { stop_kinetic(); pointer_known = 0; pointer_buttons = 0; last_click_count = 0; press_active = press_dragging = 0; wpe_view_focus_out(v); }
+        else { stop_kinetic(); pointer_known = 0; pointer_buttons = 0; last_click_count = 0; press_active = press_dragging = kinetic_brake_active = 0; wpe_view_focus_out(v); }
         if (orb_host.web)
             webkit_web_view_evaluate_javascript(orb_host.web,
                 a ? "document.documentElement&&(document.documentElement.dataset.windowFocused='true');window.dispatchEvent(new CustomEvent('orb:window-focus',{detail:true}))"

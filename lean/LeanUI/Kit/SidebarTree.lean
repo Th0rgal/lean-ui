@@ -185,8 +185,13 @@ inductive KeyOutcome where
   deriving Repr, BEq
 
 def onKey (ir : InlineRenameState) (sym mods : UInt32) : KeyOutcome :=
-  let shift := (mods &&& 1) != 0
-  let primary := ((mods &&& 2) != 0 || (mods &&& 8) != 0) && (mods &&& 4) == 0
+  let kmods := maskKeyMods mods
+  let shift := (kmods &&& 1) != 0
+  let ctrl := (kmods &&& 2) != 0
+  let alt := (kmods &&& 4) != 0
+  let logo := (kmods &&& 8) != 0
+  let primary := (ctrl || logo) && !alt
+  let wordMod := (ctrl || alt) && !logo
   let lower := if 0x41 ≤ sym && sym ≤ 0x5a then sym + 0x20 else sym
   if sym == 0xff1b then
     if !ir.preedit.isEmpty then .editing { ir with preedit := "" }
@@ -197,36 +202,51 @@ def onKey (ir : InlineRenameState) (sym mods : UInt32) : KeyOutcome :=
     else .commit ir.rowId trimmed
   else if primary && !shift && lower == 0x61 then
     .editing { ir with selectAll := !ir.text.isEmpty, cursor := ir.text.length }
-  else if sym == 0xff51 then -- Left
-    let cs := ir.text.toList
-    let nextCur := if ir.selectAll then 0 else (min ir.cursor cs.length) - min 1 (min ir.cursor cs.length)
+  else if primary && !shift && lower == 0x75 then -- Cmd/Ctrl+U clears entire line
+    .editing { ir with text := "", cursor := 0, selectAll := false }
+  else if sym == 0xff51 then -- Left (or Ctrl/Alt+Left word jump)
+    let cs := ir.text.toList.toArray
+    let cur := min ir.cursor cs.size
+    let nextCur :=
+      if ir.selectAll then 0
+      else if wordMod then prevWordPos cs cur
+      else cur - min 1 cur
     .editing { ir with cursor := nextCur, selectAll := false }
-  else if sym == 0xff53 then -- Right
-    let cs := ir.text.toList
-    let nextCur := if ir.selectAll then cs.length else min cs.length (ir.cursor + 1)
+  else if sym == 0xff53 then -- Right (or Ctrl/Alt+Right word jump)
+    let cs := ir.text.toList.toArray
+    let cur := min ir.cursor cs.size
+    let nextCur :=
+      if ir.selectAll then cs.size
+      else if wordMod then nextWordPos cs cur
+      else min cs.size (cur + 1)
     .editing { ir with cursor := nextCur, selectAll := false }
   else if sym == 0xff50 then -- Home
     .editing { ir with cursor := 0, selectAll := false }
   else if sym == 0xff57 then -- End
     .editing { ir with cursor := ir.text.length, selectAll := false }
-  else if sym == 0xff08 then -- Backspace
+  else if sym == 0xff08 || (ctrl && !alt && !logo && !shift && lower == 0x77) then -- Backspace / Ctrl+W
     if !ir.preedit.isEmpty then .editing { ir with preedit := "" }
-    else if ir.selectAll || primary then .editing { ir with text := "", cursor := 0, selectAll := false }
+    else if ir.selectAll || (logo && !ctrl && !alt) then
+      .editing { ir with text := "", cursor := 0, selectAll := false }
     else
       let cs := ir.text.toList
-      let cur := min ir.cursor cs.length
+      let arr := cs.toArray
+      let cur := min ir.cursor arr.size
       if cur == 0 then .editing ir
       else
-        let nextCs := cs.take (cur - 1) ++ cs.drop cur
-        .editing { ir with text := String.ofList nextCs, cursor := cur - 1, selectAll := false }
-  else if sym == 0xffff then -- Delete
+        let prev := if wordMod || lower == 0x77 then prevWordPos arr cur else cur - 1
+        let nextCs := cs.take prev ++ cs.drop cur
+        .editing { ir with text := String.ofList nextCs, cursor := prev, selectAll := false }
+  else if sym == 0xffff then -- Delete (or Ctrl/Alt+Delete word delete)
     if ir.selectAll then .editing { ir with text := "", cursor := 0, selectAll := false }
     else
       let cs := ir.text.toList
-      let cur := min ir.cursor cs.length
-      if cur ≥ cs.length then .editing ir
+      let arr := cs.toArray
+      let cur := min ir.cursor arr.size
+      if cur ≥ arr.size then .editing ir
       else
-        let nextCs := cs.take cur ++ cs.drop (cur + 1)
+        let nxt := if wordMod then nextWordPos arr cur else cur + 1
+        let nextCs := cs.take cur ++ cs.drop nxt
         .editing { ir with text := String.ofList nextCs, cursor := cur, selectAll := false }
   else
     .editing ir

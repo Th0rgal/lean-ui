@@ -276,4 +276,120 @@ def resolveImeCaretRect (externalOwner : EntityId) (textOwner : Option EntityId)
 @[inline] def retainOnFocus {α : Type} (focused : Bool) (cur : Option α) : Option α :=
   if focused then cur else none
 
+/-- Strip XKB lock bits (such as `XKB_MOD_NAME_CAPS` = bit 4 `0x10`) while preserving
+    `(Shift = 1 | Ctrl = 2 | Alt = 4 | Logo = 8)` so CapsLock never disables navigation or Backspace. -/
+@[inline] def maskKeyMods (mods : UInt32) : UInt32 :=
+  mods &&& 0xF
+
+/-- Horizontal whitespace predicate (`' '`, `'\t'`, NBSP `U+00A0`, Unicode spaces `U+2000..U+200A`,
+    NNBSP `U+202F`, MMSP `U+205F`, and CJK ideographic space `U+3000`), excluding `'\n'`. -/
+@[inline] def isHorizSpace (c : Char) : Bool :=
+  let n := c.toNat
+  c == ' ' || c == '\t' || n == 0x00A0 || (0x2000 ≤ n && n ≤ 0x200A) ||
+    n == 0x202F || n == 0x205F || n == 0x3000
+
+/-- Common non-ASCII Unicode punctuation (`«`, `»`, `·`, General Punctuation `U+2010..U+205E`,
+    and CJK Symbols & Punctuation `U+3001..U+301F`) excluded from word tokens. -/
+@[inline] def isUnicodePunct (c : Char) : Bool :=
+  let n := c.toNat
+  n == 0x00AB || n == 0x00BB || n == 0x00B7 ||
+    (0x2010 ≤ n && n ≤ 0x2027) || (0x2030 ≤ n && n ≤ 0x205E) ||
+    (0x3001 ≤ n && n ≤ 0x301F)
+
+/-- Word character predicate shared across `ComposerBuffer`, `InlineRenameState`, and `CommandPalette`. -/
+@[inline] def isWordChar (c : Char) : Bool :=
+  c.isAlphanum || c == '_' || (c.toNat ≥ 0x80 && !isHorizSpace c && !isUnicodePunct c)
+
+/-- Contiguous non-word, non-whitespace punctuation predicate (excluding `'\n'`). -/
+@[inline] def isWordPunct (c : Char) : Bool :=
+  !isWordChar c && !isHorizSpace c && c != '\n'
+
+/-- Step backward across `chars[0..n)` while `pred` holds. -/
+def stepBackWhile (chars : Array Char) (pred : Char → Bool) : Nat → Nat
+  | 0 => 0
+  | k + 1 =>
+    if h : k < chars.size then
+      if pred chars[k] then stepBackWhile chars pred k else k + 1
+    else
+      stepBackWhile chars pred k
+
+/-- Previous word boundary before `rawCur` (`Ctrl/Alt+Left`, `Ctrl/Alt+Backspace`, `Ctrl+W`).
+    Steps back over one `'\n'` when immediately after a line break; otherwise skips trailing
+    horizontal whitespace on the current line and consumes one contiguous word or punctuation run. -/
+def prevWordPos (chars : Array Char) (rawCur : Nat) : Nat :=
+  let cur := min rawCur chars.size
+  match cur with
+  | 0 => 0
+  | k + 1 =>
+    if h : k < chars.size then
+      let c := chars[k]
+      if c == '\n' then k
+      else
+        let i := stepBackWhile chars isHorizSpace (k + 1)
+        match i with
+        | 0 => 0
+        | j + 1 =>
+          if hj : j < chars.size then
+            let cj := chars[j]
+            if cj == '\n' then j + 1
+            else if isWordChar cj then stepBackWhile chars isWordChar (j + 1)
+            else stepBackWhile chars isWordPunct (j + 1)
+          else j + 1
+    else 0
+
+/-- Step forward across `chars[idx..size)` with explicit fuel `≤ chars.size - idx`. -/
+def stepFwdWhileAux (chars : Array Char) (pred : Char → Bool) (idx : Nat) : Nat → Nat
+  | 0 => min idx chars.size
+  | fuel + 1 =>
+    if h : idx < chars.size then
+      if pred chars[idx] then stepFwdWhileAux chars pred (idx + 1) fuel else idx
+    else chars.size
+
+@[inline] def stepFwdWhile (chars : Array Char) (pred : Char → Bool) (idx : Nat) : Nat :=
+  stepFwdWhileAux chars pred idx (chars.size - idx)
+
+/-- Next word boundary after `rawCur` (`Ctrl/Alt+Right`, `Ctrl/Alt+Delete`). -/
+def nextWordPos (chars : Array Char) (rawCur : Nat) : Nat :=
+  let n := chars.size
+  let cur := min rawCur n
+  if h : cur < n then
+    let c := chars[cur]
+    if c == '\n' then cur + 1
+    else
+      let i := stepFwdWhile chars isHorizSpace cur
+      if hi : i < n then
+        let ci := chars[i]
+        if ci == '\n' then i
+        else if isWordChar ci then stepFwdWhile chars isWordChar i
+        else stepFwdWhile chars isWordPunct i
+      else n
+  else n
+
+/-- Minimum kinetic coast speed (`0.20` logical px/ms = `200` milli-px/ms) at which a primary
+    clickpad tap acts as a scroll brake rather than clicking a moving link under the finger. -/
+def kineticBrakeThresholdMilliPxPerMs : Nat := 200
+
+/-- Decide whether a button-down during kinetic coasting captures a primary brake (`(true, false)`),
+    forwards `POINTER_DOWN` immediately (`(false, true)`), or preserves `priorCaptured` on non-primary
+    buttons (`(priorCaptured, true)` without leaking a phantom primary button bit). -/
+@[inline] def stepKineticButtonDown (priorCaptured coasting : Bool) (speedMilliPxPerMs : Nat)
+    (isPrimary : Bool) : Bool × Bool :=
+  if isPrimary then
+    if coasting && speedMilliPxPerMs ≥ kineticBrakeThresholdMilliPxPerMs then
+      (true, false)
+    else
+      (false, true)
+  else
+    (priorCaptured, true)
+
+/-- Promote a captured kinetic-brake press into a real `POINTER_DOWN` ONLY when spatial displacement
+    exceeds the `2.3` dev-px clickpad deadzone (never on elapsed time alone). -/
+@[inline] def stepKineticDragStart (brakeCaptured exceedsSpatialDeadzone : Bool) : Bool × Bool :=
+  if brakeCaptured && exceedsSpatialDeadzone then (false, true) else (brakeCaptured, false)
+
+/-- Resolve button-up after a potential kinetic brake: a non-dragged primary tap swallows `POINTER_UP`
+    (`(false, false)`), preventing accidental link activation on `touchpad.tap_to_click = true`. -/
+@[inline] def stepKineticButtonUp (brakeCaptured : Bool) (isPrimary : Bool) : Bool × Bool :=
+  if brakeCaptured && isPrimary then (false, false) else (brakeCaptured, true)
+
 end LeanUI

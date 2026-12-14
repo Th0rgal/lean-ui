@@ -3,11 +3,14 @@
  *   ORB_WEBVIEW_HOST=/path/orb-webview-host test-webview-host [out.ppm] */
 #define _GNU_SOURCE
 #include "lean_ui_webview_ipc.h"
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
@@ -161,6 +164,153 @@ static void test_crash_recovery(LeanUiWvHost *h) {
     input(h, ORB_WV_IN_MOVE, 60, 40, 0);
     check(wait_frame(h, 632, 320, 600, 300, fresh, 10), "W4-5: fresh input drives a new frame");
     check(wait_msg(h, "w4-move:0\n", 5), "W4-5: first motion after reload has no held buttons");
+}
+
+static void send_fast_flick(LeanUiWvHost *h) {
+    for (int i = 0; i < 4; i++) {
+        input(h, ORB_WV_IN_SCROLL, 0, 48 * 64, 1 | 2);
+        usleep(8000);
+        lean_ui_wvh_pump(h, 2, on_msg, NULL);
+        take_any(h);
+    }
+    input(h, ORB_WV_IN_SCROLL, 0, 0, 1 | 2 | 4);
+    for (double end = now_s() + 0.02; now_s() < end;) lean_ui_wvh_pump(h, 5, on_msg, NULL), take_any(h);
+}
+
+static int start_loopback_http(uint16_t *out_port) {
+    int srv = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (srv < 0) return -1;
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t alen = sizeof addr;
+    if (bind(srv, (struct sockaddr *)&addr, sizeof addr) || listen(srv, 4) ||
+        getsockname(srv, (struct sockaddr *)&addr, &alen)) {
+        close(srv);
+        return -1;
+    }
+    *out_port = ntohs(addr.sin_port);
+    return srv;
+}
+
+static void pump_loopback_http(int srv) {
+    static const char body[] =
+        "<!doctype html><script>window.webkit.messageHandlers.orbNative.postMessage('w5-nav-b')</script>";
+    char req[512], resp[256];
+    int cfd;
+    while (srv >= 0 && (cfd = accept4(srv, NULL, NULL, SOCK_CLOEXEC)) >= 0) {
+        ssize_t r = recv(cfd, req, sizeof req, 0);
+        (void)r;
+        int n = snprintf(resp, sizeof resp,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+            sizeof body - 1, body);
+        ssize_t w = send(cfd, resp, (size_t)n, MSG_NOSIGNAL);
+        (void)w;
+        close(cfd);
+    }
+}
+
+static int wait_http_msg(LeanUiWvHost *h, int srv, const char *needle, double timeout) {
+    for (double end = now_s() + timeout; now_s() < end;) {
+        pump_loopback_http(srv);
+        if (strstr(inbox, needle)) return 1;
+        if (lean_ui_wvh_pump(h, 15, on_msg, NULL) < 0) return 0;
+        take_any(h);
+    }
+    pump_loopback_http(srv);
+    return strstr(inbox, needle) != NULL;
+}
+
+static void test_kinetic_brake_and_inline_html_crash(LeanUiWvHost *h) {
+    static const char html[] =
+        "<!doctype html><body style='margin:0;height:9000px;background:rgb(40,120,200)'>"
+        "<a id=lnk href='#' style='position:fixed;inset:0;display:block'>link</a>"
+        "<script>const post=m=>window.webkit.messageHandlers.orbNative.postMessage(m);"
+        "document.getElementById('lnk').addEventListener('click',e=>{e.preventDefault();post('w5-click:'+e.detail)});"
+        "document.addEventListener('mousedown',e=>post('w5-down:b'+e.button+':d'+e.detail));"
+        "post('w5-html-ready')</script></body>";
+    const uint8_t blue[3] = {40, 120, 200};
+    int ok = 0;
+    inbox[0] = '\0';
+    lean_ui_wvh_send(h, ORB_WV_LOAD_HTML, html, strlen(html), NULL, 0);
+    check(wait_msg(h, "w5-html-ready\n", 10) && wait_msg(h, "{\"command\":\"__leanui_loaded\"}", 10),
+          "W5-3b: inline ORB_WV_LOAD_HTML fixture loaded");
+    inbox[0] = '\0';
+    int killed = kill_web_process(h->pid);
+    check(killed, "W5-3b: SIGKILL WPEWebProcess on inline HTML view");
+    if (killed) {
+        check(wait_msg(h, "{\"command\":\"__leanui_loaded\"}", 30) && wait_msg(h, "w5-html-ready\n", 10),
+              "W5-3b: inline ORB_WV_LOAD_HTML automatically reloads after crash");
+        check(wait_frame(h, 632, 320, 200, 150, blue, 10),
+              "W5-3b: reloaded inline HTML renders fresh frame");
+    }
+
+    /* W5-3a: Clickpad tap during fast kinetic coasting brakes scroll without clicking links. */
+    input(h, ORB_WV_IN_MOVE, 120, 120, 0);
+    send_fast_flick(h);
+    inbox[0] = '\0';
+    input(h, ORB_WV_IN_BUTTON, 120, 120, 0x110 | 0x10000);
+    input(h, ORB_WV_IN_BUTTON, 120, 120, 0x110);
+    for (double end = now_s() + 0.06; now_s() < end;) lean_ui_wvh_pump(h, 10, on_msg, NULL), take_any(h);
+    check(!strstr(inbox, "w5-click:") && !strstr(inbox, "w5-down:b0:"),
+          "W5-3a: tap-to-brake during fast kinetic coast suppresses accidental link click");
+    char *y1 = lean_ui_wvh_eval(h, "String(Math.round(window.scrollY))", 2000, &ok, on_msg, NULL);
+    for (double end = now_s() + 0.06; now_s() < end;) lean_ui_wvh_pump(h, 10, on_msg, NULL), take_any(h);
+    char *y2 = lean_ui_wvh_eval(h, "String(Math.round(window.scrollY))", 2000, &ok, on_msg, NULL);
+    check(y1 && y2 && atoi(y1) > 0 && !strcmp(y1, y2), "W5-3a: tap-to-brake halts kinetic coasting immediately");
+    free(y1);
+    free(y2);
+
+    /* Stationary follow-up tap clicks immediately with detail=1 (never accidental detail=2). */
+    inbox[0] = '\0';
+    input(h, ORB_WV_IN_BUTTON, 120, 120, 0x110 | 0x10000);
+    input(h, ORB_WV_IN_BUTTON, 120, 120, 0x110);
+    check(wait_msg(h, "w5-click:1\n", 5),
+          "W5-3a: stationary tap after braking dispatches normal click with detail=1");
+
+    /* Q5-1 & Q5-2: Long-held (> 65 ms) stationary braking tap + interleaved middle button
+     * neither leaks phantom BUTTON1 nor promotes zero-displacement motion into a click. */
+    free(lean_ui_wvh_eval(h, "document.addEventListener('mousedown', e => { if (e.button === 1) post('w5-mid:' + e.buttons); }, {once:true})",
+        2000, &ok, on_msg, NULL));
+    send_fast_flick(h);
+    inbox[0] = '\0';
+    input(h, ORB_WV_IN_BUTTON, 120, 120, 0x110 | 0x10000);
+    usleep(68000);
+    input(h, ORB_WV_IN_MOVE, 120, 120, 0);
+    input(h, ORB_WV_IN_BUTTON, 120, 120, 0x112 | 0x10000);
+    input(h, ORB_WV_IN_BUTTON, 120, 120, 0x112);
+    input(h, ORB_WV_IN_BUTTON, 120, 120, 0x110);
+    for (double end = now_s() + 0.06; now_s() < end;) lean_ui_wvh_pump(h, 10, on_msg, NULL), take_any(h);
+    check(strstr(inbox, "w5-mid:4\n") != NULL && !strstr(inbox, "w5-click:") && !strstr(inbox, "w5-down:b0:"),
+          "Q5-1/Q5-2: >65ms zero-displacement brake neither leaks phantom BUTTON1 nor promotes to click");
+
+    /* Fast coast + press-and-drag promotes the braking press into a real POINTER_DOWN. */
+    send_fast_flick(h);
+    inbox[0] = '\0';
+    input(h, ORB_WV_IN_BUTTON, 120, 120, 0x110 | 0x10000);
+    input(h, ORB_WV_IN_MOVE, 160, 145, 0);
+    input(h, ORB_WV_IN_BUTTON, 160, 145, 0x110);
+    check(wait_msg(h, "w5-down:b0:d1\n", 5),
+          "W5-3a: press-and-drag during fast coast promotes brake into real POINTER_DOWN");
+
+    /* Q5-4: Navigating from ORB_WV_LOAD_HTML to an HTTP URI clears stale inline_html on crash reload. */
+    uint16_t nav_port = 0;
+    int srv = start_loopback_http(&nav_port);
+    check(srv >= 0 && nav_port > 0, "Q5-4: loopback HTTP server started");
+    if (srv >= 0) {
+        char nav_js[128];
+        snprintf(nav_js, sizeof nav_js, "window.location.href = 'http://127.0.0.1:%u/b'", (unsigned)nav_port);
+        inbox[0] = '\0';
+        free(lean_ui_wvh_eval(h, nav_js, 2000, &ok, on_msg, NULL));
+        check(wait_http_msg(h, srv, "w5-nav-b\n", 10) && wait_http_msg(h, srv, "{\"command\":\"__leanui_loaded\"}", 10),
+              "Q5-4: navigated from inline HTML to document B");
+        inbox[0] = '\0';
+        killed = kill_web_process(h->pid);
+        check(killed, "Q5-4: SIGKILL WPEWebProcess after in-page navigation from inline HTML");
+        if (killed) {
+            check(wait_http_msg(h, srv, "w5-nav-b\n", 30) && !strstr(inbox, "w5-html-ready"),
+                  "Q5-4: crash recovery reloads navigated document B instead of stale inline HTML A");
+        }
+        close(srv);
+    }
 }
 
 static const char *page =
@@ -959,6 +1109,7 @@ int main(int argc, char **argv) {
     check(wait_msg(h, "{\"command\":\"__leanui_loaded\"}", 10), "reloading the page emits __leanui_loaded again");
 
     test_crash_recovery(h);
+    test_kinetic_brake_and_inline_html_crash(h);
 
     if (argc > 1 && rgba) {
         FILE *f = fopen(argv[1], "wb");
