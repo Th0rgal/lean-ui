@@ -265,6 +265,7 @@ int main(int argc, char **argv) {
      * exact logical pixel (not scaled twice!) and left-button drag selects text. */
     r = lean_ui_wvh_eval(h,
         "window.scrollTo(0, 0); document.body.innerHTML = '<div id=\"t\" style=\"position:fixed;left:10px;top:40px;font:16px monospace;user-select:text\">HELLO_SELECTION</div>';"
+        "window.__buttons=[];for(const k of ['mousedown','mouseup'])addEventListener(k,e=>window.__buttons.push(e.buttons),{once:true});"
         "window.__md = ''; addEventListener('mousedown', e => window.__md = Math.round(e.clientX)+','+Math.round(e.clientY), {once:true}); 'ok'",
         5000, &ok, on_msg, NULL);
     free(r);
@@ -277,6 +278,10 @@ int main(int argc, char **argv) {
     for (double end = now_s() + 0.25; now_s() < end;) lean_ui_wvh_pump(h, 20, on_msg, NULL), take_any(h);
     r = lean_ui_wvh_eval(h, "window.__md + '|' + window.getSelection().toString()", 2000, &ok, on_msg, NULL);
     printf("     hidpi click+select: %s\n", r ? r : "(null)");
+    char *buttons = lean_ui_wvh_eval(h, "window.__buttons.join(',')", 2000, &ok, on_msg, NULL);
+    printf("     DOM mousedown,mouseup buttons: %s\n", buttons ? buttons : "(null)");
+    check(buttons && !strcmp(buttons, "1,0"), "DOM reports held buttons after each transition");
+    free(buttons);
     check(r && strstr(r, "12,48|") != NULL && strstr(r, "HELLO") != NULL,
           "scale 2 pointer coordinates match logical px and drag selects text");
     free(r);

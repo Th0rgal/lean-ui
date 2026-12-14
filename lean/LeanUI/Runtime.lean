@@ -525,7 +525,7 @@ def isImeEvent : Event → Bool
 /-- Apply one `pumpEvents` batch to `rt`, dropping trailing `.imeBatch`/`.preedit` events once
 focus ownership or logical IME context changes within the frame (or changed during `pollFrame`
 before `Wayland.syncTextFocus` cycled `disable`/`enable` and advanced `imeEnableSerial`). -/
-def applyEventBatch {σ : Type} (rt : RuntimeState σ) (evs : Array Event)
+def applyEventRuns {σ : Type} (rt : RuntimeState σ) (runs : Array Wayland.EventRun)
     (onEvent : RuntimeState σ → σ → Event → σ × Damage)
     (focusChange : σ → σ → Event → Option Nat := fun _ _ _ => none)
     (focusTraps : σ → List (List EntityId) := fun _ => [])
@@ -537,40 +537,59 @@ def applyEventBatch {σ : Type} (rt : RuntimeState σ) (evs : Array Event)
     (rt.lastImeOwner.isSome && rt.lastImeOwner != some externalTextOwner &&
       (rt.focus.owner != rt.lastImeOwner || imeSessionKey rt.app != rt.lastImeContext))
   let mut suppressActivatedSpaceText := false
-  for ev in evs do
-    if imeContextSwitched && isImeEvent ev then
-      continue
-    if suppressActivatedSpaceText then
-      suppressActivatedSpaceText := false
-      if ev matches .text " " then
+  for run in runs do
+    st := { st with wayland := { st.wayland with axisSource := run.source } }
+    for ev in run.events do
+      if imeContextSwitched && isImeEvent ev then
         continue
-    let before := st.app
-    let prevOwner := st.focus.owner
-    let prevCtx := imeSessionKey before
-    let dispatched := st.effectiveEvent ev
-    let spaceActivated : Bool :=
-      match ev, dispatched with
-      | .key 0x20 _ .pressed, .activate _ => true
-      | _, _ => false
-    st := st.stepEvent (onEvent st) ev
-    st := st.applyFocusTraps (focusTraps st.app)
-    if let some target := focusChange before st.app dispatched then
-      st := { st.requestFocus target st.viewportDeviceRect with pendingFocusTarget := some target }
-    if spaceActivated then
-      suppressActivatedSpaceText := true
-    let switched := st.focus.owner != prevOwner || imeSessionKey st.app != prevCtx
-    if switched then
-      imeContextSwitched := true
-      if st.lastImeOwner.isSome || prevOwner.any isTextInputEntity then
-        st := { st with imeCyclePending := true }
-      if prevOwner.any isTextInputEntity || st.focus.owner != prevOwner then
-        let (app', cleared) := clearPreedit st.app
-        if cleared then
-          st := { st with app := app', damage := Damage.add st.damage st.viewportDeviceRect }
-        else if prevOwner.any isTextInputEntity && st.focus.owner != prevOwner then
-          let (app'', dmg'') := onEvent st st.app (.preedit "" 0 0)
-          st := { st with app := app'', damage := dmg''.elim st.damage (Damage.add st.damage) }
-  return st
+      if suppressActivatedSpaceText then
+        suppressActivatedSpaceText := false
+        if ev matches .text " " then
+          continue
+      let before := st.app
+      let prevOwner := st.focus.owner
+      let prevCtx := imeSessionKey before
+      let dispatched := st.effectiveEvent ev
+      let spaceActivated : Bool :=
+        match ev, dispatched with
+        | .key 0x20 _ .pressed, .activate _ => true
+        | _, _ => false
+      st := st.stepEvent (onEvent st) ev
+      st := st.applyFocusTraps (focusTraps st.app)
+      if let some target := focusChange before st.app dispatched then
+        st := { st.requestFocus target st.viewportDeviceRect with pendingFocusTarget := some target }
+      if spaceActivated then
+        suppressActivatedSpaceText := true
+      let switched := st.focus.owner != prevOwner || imeSessionKey st.app != prevCtx
+      if switched then
+        imeContextSwitched := true
+        if st.lastImeOwner.isSome || prevOwner.any isTextInputEntity then
+          st := { st with imeCyclePending := true }
+        if prevOwner.any isTextInputEntity || st.focus.owner != prevOwner then
+          let (app', cleared) := clearPreedit st.app
+          if cleared then
+            st := { st with app := app', damage := Damage.add st.damage st.viewportDeviceRect }
+          else if prevOwner.any isTextInputEntity && st.focus.owner != prevOwner then
+            let (app'', dmg'') := onEvent st st.app (.preedit "" 0 0)
+            st := { st with app := app'', damage := dmg''.elim st.damage (Damage.add st.damage) }
+  return { st with wayland := { st.wayland with axisSource := rt.wayland.axisSource } }
+
+/-- Dispatch a flat batch from a single source without coalescing. -/
+def applyEventBatch {σ : Type} (rt : RuntimeState σ) (evs : Array Event)
+    (onEvent : RuntimeState σ → σ → Event → σ × Damage)
+    (focusChange : σ → σ → Event → Option Nat := fun _ _ _ => none)
+    (focusTraps : σ → List (List EntityId) := fun _ => [])
+    (imeSessionKey : σ → String := fun _ => "")
+    (clearPreedit : σ → σ × Bool := fun s => (s, false)) : RuntimeState σ :=
+  applyEventRuns rt #[⟨rt.wayland.axisSource, evs⟩] onEvent focusChange focusTraps imeSessionKey clearPreedit
+
+/-- Never merge across a source boundary, even for equal coordinates and signs. -/
+def coalesceEventRuns (runs : Array Wayland.EventRun) : Array Wayland.EventRun :=
+  runs.map fun run => { run with events := coalesceScrollEvents run.events }
+
+theorem coalesceEventRuns_sources (runs : Array Wayland.EventRun) :
+    (coalesceEventRuns runs).map (·.source) = runs.map (·.source) := by
+  simp [coalesceEventRuns, Array.map_map, Function.comp_def]
 
 /-- Execute one frame tick:
 1. Pump Wayland events (`Wayland.pumpEvents`) and reduce them through `stepEvent`.
@@ -585,9 +604,9 @@ def stepFrameWithRegions {σ : Type} (rt : RuntimeState σ)
     (imeSessionKey : σ → String := fun _ => "")
     (clearPreedit : σ → σ × Bool := fun s => (s, false)) :
     IO (RuntimeState σ) := do
-  let (wl1, evs) ← Wayland.pumpEvents rt.wayland
-  let evs := coalesceScrollEvents evs
-  let mut st := applyEventBatch { rt with wayland := wl1 } evs onEvent focusChange focusTraps imeSessionKey clearPreedit
+  let (wl1, runs) ← Wayland.pumpEventRuns rt.wayland
+  let mut st := applyEventRuns { rt with wayland := wl1 } (coalesceEventRuns runs)
+    onEvent focusChange focusTraps imeSessionKey clearPreedit
   if !needsRedraw st.damage then
     -- Quiescent: `cullSubtreeDamage` / empty damage means nothing to rasterize.
     return { st with quiescentSkips := st.quiescentSkips + 1, damage := none }
@@ -918,10 +937,13 @@ def runWindow {σ : Type} (rt0 : RuntimeState σ)
   while rt.running do
     if !rt.wayland.configured then
       Wayland.waitEvents rt.wayland
-      let (wl, evs) ← Wayland.pumpEvents rt.wayland
+      let (wl, runs) ← Wayland.pumpEventRuns rt.wayland
       rt := { rt with wayland := wl }
-      for ev in evs do
-        rt := rt.stepEvent (onEvent rt) ev
+      for run in runs do
+        rt := { rt with wayland := { rt.wayland with axisSource := run.source } }
+        for ev in run.events do
+          rt := rt.stepEvent (onEvent rt) ev
+      rt := { rt with wayland := { rt.wayland with axisSource := wl.axisSource } }
     else
       let before := rt.app
       let pollT0 ← IO.monoNanosNow
