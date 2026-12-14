@@ -920,6 +920,60 @@ int main(int argc, char **argv) {
     input(h, ORB_WV_IN_MOVE, fx0 + 10, iy0, 0);
     check(wait_msg(h, "after-resize:0\n", 2), "orb_view_resize clears held pointer_buttons so post-resize move has buttons=0");
 
+    /* 1.6x zoom scroll-up composited pixel paint + wheel-during-drag selection extension + focus-loss release:
+     * - Scrolling up from the bottom of a tall overflow-y:auto container at 1.6x must keep composited pixels lit
+     *   (catching WebKit 2.54's native Element.prototype.scrollBy 1.6x GraphicsLayer desync).
+     * - Scrolling while BUTTON1 is held must extend window.getSelection() across newly scrolled lines.
+     * - ORB_WV_IN_FOCUS(0) while BUTTON1 is held must emit WPE_EVENT_POINTER_UP so moving after refocus
+     *   never drags a phantom selection in WebKit::EventHandler. */
+    r = lean_ui_wvh_eval(h,
+        "document.body.style.cssText='margin:0;background:#000';"
+        "document.body.innerHTML='<div id=zsc style=\"position:fixed;inset:0;overflow-y:auto;contain:layout paint;"
+        "background:#000;color:#fff;font:16px/24px monospace;user-select:text;-webkit-user-select:text\"></div>';"
+        "zsc.innerHTML=Array.from({length:160},(_,i)=>'<div style=\"background:#fff;color:#000\">ROW_'+i+'_SELECTABLE</div>').join('');"
+        "zsc.scrollTop=zsc.scrollHeight;'ok'", 2000, &ok, on_msg, NULL);
+    free(r);
+    for (double end = now_s() + 0.15; now_s() < end;) lean_ui_wvh_pump(h, 15, on_msg, NULL), take_any(h);
+    input(h, ORB_WV_IN_MOVE, 80, 60, 0);
+    for (int i = 0; i < 8; i++) {
+        input(h, ORB_WV_IN_SCROLL, 0, -320 * 64, 1);
+        for (double end = now_s() + 0.04; now_s() < end;) lean_ui_wvh_pump(h, 10, on_msg, NULL), take_any(h);
+    }
+    for (double end = now_s() + 0.20; now_s() < end;) lean_ui_wvh_pump(h, 15, on_msg, NULL), take_any(h);
+    int lit_px = 0;
+    if (rgba && fw >= 200 && fh >= 160) {
+        for (uint32_t py = 20; py < 140; py += 4)
+            for (uint32_t px = 20; px < 180; px += 4) {
+                size_t off = ((size_t)py * fw + px) * 4;
+                if (rgba[off] > 180 && rgba[off + 1] > 180 && rgba[off + 2] > 180) lit_px++;
+            }
+    }
+    check(lit_px > 200, "1.6x upward wheel scroll keeps composited pixels painted (no scrollBy zoom blanking)");
+
+    r = lean_ui_wvh_eval(h, "zsc.scrollTop=0;window.getSelection().removeAllRanges();'ok'", 2000, &ok, on_msg, NULL);
+    free(r);
+    for (double end = now_s() + 0.10; now_s() < end;) lean_ui_wvh_pump(h, 15, on_msg, NULL), take_any(h);
+    input(h, ORB_WV_IN_MOVE, 32, 16, 0);
+    input(h, ORB_WV_IN_BUTTON, 32, 16, 0x110 | 0x10000);
+    input(h, ORB_WV_IN_MOVE, 64, 16, 0);
+    input(h, ORB_WV_IN_SCROLL, 0, 120 * 64, 1);
+    for (double end = now_s() + 0.20; now_s() < end;) lean_ui_wvh_pump(h, 15, on_msg, NULL), take_any(h);
+    r = lean_ui_wvh_eval(h, "window.getSelection().toString()", 2000, &ok, on_msg, NULL);
+    check(r && strstr(r, "ROW_0_") != NULL && strstr(r, "ROW_3_") != NULL,
+          "wheel scroll while BUTTON1 is held extends active WebKit selection across scrolled rows");
+    free(r);
+
+    /* Focus-out while BUTTON1 is still held must release WebKit's internal mouse press. */
+    input(h, ORB_WV_IN_FOCUS, 0, 0, 0);
+    input(h, ORB_WV_IN_FOCUS, 1, 0, 0);
+    r = lean_ui_wvh_eval(h, "window.getSelection().removeAllRanges();'ok'", 2000, &ok, on_msg, NULL);
+    free(r);
+    input(h, ORB_WV_IN_MOVE, 200, 120, 0);
+    for (double end = now_s() + 0.10; now_s() < end;) lean_ui_wvh_pump(h, 15, on_msg, NULL), take_any(h);
+    r = lean_ui_wvh_eval(h, "window.getSelection().toString()", 2000, &ok, on_msg, NULL);
+    check(r && strcmp(r, "") == 0, "focus loss releases held BUTTON1 in WebKit so post-refocus motion never phantom-selects");
+    free(r);
+
     inbox[0] = '\0';
     lean_ui_wvh_send(h, ORB_WV_LOAD_HTML, page, strlen(page), NULL, 0);
     check(wait_msg(h, "{\"command\":\"__leanui_loaded\"}", 10), "reloading the page emits __leanui_loaded again");
