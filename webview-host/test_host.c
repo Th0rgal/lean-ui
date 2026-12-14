@@ -956,6 +956,7 @@ int main(int argc, char **argv) {
     input(h, ORB_WV_IN_MOVE, 2, 16, 0);
     input(h, ORB_WV_IN_BUTTON, 2, 16, 0x110 | 0x10000);
     input(h, ORB_WV_IN_MOVE, 96, 16, 0);
+    for (double end = now_s() + 0.08; now_s() < end;) lean_ui_wvh_pump(h, 15, on_msg, NULL), take_any(h);
     input(h, ORB_WV_IN_SCROLL, 0, 120 * 64, 1);
     for (double end = now_s() + 0.20; now_s() < end;) lean_ui_wvh_pump(h, 15, on_msg, NULL), take_any(h);
     r = lean_ui_wvh_eval(h, "window.getSelection().toString()", 2000, &ok, on_msg, NULL);
