@@ -731,6 +731,40 @@ int main(int argc, char **argv) {
         free(r);
     }
 
+    /* #22: a contenteditable leaf can delegate overflow to a separate viewport.
+     * Executable contract: one wheel at the hit child; only the nearest viewport
+     * moves, clamped to its range. Cancellation and exhausted ranges never chain. */
+    r = lean_ui_wvh_eval(h,
+        "pane.innerHTML='<div class=cm-scroller id=viewport style=height:80px;overflow:auto>"
+        "<div contenteditable=true><div id=line style=height:480px;width:800px>text</div></div></div>"
+        "<div style=height:800px></div>';pane.scrollTop=0;window.hits=0;"
+        "line.addEventListener('wheel',()=>hits++);'ok'", 2000, &ok, on_msg, NULL);
+    free(r);
+    const struct { int dx, dy; const char *setup, *expected; } wheels[] = {
+        /* Expected: hit count, viewport x/y, outer pane y, editable y. */
+        {0, 50, "", "1,0,50,0,0"},
+        {0, -20, "", "2,0,30,0,0"},
+        {40, 0, "", "3,40,30,0,0"},
+        {0, 50, "line.addEventListener('wheel',e=>e.preventDefault(),{once:true,passive:false})", "4,40,30,0,0"},
+        {0, 50, "viewport.scrollLeft=0;line.style.width='auto';viewport.scrollTop=1e6", "5,0,400,0,0"},
+        {0, 50, "line.style.height='60px'", "6,0,0,0,0"},
+        {0, 50, "viewport.className='';line.style.height='480px';"
+                "line.parentElement.style.cssText='height:60px;overflow:auto'", "7,0,0,0,50"},
+    };
+    for (size_t i = 0; i < sizeof wheels / sizeof wheels[0]; i++) {
+        if (*wheels[i].setup) {
+            r = lean_ui_wvh_eval(h, wheels[i].setup, 2000, &ok, on_msg, NULL);
+            free(r);
+        }
+        input(h, ORB_WV_IN_SCROLL, wheels[i].dx * 64, wheels[i].dy * 64, 1);
+        for (double end = now_s() + 0.2; now_s() < end;) lean_ui_wvh_pump(h, 15, on_msg, NULL), take_any(h);
+        r = lean_ui_wvh_eval(h, "[hits,viewport.scrollLeft,viewport.scrollTop,pane.scrollTop,line.parentElement.scrollTop].join(',')",
+                             2000, &ok, on_msg, NULL);
+        printf("     editable wheel: %s (expected %s)\n", r ? r : "(null)", wheels[i].expected);
+        check(r && !strcmp(r, wheels[i].expected), "editable viewport owns wheel without chaining to pane");
+        free(r);
+    }
+
     inbox[0] = '\0';
     lean_ui_wvh_send(h, ORB_WV_LOAD_HTML, page, strlen(page), NULL, 0);
     check(wait_msg(h, "{\"command\":\"__leanui_loaded\"}", 10), "reloading the page emits __leanui_loaded again");
