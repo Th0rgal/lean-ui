@@ -750,6 +750,14 @@ int main(int argc, char **argv) {
         {0, 50, "line.style.height='60px'", "6,0,0,0,0"},
         {0, 50, "viewport.className='';line.style.height='480px';"
                 "line.parentElement.style.cssText='height:60px;overflow:auto'", "7,0,0,0,50"},
+        /* #24: an X-only wrapper must not intercept Y, even on a diagonal.
+         * Append wrapper X. Give the outer viewport spare X range to catch chaining. */
+        {0, 50, "line.parentElement.style.cssText='';line.style.width='800px';"
+                "viewport.style.width='160px';viewport.insertAdjacentHTML('afterbegin',"
+                "'<div id=strip style=width:240px;overflow-x:auto;overflow-y:hidden></div>');"
+                "strip.append(line.parentElement)", "8,0,50,0,0,0"},
+        {40, 30, "", "9,0,80,0,0,40"},
+        {40, 30, "strip.scrollLeft=1e6", "10,0,110,0,0,560"},
     };
     for (size_t i = 0; i < sizeof wheels / sizeof wheels[0]; i++) {
         if (*wheels[i].setup) {
@@ -758,7 +766,8 @@ int main(int argc, char **argv) {
         }
         input(h, ORB_WV_IN_SCROLL, wheels[i].dx * 64, wheels[i].dy * 64, 1);
         for (double end = now_s() + 0.2; now_s() < end;) lean_ui_wvh_pump(h, 15, on_msg, NULL), take_any(h);
-        r = lean_ui_wvh_eval(h, "[hits,viewport.scrollLeft,viewport.scrollTop,pane.scrollTop,line.parentElement.scrollTop].join(',')",
+        r = lean_ui_wvh_eval(h, "[hits,viewport.scrollLeft,viewport.scrollTop,pane.scrollTop,line.parentElement.scrollTop]"
+                             ".concat(window.strip?[strip.scrollLeft]:[]).join(',')",
                              2000, &ok, on_msg, NULL);
         printf("     editable wheel: %s (expected %s)\n", r ? r : "(null)", wheels[i].expected);
         check(r && !strcmp(r, wheels[i].expected), "editable viewport owns wheel without chaining to pane");
