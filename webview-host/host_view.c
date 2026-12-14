@@ -286,6 +286,19 @@ int orb_view_start(uint32_t width, uint32_t height, uint32_t scale120) {
     webkit_user_content_manager_register_script_message_handler(ucm, "orbNative", NULL);
     g_signal_connect(ucm, "script-message-received::leanuiNative", G_CALLBACK(on_message), NULL);
     webkit_user_content_manager_register_script_message_handler(ucm, "leanuiNative", NULL);
+    /* Under fractional pageZoomFactor (e.g. 1.6x at scale120 = 192), WebKit 2.54's native
+     * Element.prototype.scrollBy({behavior:'instant'}) shifts composited paint layers by zoom*delta
+     * while updating RenderBox::scrollTop by 1*delta, desyncing paint from hit-testing/selection. */
+    static const char zoom_scroll_guard_js[] =
+        "(()=>{const sb=Element.prototype.scrollBy;if(!sb||sb.__orbZoomSafe)return;"
+        "const p=function(a,b){if(typeof a==='number'){if(a)this.scrollLeft+=a;if(b)this.scrollTop+=b;return;}"
+        "if(a&&typeof a==='object'&&a.behavior!=='smooth'){if(a.left)this.scrollLeft+=a.left;if(a.top)this.scrollTop+=a.top;return;}"
+        "if(a!==undefined)sb.call(this,a);};p.__orbZoomSafe=true;Element.prototype.scrollBy=p;})();";
+    WebKitUserScript *zoom_guard = webkit_user_script_new(
+        zoom_scroll_guard_js, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
+        WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, NULL, NULL);
+    webkit_user_content_manager_add_script(ucm, zoom_guard);
+    webkit_user_script_unref(zoom_guard);
     const char *extra_init_js = getenv("LEANUI_WEBVIEW_INIT_JS");
     if (extra_init_js && *extra_init_js) {
         WebKitUserScript *extra = webkit_user_script_new(

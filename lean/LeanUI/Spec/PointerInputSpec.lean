@@ -349,4 +349,99 @@ theorem mutant_deadzone_collapses_narrow_glyph_selection :
     mEvs = [] ∧ uEvs = [.buttonUp 100 80] := by
   decide
 
+/-! ## Cross-Process Button Conservation & Drag-Scroll Selection Extension
+
+Models two cross-process `host_input.c` ↔ `WebKit::EventHandler` invariants:
+1. **Button-release conservation across focus loss & resize**: clearing `pointerButtons` in the host
+   without dispatching `WPE_EVENT_POINTER_UP` leaves WebKit's `EventHandler::m_mousePressed` true,
+   causing phantom text selection on the next pointer move. `releaseHeldButtonsV2` emits one
+   post-transition `buttonUp` per held button so host and WebKit button states always converge to `false`.
+2. **Drag-selection extension across scripted scroll (`refresh_pointer_after_scroll`)**: when
+   `__orbWpeScroll` finishes while `BUTTON1` (`256`) is held, re-dispatching `move` with `BUTTON1`
+   preserved extends WebKit's active DOM `Selection` across the newly scrolled lines and clears
+   multi-click chaining (`clickCount = 0`). -/
+
+/-- WebKit's observed primary-button (`256`) pressed state after consuming a trace of WPE events. -/
+def webkitPrimaryDownAfter (init : Bool) (evs : List DispatchedEventV2) : Bool :=
+  evs.foldl (fun down ev =>
+    match ev with
+    | .buttonDown _ _ _ mods => down || ((mods &&& 256) != 0)
+    | .buttonUp _ _ mods => (mods &&& 256) != 0
+    | .move _ _ _ => down) init
+
+/-- Emit `buttonUp` (with post-transition `evMods`, masking keyboard modifiers to `0x1f` as
+    `host_input.c:327` does) for any held primary/middle/secondary buttons. -/
+def releaseHeldButtonsV2 (st : PointerStateV2) (kbMods : UInt32) (px py : Int) :
+    PointerStateV2 × List DispatchedEventV2 :=
+  let km := kbMods &&& 0x1f
+  let stepBtn (acc : UInt32 × List DispatchedEventV2) (bit : UInt32) :
+      UInt32 × List DispatchedEventV2 :=
+    if (acc.1 &&& bit) != 0 then
+      let rem := acc.1 &&& (~~~bit)
+      (rem, acc.2 ++ [.buttonUp px py (km ||| rem)])
+    else
+      acc
+  let (rem1, ev1) := stepBtn (st.pointerButtons, []) 256
+  let (rem2, ev2) := stepBtn (rem1, ev1) 512
+  let (_, ev3) := stepBtn (rem2, ev2) 1024
+  ({ st with pointerButtons := 0, clickCount := 0 }, ev3)
+
+/-- Focus-out (`ORB_WV_IN_FOCUS(0)`) releases held buttons in WebKit before clearing pointer state. -/
+def onFocusOutV2 (st : PointerStateV2) (kbMods : UInt32) (px py : Int) :
+    PointerStateV2 × List DispatchedEventV2 :=
+  releaseHeldButtonsV2 st kbMods px py
+
+/-- Scripted scroll completion (`on_scroll_done` → `refresh_pointer_after_scroll`):
+    refreshes `:hover` when `pointerButtons == 0` and extends active primary drag selection
+    when `BUTTON1` (`256`) is held, while ignoring non-primary-only holds. -/
+def onScrollSettledV2 (st : PointerStateV2) (pointerKnown : Bool) (kbMods : UInt32) (px py : Int) :
+    PointerStateV2 × List DispatchedEventV2 :=
+  let km := kbMods &&& 0x1f
+  if !pointerKnown then
+    (st, [])
+  else if st.pointerButtons == 0 then
+    (st, [.move px py km])
+  else if (st.pointerButtons &&& 256) != 0 then
+    ({ st with clickCount := 0 }, [.move px py (km ||| st.pointerButtons)])
+  else
+    (st, [])
+
+/-- Focus loss after a primary press emits `buttonUp` and converges both host `pointerButtons`
+    and WebKit's observed primary-down state to unpressed (`false`). -/
+theorem focus_out_conserves_primary_release
+    (t : Nat) (x y dxTol dyTol : Int) :
+    let (sDown, eDown) := onPressV2 {} 1 t 0 x y dxTol dyTol
+    let (sOut, eOut) := onFocusOutV2 sDown 0 x y
+    sOut.pointerButtons = 0 ∧
+      eOut = [.buttonUp x y 0] ∧
+      webkitPrimaryDownAfter false (eDown ++ eOut) = false := by
+  unfold onPressV2 onFocusOutV2 releaseHeldButtonsV2 isMultiClickV2 buttonModBit webkitPrimaryDownAfter
+  simp
+
+/-- Pre-fix focus-loss mutant (`host_input.c:529` before fix): zeroes `pointerButtons` silently
+    without dispatching `WPE_EVENT_POINTER_UP`, leaving WebKit's primary-down state wedged `true`. -/
+def mutantSilentFocusOutV2 (st : PointerStateV2) : PointerStateV2 × List DispatchedEventV2 :=
+  ({ st with pointerButtons := 0, clickCount := 0 }, [])
+
+theorem mutant_silent_focus_clear_wedges_webkit_primary :
+    let (sDown, eDown) := onPressV2 {} 1 1000 0 240 160 13 8
+    let (sMut, eMut) := mutantSilentFocusOutV2 sDown
+    sMut.pointerButtons = 0 ∧
+      webkitPrimaryDownAfter false (eDown ++ eMut) = true := by
+  decide
+
+/-- Scripted scroll completion during a held primary press dispatches a drag `move` carrying
+    `WPE_MODIFIER_POINTER_BUTTON1` (`256`) and resets `clickCount` to `0`, whereas an unpressed
+    scroll completion dispatches a hover-only `move` (`0`). -/
+theorem scroll_settled_extends_primary_drag_and_preserves_hover
+    (t : Nat) (x y dxTol dyTol : Int) :
+    let (sDown, _) := onPressV2 {} 1 t 0 x y dxTol dyTol
+    let (sDrag, eDrag) := onScrollSettledV2 sDown true 0 x y
+    let (_, eHover) := onScrollSettledV2 {} true 0 x y
+    sDrag.clickCount = 0 ∧
+      eDrag = [.move x y 256] ∧
+      eHover = [.move x y 0] := by
+  unfold onPressV2 onScrollSettledV2 isMultiClickV2 buttonModBit
+  simp
+
 end LeanUI.Spec.PointerInputSpec

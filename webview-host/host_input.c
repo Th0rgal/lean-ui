@@ -18,28 +18,47 @@ static WPEModifiers pointer_buttons, pointer_mods;
 static int pointer_known;
 
 /* Scripted scrolling bypasses WebKit's native wheel hit test. Re-hit-test at
- * the current logical position, never a captured pre-scroll coordinate. */
-static void refresh_hover(void) {
-    if (!pointer_known || pointer_buttons || !orb_host.view) return;
+ * the current logical position: when no buttons are held this refreshes `:hover`;
+ * when primary button 1 is held, this extends WebKit's active drag selection
+ * across the newly scrolled content without requiring extra pointer motion. */
+static void refresh_pointer_after_scroll(void) {
+    if (!pointer_known || !orb_host.view) return;
+    if (pointer_buttons) {
+        if (!(pointer_buttons & WPE_MODIFIER_POINTER_BUTTON1)) return;
+        last_click_count = 0;
+    }
     WPEEvent *move = wpe_event_pointer_move_new(WPE_EVENT_POINTER_MOVE, orb_host.view,
         WPE_INPUT_SOURCE_MOUSE, (guint32)(g_get_monotonic_time() / 1000),
-        pointer_mods, pointer_x, pointer_y, 0, 0);
+        pointer_mods | pointer_buttons, pointer_x, pointer_y, 0, 0);
     wpe_view_event(orb_host.view, move);
     wpe_event_unref(move);
 }
 
-void orb_input_release_secondary(void) {
-    if (!(pointer_buttons & WPE_MODIFIER_POINTER_BUTTON3) || !orb_host.view) {
-        pointer_buttons &= ~WPE_MODIFIER_POINTER_BUTTON3;
-        return;
-    }
-    pointer_buttons &= ~WPE_MODIFIER_POINTER_BUTTON3;
+static void release_button_bit(WPEModifiers bit, guint btn, guint32 t) {
+    if (!(pointer_buttons & bit)) return;
+    pointer_buttons &= ~bit;
     WPEModifiers ev_mods = pointer_mods | pointer_buttons;
+    if (orb_host.view) {
+        WPEEvent *up = wpe_event_pointer_button_new(WPE_EVENT_POINTER_UP, orb_host.view,
+            WPE_INPUT_SOURCE_MOUSE, t, ev_mods, btn, pointer_x, pointer_y, 0);
+        wpe_view_event(orb_host.view, up);
+        wpe_event_unref(up);
+    }
+}
+
+/* Release any held pointer buttons in both host state and WebKit EventHandler so
+ * focus loss or resize mid-drag never wedges WebKit in phantom drag-selection mode. */
+static void release_held_buttons(void) {
     guint32 t = (guint32)(g_get_monotonic_time() / 1000);
-    WPEEvent *up = wpe_event_pointer_button_new(WPE_EVENT_POINTER_UP, orb_host.view, WPE_INPUT_SOURCE_MOUSE,
-                                                t, ev_mods, WPE_BUTTON_SECONDARY, pointer_x, pointer_y, 0);
-    wpe_view_event(orb_host.view, up);
-    wpe_event_unref(up);
+    release_button_bit(WPE_MODIFIER_POINTER_BUTTON1, WPE_BUTTON_PRIMARY, t);
+    release_button_bit(WPE_MODIFIER_POINTER_BUTTON2, WPE_BUTTON_MIDDLE, t);
+    release_button_bit(WPE_MODIFIER_POINTER_BUTTON3, WPE_BUTTON_SECONDARY, t);
+    pointer_buttons = 0;
+}
+
+void orb_input_release_secondary(void) {
+    release_button_bit(WPE_MODIFIER_POINTER_BUTTON3, WPE_BUTTON_SECONDARY,
+                       (guint32)(g_get_monotonic_time() / 1000));
 }
 
 /* Coalesce high-frequency touchpad scroll events so at most one JS scroll dispatch is in flight
@@ -209,7 +228,7 @@ static void on_scroll_done(GObject *src, GAsyncResult *res, gpointer data) {
     JSCValue *v = webkit_web_view_call_async_javascript_function_finish(WEBKIT_WEB_VIEW(src), res, NULL);
     g_clear_object(&v);
     scroll_inflight = 0;
-    refresh_hover();
+    refresh_pointer_after_scroll();
     if (scroll_dx != 0.0 || scroll_dy != 0.0) flush_scroll();
 }
 
@@ -245,13 +264,13 @@ static void flush_scroll(void) {
         "const apply=(n,sx,sy)=>{"
         "if(sx){if(c.tx!==n){c.tx=n;c.rx=0;}c.rx+=sx;"
         "const ix=c.rx>=0?Math.floor(c.rx):Math.ceil(c.rx);c.rx-=ix;"
-        "if(ix)n.scrollBy({left:ix,behavior:'instant'});"
+        "if(ix)n.scrollLeft+=ix;"
         "else if(sx>0&&n.scrollLeft+n.clientWidth>=n.scrollWidth-0.6&&n.scrollLeft+n.clientWidth<n.scrollWidth)"
         "n.scrollLeft=n.scrollWidth-n.clientWidth;"
         "else if(sx<0&&n.scrollLeft>0&&n.scrollLeft<0.6)n.scrollLeft=0;}"
         "if(sy){if(c.ty!==n){c.ty=n;c.ry=0;}c.ry+=sy;"
         "const iy=c.ry>=0?Math.floor(c.ry):Math.ceil(c.ry);c.ry-=iy;"
-        "if(iy)n.scrollBy({top:iy,behavior:'instant'});"
+        "if(iy)n.scrollTop+=iy;"
         "else if(sy>0&&n.scrollTop+n.clientHeight>=n.scrollHeight-0.6&&n.scrollTop+n.clientHeight<n.scrollHeight)"
         "n.scrollTop=n.scrollHeight-n.clientHeight;"
         "else if(sy<0&&n.scrollTop>0&&n.scrollTop<0.6)n.scrollTop=0;}};"
@@ -310,15 +329,15 @@ static double current_page_zoom(void) {
 }
 
 void orb_input_reset_resize(void) {
-    /* A window resize or display-scale change invalidates prior click coordinates and clears held
-     * button modifiers so mid-press resizes never leave BUTTON1 stuck (Quorum Q-C). */
+    /* A window resize or display-scale change invalidates prior click coordinates and releases any
+     * held buttons in WebKit so mid-press resizes never leave BUTTON1 stuck (Quorum Q-C). */
     stop_kinetic();
     scroll_dx = scroll_dy = 0;
-    pointer_buttons = 0;
+    release_held_buttons();
     last_click_ms = 0;
     last_click_btn = 0;
     last_click_count = 0;
-    refresh_hover();
+    refresh_pointer_after_scroll();
 }
 
 void orb_view_input(uint32_t kind, int32_t a, int32_t b, uint32_t c, uint32_t mods, const char *text, size_t len) {
@@ -526,7 +545,7 @@ void orb_view_input(uint32_t kind, int32_t a, int32_t b, uint32_t c, uint32_t mo
         WPEToplevel *top = wpe_view_get_toplevel(v);
         if (top) wpe_toplevel_state_changed(top, a ? WPE_TOPLEVEL_STATE_ACTIVE : WPE_TOPLEVEL_STATE_NONE);
         if (a) { orb_clipboard_sync(); wpe_view_focus_in(v); }
-        else { stop_kinetic(); pointer_known = 0; pointer_buttons = 0; last_click_count = 0; wpe_view_focus_out(v); }
+        else { stop_kinetic(); release_held_buttons(); pointer_known = 0; last_click_count = 0; wpe_view_focus_out(v); }
         if (orb_host.web)
             webkit_web_view_evaluate_javascript(orb_host.web,
                 a ? "document.documentElement&&(document.documentElement.dataset.windowFocused='true');window.dispatchEvent(new CustomEvent('orb:window-focus',{detail:true}))"
