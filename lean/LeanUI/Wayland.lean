@@ -1249,20 +1249,40 @@ def stepWireEvent (c : WaylandClient) (ev : WlWireEvent) (nowMs : Nat := 0) : IO
       st := { st with ime := {} }
   return (st, out)
 
-/-- Pump pending Wayland events (non-blocking) and translate them into `Array Event`. -/
-def pumpEvents (c : WaylandClient) : IO (WaylandClient × Array Event) := do
-  if c.headless || c.display == 0 then
-    return (c, #[])
-  let nowMs ← IO.monoMsNow
-  let raw ← FFI.wlPump c.display
-  let wireEvs := decodeWireEvents raw
+/-- A contiguous part of one pump with the same effective pointer axis source. -/
+structure EventRun where
+  source : UInt32
+  events : Array Event
+
+/-- Split only at source changes, keeping frame timestamps with their scroll. A trailing
+source announcement can change the final client without emitting any events. -/
+def translateEventRuns (c : WaylandClient) (wireEvs : Array WlWireEvent) (nowMs : Nat) :
+    IO (WaylandClient × Array EventRun) := do
   let mut st := c
+  let mut runs := #[]
+  let mut source := c.axisSource
   let mut events : Array Event := #[]
   for wev in wireEvs do
     let (st', evs) ← stepWireEvent st wev nowMs
     st := st'
+    if !evs.isEmpty && source != st.axisSource then
+      if !events.isEmpty then runs := runs.push (EventRun.mk source events)
+      source := st.axisSource
+      events := #[]
     events := events ++ evs
   let (stRep, repEvs) := stepKeyRepeat st nowMs
-  return (stRep, events ++ repEvs)
+  if !events.isEmpty then runs := runs.push ⟨source, events⟩
+  if !repEvs.isEmpty then runs := runs.push ⟨stRep.axisSource, repEvs⟩
+  return (stRep, runs)
+
+def pumpEventRuns (c : WaylandClient) : IO (WaylandClient × Array EventRun) := do
+  if c.headless || c.display == 0 then return (c, #[])
+  let nowMs ← IO.monoMsNow
+  translateEventRuns c (decodeWireEvents (← FFI.wlPump c.display)) nowMs
+
+/-- Flat compatibility API for callers that don't need per-scroll source information. -/
+def pumpEvents (c : WaylandClient) : IO (WaylandClient × Array Event) := do
+  let (st, runs) ← pumpEventRuns c
+  return (st, runs.flatMap (·.events))
 
 end LeanUI.Wayland

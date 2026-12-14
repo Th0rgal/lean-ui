@@ -5,6 +5,7 @@ import LeanUI.WebView
 import LeanUI.Text
 import LeanUI.V2Defs
 import LeanUI.Vulkan
+import LeanUI.Runtime
 /-!
 # LeanUI.SelfTest — headless `Prim.image` and DMA-BUF import self-test (`lean-ui-selftest`)
 
@@ -19,6 +20,23 @@ Exit code 0 = pass.
 namespace LeanUI.SelfTest
 
 open LeanUI
+
+/-- One pump, same coordinates and direction, late source announcements, and a final
+source-only update. Only the two consecutive finger frames should merge. -/
+def mixedScrollSelfTest : IO Unit := do
+  let ptr (opcode : UInt32) (args : Array Wayland.WlWireArg) : Wayland.WlWireEvent :=
+    { tag := Wayland.tagPointer, proxy := 0, opcode, args }
+  let frame (ms src : UInt32) (delta : Int) :=
+    #[ptr 4 #[.uint ms, .uint 0, .fixed delta], ptr 6 #[.uint src], ptr 5 #[]]
+  let wire := frame 10 0 4 ++ frame 11 1 8 ++ frame 12 1 12 ++ frame 13 0 16 ++ #[ptr 6 #[.uint 2]]
+  let (wl, runs) ← Wayland.translateEventRuns {} wire 14
+  let rt : Runtime.RuntimeState (Array (UInt32 × Int)) := { app := #[], wayland := wl }
+  let result := Runtime.applyEventRuns rt (Runtime.coalesceEventRuns runs) fun st seen ev =>
+    match ev with
+    | .scroll _ _ _ dy => (seen.push (st.wayland.axisSource, dy), none)
+    | _ => (seen, none)
+  unless result.app == #[(0, 1), (1, 5), (0, 4)] && result.wayland.axisSource == 2 do
+    throw <| IO.userError s!"mixed scroll: {result.app}, final source {result.wayland.axisSource}"
 
 /-- Compare every intermediate recency ordering and lookup to the existing list model.
 The short hash space also exercises collisions and replacing a value at an existing hash. -/
@@ -284,6 +302,7 @@ def main : IO UInt32 := do
     let other ← LeanUI.FFI.fdSameFile a b
     for fd in [a, b, a2] do LeanUI.FFI.fdClose fd
     unless same && !other do throw (IO.userError s!"fdSameFile: dup {same}, other buffer {other}")
+    LeanUI.SelfTest.mixedScrollSelfTest
     LeanUI.SelfTest.indexedLruSelfTest
     LeanUI.jsonSelfTest
     LeanUI.WebView.selfTest
