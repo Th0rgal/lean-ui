@@ -167,6 +167,7 @@ def wrapInlineRuns (maxWidthSub defaultLineHeight : SubPx) (runs : List InlineRu
 
 /-- Insertion stops of a displayed editor row, in logical scalar and pixel coordinates. -/
 structure EditorRow where
+  endX : SubPx := 0
   start : Nat
   stops : List (Nat × SubPx)
   top : SubPx
@@ -207,11 +208,12 @@ def editorRows (lines : List WrappedLine) (length : Nat) : List EditorRow := Id.
   for line in lines.reverse do
     let last := rows.isEmpty
     let stop := next - (if !last && line.hardBreakAfter then 1 else 0)
-    let ends := if last || line.hardBreakAfter then [(stop, line.widthSub)] else []
-    let rawStops := line.glyphs.map (fun g => (g.glyph.cluster, g.relX)) ++ ends
-    let stops := expandRowStops rawStops
+    -- Subdivide the final cluster before giving the shared insertion stop
+    -- to the next row. Its visual right edge still belongs to this row.
+    let expanded := expandRowStops (line.glyphs.map (fun g => (g.glyph.cluster, g.relX)) ++ [(stop, line.widthSub)])
+    let stops := if last || line.hardBreakAfter then expanded else expanded.filter (·.1 != stop)
     let first := stops.foldl (fun n p => min n p.1) stop
-    rows := { start := first, stops, top := line.ySub, height := line.heightSub } :: rows
+    rows := { start := first, endX := line.widthSub, stops, top := line.ySub, height := line.heightSub } :: rows
     next := first
   return rows
 
@@ -228,18 +230,14 @@ def hitTestEditorRowX (row : EditorRow) (relXSub : Int) : Nat :=
   | hd :: tl =>
     (tl.foldl (fun best p => if dist p.2 target < dist best.2 target then p else best) hd).1
 
-/-- Hit-test content-relative `(relXSub, relYSub)` coordinates against laid-out `EditorRow`s,
-    clamping above/below the text block to the first/last row (`Bug L6` cure). -/
+/-- Resolve a visual row before choosing a glyph or an insertion stop. -/
+def editorRowAtY? (rows : List EditorRow) (y : Int) : Option EditorRow :=
+  (rows.find? fun row => y < Int.ofNat (row.top + max 1 row.height)).orElse fun _ => rows.getLast?
+
 def hitTestEditorRows (rows : List EditorRow) (relXSub relYSub : Int) : Nat :=
-  match rows with
-  | [] => 0
-  | first :: _ =>
-    if relYSub < Int.ofNat first.top then hitTestEditorRowX first relXSub
-    else
-      let last := rows.getLastD first
-      let chosen := (rows.find? fun r =>
-        relYSub < Int.ofNat (r.top + max 1 r.height)).getD last
-      hitTestEditorRowX chosen relXSub
+  match editorRowAtY? rows relYSub with
+  | none => 0
+  | some row => hitTestEditorRowX row relXSub
 
 /-- Compute content-relative `SubPx` selection highlight rectangles across `rows` for scalar
     range `[selMin, selMax)` (`selMin < selMax`). -/
@@ -257,10 +255,10 @@ def selectionRectsForRows (rows : List EditorRow) (selMin selMax : Nat) : List R
         match row.stops.find? (fun p => p.1 ≥ pos) with
         | some (_, x) => x
         | none => match row.stops.getLast? with | some (_, x) => x | none => 0
-      let x0 := xFor (max selMin row.start)
-      let x1 :=
+      let x0 : SubPx := xFor (max selMin row.start)
+      let x1 : SubPx :=
         if selMax ≥ rowEnd && i + 1 < n then
-          max (x0 + pxToSub 4) (match row.stops.getLast? with | some (_, x) => x | none => x0)
+          if Nat.blt x0 row.endX then row.endX else x0 + pxToSub 4
         else
           xFor selMax
       let w := max (pxToSub 2) (max x0 x1 - min x0 x1)

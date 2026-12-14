@@ -1,3 +1,4 @@
+import LeanUI.EditorInputTests
 import LeanUI.Defs
 import LeanUI.FFI
 import LeanUI.Json
@@ -320,6 +321,7 @@ def main : IO UInt32 := do
     let other ← LeanUI.FFI.fdSameFile a b
     for fd in [a, b, a2] do LeanUI.FFI.fdClose fd
     unless same && !other do throw (IO.userError s!"fdSameFile: dup {same}, other buffer {other}")
+    LeanUI.editorInputSelfTest
     LeanUI.SelfTest.mixedScrollSelfTest
     LeanUI.SelfTest.hoverDamageSelfTest
     LeanUI.SelfTest.indexedLruSelfTest

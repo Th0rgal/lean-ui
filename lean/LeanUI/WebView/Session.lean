@@ -34,6 +34,7 @@ inductive HybridGrabTarget where
     chrome and out-of-process `LeanUI.WebView`. -/
 structure HybridInputSession where
   grab : Option HybridGrabTarget := none
+  held : List UInt32 := []
   lastSubX : Int := 0
   lastSubY : Int := 0
   webFocused : Bool := false
@@ -80,18 +81,21 @@ namespace HybridInputSession
 
 /-- Update session on pointer button event, preserving implicit grab until button release. -/
 def onPointerButton (s : HybridInputSession) (devW scale120 : Nat) (sidebarVisible : Bool)
-    (sidebarLogicalW : Nat) (subX subY : Int) (down : Bool) :
+    (sidebarLogicalW : Nat) (subX subY : Int) (down : Bool) (button : UInt32 := 0x110) :
     HybridInputSession × HybridGrabTarget :=
   let s0 := { s with lastSubX := subX, lastSubY := subY }
+  let hit := classifyTarget devW scale120 sidebarVisible sidebarLogicalW subX
+  let target := if hit == .divider && button != 0x110 then
+      if roundSubToDev scale120 subX < Int.ofNat (splitDevX devW scale120 sidebarVisible sidebarLogicalW)
+      then HybridGrabTarget.sidebar else .webStage
+    else hit
+  let owner := s.grab.getD target
   if down then
-    match s0.grab with
-    | some g => (s0, g)
-    | none =>
-      let t := classifyTarget devW scale120 sidebarVisible sidebarLogicalW subX
-      ({ s0 with grab := some t, webFocused := t == .webStage }, t)
+    let held := if s.held.contains button then s.held else button :: s.held
+    ({ s0 with grab := some owner, held, webFocused := owner == .webStage }, owner)
   else
-    let owner := s0.grab.getD (classifyTarget devW scale120 sidebarVisible sidebarLogicalW subX)
-    ({ s0 with grab := none }, owner)
+    let held := s.held.erase button
+    ({ s0 with held, grab := if held.isEmpty then none else s.grab }, owner)
 
 /-- Update session on pointer move, keeping implicit grab locked across pane boundaries. -/
 def onPointerMove (s : HybridInputSession) (devW scale120 : Nat) (sidebarVisible : Bool)
@@ -103,7 +107,7 @@ def onPointerMove (s : HybridInputSession) (devW scale120 : Nat) (sidebarVisible
 
 /-- Clear active pointer grab on window focus loss or modal takeover. -/
 @[inline] def clearGrab (s : HybridInputSession) : HybridInputSession :=
-  { s with grab := none }
+  { s with grab := none, held := [] }
 
 /-- Encode a Wayland `.scroll` (`dxSub`, `dySub` in `1/64` logical px) into a lossless
     `WebView.InputEvent.scroll` packet (`ORB_WV_SCROLL_SUBPX`, plus `ORB_WV_SCROLL_FINGER` when touchpad). -/

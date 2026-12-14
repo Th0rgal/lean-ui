@@ -120,13 +120,15 @@ def pushUndoSnapshot (buf : ComposerBuffer) : ComposerBuffer :=
 private def replaceAroundCursor (buf : ComposerBuffer) (delBefore delAfter : Nat)
     (inserted : String) : ComposerBuffer :=
   let cur := clampCursor buf.text buf.cursorOffset
-  let start := cur - delBefore
-  let stop := min buf.text.length (cur + delAfter)
+  let (lo, hi) := buf.selectionRange?.getD (cur, cur)
+  let start := min lo (cur - delBefore)
+  let stop := max hi (min buf.text.length (cur + delAfter))
   if inserted.isEmpty && start == stop then buf
   else
     let chars := buf.text.toList
     let nextCursor := start + inserted.length
     { buf.pushUndoSnapshot with
+      selectionAnchor := none
       text := String.ofList (chars.take start ++ inserted.toList ++ chars.drop stop)
       wheelTop := none
       preferredX := none
@@ -189,8 +191,10 @@ def undo (buf : ComposerBuffer) : ComposerBuffer :=
     { buf with
       wheelTop := none
       preferredX := none
+      selectionAnchor := none
       text := prev.text
       cursorOffset := clampCursor prev.text prev.cursorOffset
+      imePreeditOffset := clampCursor prev.text prev.cursorOffset
       undoStack := restUndo
       redoStack := nextRedo
       imePreeditLen := 0
@@ -206,8 +210,10 @@ def redo (buf : ComposerBuffer) : ComposerBuffer :=
     { buf with
       wheelTop := none
       preferredX := none
+      selectionAnchor := none
       text := next.text
       cursorOffset := clampCursor next.text next.cursorOffset
+      imePreeditOffset := clampCursor next.text next.cursorOffset
       undoStack := nextUndo
       redoStack := restRedo
       imePreeditLen := 0
@@ -215,36 +221,12 @@ def redo (buf : ComposerBuffer) : ComposerBuffer :=
 
 /-- Insert text, replacing the active selection as one undoable edit if a selection is active. -/
 def insertTextReplacingSelection (buf : ComposerBuffer) (inserted : String) : ComposerBuffer :=
-  match buf.selectionRange? with
-  | none => (buf.insertText inserted).clearSelection
-  | some (lo, hi) =>
-    let chars := buf.text.toList
-    let nextCur := lo + inserted.length
-    { buf.pushUndoSnapshot with
-      text := String.ofList (chars.take lo ++ inserted.toList ++ chars.drop hi)
-      selectionAnchor := none
-      wheelTop := none
-      preferredX := none
-      cursorOffset := nextCur
-      imePreeditOffset := nextCur
-      imePreeditLen := 0
-      imePreeditText := "" }
+  (buf.replaceAroundCursor 0 0 inserted).clearSelection
 
-/-- Delete the active selection if present, otherwise delete `(delBefore, delAfter)` around caret. -/
+/-- Deletion over an active selection consumes only that range. -/
 def deleteSelectionOrAround (buf : ComposerBuffer) (delBefore delAfter : Nat) : ComposerBuffer :=
-  match buf.selectionRange? with
-  | some (lo, hi) =>
-    let chars := buf.text.toList
-    { buf.pushUndoSnapshot with
-      text := String.ofList (chars.take lo ++ chars.drop hi)
-      selectionAnchor := none
-      wheelTop := none
-      preferredX := none
-      cursorOffset := lo
-      imePreeditOffset := lo
-      imePreeditLen := 0
-      imePreeditText := "" }
-  | none => buf.deleteAroundCursor delBefore delAfter
+  if buf.hasSelection then buf.replaceAroundCursor 0 0 ""
+  else buf.deleteAroundCursor delBefore delAfter
 
 /-- Map a display-space scalar index (which includes spliced `imePreeditText`) back to a committed
     buffer scalar index without splitting an active IME composition (`Quorum Q3`). -/
@@ -301,7 +283,11 @@ def doubleClickAt (buf : ComposerBuffer) (rows : List EditorRow) (relXSub relYSu
   if buf.text.isEmpty then return buf
   let chars := buf.text.toList.toArray
   let n := chars.size
-  let hit := min (n - 1) (buf.displayToCommittedScalar (hitTestEditorRows rows relXSub relYSub))
+  -- Word selection uses the glyph under the pointer, not the nearest
+  -- insertion stop (which can be in the next word or whitespace).
+  let some row := editorRowAtY? rows relYSub | return buf
+  let glyph := row.stops.foldl (fun pos p => if p.2 ≤ relXSub.toNat then p.1 else pos) row.start
+  let hit := min (n - 1) (buf.displayToCommittedScalar glyph)
   let cls := isWordChar chars[hit]!
   let mut lo := hit
   while lo > 0 && isWordChar chars[lo - 1]! == cls && chars[lo - 1]! != '\n' do

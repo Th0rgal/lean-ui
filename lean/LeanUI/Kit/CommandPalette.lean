@@ -43,6 +43,7 @@ structure PaletteState where
   query : String := ""
   preedit : String := ""
   selectedIdx : Nat := 0
+  scrollRemainder : Int := 0
   selectedAll : Bool := false
   placeholder : String := "Search notes, photos, or commands…"
   deriving Repr, BEq, Inhabited
@@ -67,7 +68,7 @@ def openFresh (st : PaletteState) (placeholder : Option String := none) : Palett
     isOpen := true
     query := ""
     preedit := ""
-    selectedIdx := 0
+    scrollRemainder := 0, selectedIdx := 0
     selectedAll := false
     placeholder := placeholder.getD st.placeholder }
 
@@ -88,7 +89,7 @@ def insertText (st : PaletteState) (raw : String) : PaletteState :=
       { st with
         query := nextQ
         preedit := ""
-        selectedIdx := 0
+        scrollRemainder := 0, selectedIdx := 0
         selectedAll := false }
 
 def setPreedit (st : PaletteState) (pre : String) : PaletteState :=
@@ -99,10 +100,11 @@ def onScroll (st : PaletteState) (filteredCount : Nat) (dySub : Int) : PaletteSt
   if !st.isOpen || filteredCount == 0 || dySub == 0 then st
   else
     let cur := min st.selectedIdx (filteredCount - 1)
-    let next :=
-      if dySub > 0 then min (filteredCount - 1) (cur + 1)
-      else cur - min 1 cur
-    { st with selectedIdx := next }
+    let total := st.scrollRemainder + dySub
+    let step := Int.ofNat (pxToSub 42)
+    let rows := total.tdiv step
+    let next := min (filteredCount - 1) (Int.ofNat cur + rows).toNat
+    { st with selectedIdx := next, scrollRemainder := total - rows * step }
 
 /-- Pure key reducer while open (or shortcut check when closed).
 Returns `(nextState, activatedItem?, consumed)`. -/
@@ -132,7 +134,7 @@ def onKey (st : PaletteState) (filtered : Array PaletteItem) (sym mods : UInt32)
     let next := if count == 0 then 0 else (clamped + 1) % count
     return ({ st with selectedIdx := next }, none, true)
   | 0xff50 => -- Home
-    return ({ st with selectedIdx := 0 }, none, true)
+    return ({ st with scrollRemainder := 0, selectedIdx := 0 }, none, true)
   | 0xff57 => -- End
     return ({ st with selectedIdx := if count == 0 then 0 else count - 1 }, none, true)
   | 0xff51 | 0xff53 => -- Left / Right
@@ -144,7 +146,7 @@ def onKey (st : PaletteState) (filtered : Array PaletteItem) (sym mods : UInt32)
     let nextQ :=
       if primary || st.selectedAll then ""
       else String.ofList st.query.toList.dropLast
-    return ({ st with query := nextQ, selectedIdx := 0, selectedAll := false }, none, true)
+    return ({ st with query := nextQ, scrollRemainder := 0, selectedIdx := 0, selectedAll := false }, none, true)
   return (st, none, true)
 
 end PaletteState

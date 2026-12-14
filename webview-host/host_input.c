@@ -11,10 +11,9 @@ static guint wpe_button(uint32_t b) {
     }
 }
 
-/* Last pointer position (WPE logical px), clickpad wobble state, and held button modifier bits. */
-static double pointer_x, pointer_y, press_x, press_y, last_click_x, last_click_y;
-static guint32 press_ms, last_click_ms, last_click_btn, last_click_count;
-static int press_active, press_dragging;
+/* Last pointer position (WPE logical px), multi-click history, and held button modifier bits. */
+static double pointer_x, pointer_y, last_click_x, last_click_y;
+static guint32 last_click_ms, last_click_btn, last_click_count;
 static WPEModifiers pointer_buttons, pointer_mods;
 static int pointer_known;
 
@@ -241,16 +240,16 @@ static void flush_scroll(void) {
         "const ev=new WheelEvent('wheel',{bubbles:true,cancelable:true,clientX:x,clientY:y,deltaX:dx,deltaY:dy,"
         "deltaMode:0,ctrlKey:!!(m&1),shiftKey:!!(m&2),altKey:!!(m&4),metaKey:!!(m&8)});"
         /* Key subpixel remainders `c.rx`/`c.ry` to the resolved scroll target `n` (never resetting on
-         * leaf `<span>` turnover, >=2px finger jitter, or >=180ms pauses) so slow `scroll_factor=0.5`
+         * direction changes, leaf turnover, >=2px finger jitter, or >=180ms pauses) so slow `scroll_factor=0.5`
          * touchpad frames accumulate losslessly to the exact top (0) and bottom boundaries (Bug L1). */
         "const apply=(n,sx,sy)=>{"
-        "if(sx){if(c.tx!==n||sx*c.rx<0){c.tx=n;c.rx=0;}c.rx+=sx;"
+        "if(sx){if(c.tx!==n){c.tx=n;c.rx=0;}c.rx+=sx;"
         "const ix=c.rx>=0?Math.floor(c.rx):Math.ceil(c.rx);c.rx-=ix;"
         "if(ix)n.scrollBy({left:ix,behavior:'instant'});"
         "else if(sx>0&&n.scrollLeft+n.clientWidth>=n.scrollWidth-0.6&&n.scrollLeft+n.clientWidth<n.scrollWidth)"
         "n.scrollLeft=n.scrollWidth-n.clientWidth;"
         "else if(sx<0&&n.scrollLeft>0&&n.scrollLeft<0.6)n.scrollLeft=0;}"
-        "if(sy){if(c.ty!==n||sy*c.ry<0){c.ty=n;c.ry=0;}c.ry+=sy;"
+        "if(sy){if(c.ty!==n){c.ty=n;c.ry=0;}c.ry+=sy;"
         "const iy=c.ry>=0?Math.floor(c.ry):Math.ceil(c.ry);c.ry-=iy;"
         "if(iy)n.scrollBy({top:iy,behavior:'instant'});"
         "else if(sy>0&&n.scrollTop+n.clientHeight>=n.scrollHeight-0.6&&n.scrollTop+n.clientHeight<n.scrollHeight)"
@@ -319,8 +318,6 @@ void orb_input_reset_resize(void) {
     last_click_ms = 0;
     last_click_btn = 0;
     last_click_count = 0;
-    press_active = 0;
-    press_dragging = 0;
     refresh_hover();
 }
 
@@ -333,12 +330,8 @@ void orb_view_input(uint32_t kind, int32_t a, int32_t b, uint32_t c, uint32_t mo
     WPEEvent *e = NULL;
     switch (kind) {
     case ORB_WV_IN_MOVE: {
-        if (press_active && !press_dragging) {
-            /* Suppress only instantaneous (<= 55 ms), small (<= 2.3 dev px) clickpad tap wobble;
-             * never multiply by page_zoom or block deliberate 1-char narrow glyph drags (Bug L7). */
-            if ((t - press_ms) <= 55 && hypot(x - press_x, y - press_y) * ws <= 2.3) return;
-            press_dragging = 1;
-        }
+        /* Even a one-pixel drag can select a narrow glyph. Forward every sample
+         * and let the release below use its own position (PointerInputSpec V2). */
         if (pointer_buttons) {
             double page_zoom = current_page_zoom();
             if (fabs(x - last_click_x) > 4.0 * page_zoom || fabs(y - last_click_y) > 4.0 * page_zoom)
@@ -373,19 +366,8 @@ void orb_view_input(uint32_t kind, int32_t a, int32_t b, uint32_t c, uint32_t mo
             last_click_btn = btn;
             last_click_ms = t;
             last_click_count = count;
-            if (btn == WPE_BUTTON_PRIMARY) {
-                press_x = x; press_y = y; press_ms = t;
-                press_active = 1; press_dragging = 0;
-            }
         } else {
             pointer_buttons &= ~bbit;
-            if (btn == WPE_BUTTON_PRIMARY) {
-                if (press_active && !press_dragging && (t - press_ms) <= 55 &&
-                    hypot(x - press_x, y - press_y) * ws <= 2.3) {
-                    x = press_x; y = press_y;
-                }
-                press_active = 0; press_dragging = 0;
-            }
         }
         /* DOM MouseEvent.buttons describes the state AFTER this transition. */
         WPEModifiers ev_mods = m | pointer_buttons;
@@ -544,7 +526,7 @@ void orb_view_input(uint32_t kind, int32_t a, int32_t b, uint32_t c, uint32_t mo
         WPEToplevel *top = wpe_view_get_toplevel(v);
         if (top) wpe_toplevel_state_changed(top, a ? WPE_TOPLEVEL_STATE_ACTIVE : WPE_TOPLEVEL_STATE_NONE);
         if (a) { orb_clipboard_sync(); wpe_view_focus_in(v); }
-        else { stop_kinetic(); pointer_known = 0; pointer_buttons = 0; last_click_count = 0; press_active = press_dragging = 0; wpe_view_focus_out(v); }
+        else { stop_kinetic(); pointer_known = 0; pointer_buttons = 0; last_click_count = 0; wpe_view_focus_out(v); }
         if (orb_host.web)
             webkit_web_view_evaluate_javascript(orb_host.web,
                 a ? "document.documentElement&&(document.documentElement.dataset.windowFocused='true');window.dispatchEvent(new CustomEvent('orb:window-focus',{detail:true}))"

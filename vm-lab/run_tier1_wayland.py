@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import tempfile
 import time
@@ -152,7 +153,7 @@ def main():
                 input_device.stdin.close()
                 stop(input_device)
             stop(sway)
-            runtime.rmdir()
+            shutil.rmtree(runtime, ignore_errors=True)
 
 
 if __name__ == "__main__":
