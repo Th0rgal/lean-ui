@@ -254,7 +254,15 @@ static void flush_scroll(void) {
         "el.addEventListener('wheel',cancel,{once:true,passive:false});"
         "try{el.dispatchEvent(ev)}finally{el.removeEventListener('wheel',cancel)}"
         "c.el=el;c.sc=null;c.x=x;c.y=y;c.t=now;"
-        "if(!handled)apply(editor,dx,dy);else c.rx=c.ry=0;return;}"
+        "if(handled){c.rx=c.ry=0;return;}"
+        "if(editor.matches('textarea,input')){apply(editor,dx,dy);return;}"
+        /* Rich editors may put overflow on a wrapper. Stop at the first declared
+         * viewport even when it is short or at an edge; never chain to the page. */
+        "const scrollable=v=>v==='auto'||v==='scroll'||v==='overlay';"
+        "for(let n=editor;n&&n!==document.body&&n!==document.documentElement;n=n.parentElement){"
+        "const s=getComputedStyle(n),sx=scrollable(s.overflowX),sy=scrollable(s.overflowY);"
+        "if(sx||sy){apply(n,sx?dx:0,sy?dy:0);return;}}"
+        "c.rx=c.ry=0;return;}"
         "if(!el.dispatchEvent(ev)){c.el=el;c.sc=null;c.rx=c.ry=0;return;}"
         "const can=(n,dx,dy)=>{if(!n)return 0;"
         "const y=dy&&(dy<0?n.scrollTop>0:n.scrollTop+n.clientHeight<n.scrollHeight-0.5)?1:0;"
