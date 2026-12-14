@@ -121,8 +121,8 @@ private def replaceAroundCursor (buf : ComposerBuffer) (delBefore delAfter : Nat
     (inserted : String) : ComposerBuffer :=
   let cur := clampCursor buf.text buf.cursorOffset
   let (lo, hi) := buf.selectionRange?.getD (cur, cur)
-  let start := min lo (cur - delBefore)
-  let stop := max hi (min buf.text.length (cur + delAfter))
+  let start := lo - delBefore
+  let stop := min buf.text.length (hi + delAfter)
   if inserted.isEmpty && start == stop then buf
   else
     let chars := buf.text.toList
@@ -177,8 +177,10 @@ def applyImeBatch (buf : ComposerBuffer) (delBefore delAfter : Nat)
   let edited := if delBefore == 0 && delAfter == 0 then buf.insertText commitStr else
     let chars := buf.text.toList
     let cur := clampCursor buf.text buf.cursorOffset
-    buf.replaceAroundCursor (coveredChars delBefore (chars.take cur).reverse)
-      (coveredChars delAfter (chars.drop cur)) commitStr
+    -- Wayland counts bytes outside the selection in either direction.
+    let (lo, hi) := buf.selectionRange?.getD (cur, cur)
+    buf.replaceAroundCursor (coveredChars delBefore (chars.take lo).reverse)
+      (coveredChars delAfter (chars.drop hi)) commitStr
   edited.setPreedit preeditStr
 
 /-- Undo the most recent edit, pushing the current state onto `redoStack`. -/
@@ -286,7 +288,7 @@ def doubleClickAt (buf : ComposerBuffer) (rows : List EditorRow) (relXSub relYSu
   -- Word selection uses the glyph under the pointer, not the nearest
   -- insertion stop (which can be in the next word or whitespace).
   let some row := editorRowAtY? rows relYSub | return buf
-  let glyph := row.stops.foldl (fun pos p => if p.2 ≤ relXSub.toNat then p.1 else pos) row.start
+  let glyph := row.stops.foldl (fun pos p => if p.2 ≤ relXSub.toNat && p.2 < row.endX then p.1 else pos) row.start
   let hit := min (n - 1) (buf.displayToCommittedScalar glyph)
   let cls := isWordChar chars[hit]!
   let mut lo := hit
@@ -401,10 +403,11 @@ private def cursorUtf8Bytes (buf : ComposerBuffer) : Nat :=
   (buf.text.toList.take cur).foldl (fun n c => n + c.utf8Size) 0
 
 /-- Surrounding text for `zwp_text_input_v3_set_surrounding_text`: the buffer text and the
-caret as a UTF-8 byte offset (cursor and anchor are the same; there is no selection). -/
+caret and selection anchor as UTF-8 byte offsets. -/
 def surroundingUtf8 (buf : ComposerBuffer) : String × Nat × Nat :=
   let byte := cursorUtf8Bytes buf
-  (buf.text, byte, byte)
+  let anchor := buf.selectionAnchor.map fun i => cursorUtf8Bytes { buf with cursorOffset := i }
+  (buf.text, byte, anchor.getD byte)
 
 /-- `(line, column)` of the caret. Both are 0-based Unicode-scalar offsets; a line ends at `'\n'`. -/
 def cursorLineCol (buf : ComposerBuffer) : Nat × Nat :=

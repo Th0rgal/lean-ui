@@ -95,7 +95,12 @@ def onPointerButton (s : HybridInputSession) (devW scale120 : Nat) (sidebarVisib
     ({ s0 with grab := some owner, held, webFocused := owner == .webStage }, owner)
   else
     let held := s.held.erase button
-    ({ s0 with held, grab := if held.isEmpty then none else s.grab }, owner)
+    let next := if held.isEmpty then none
+      else if owner == .divider && button == 0x110 then
+        some (if roundSubToDev scale120 subX < Int.ofNat (splitDevX devW scale120 sidebarVisible sidebarLogicalW)
+              then HybridGrabTarget.sidebar else .webStage)
+      else s.grab
+    ({ s0 with held, grab := next }, owner)
 
 /-- Update session on pointer move, keeping implicit grab locked across pane boundaries. -/
 def onPointerMove (s : HybridInputSession) (devW scale120 : Nat) (sidebarVisible : Bool)

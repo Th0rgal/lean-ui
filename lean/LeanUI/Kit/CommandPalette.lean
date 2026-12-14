@@ -104,7 +104,9 @@ def onScroll (st : PaletteState) (filteredCount : Nat) (dySub : Int) : PaletteSt
     let step := Int.ofNat (pxToSub 42)
     let rows := total.tdiv step
     let next := min (filteredCount - 1) (Int.ofNat cur + rows).toNat
-    { st with selectedIdx := next, scrollRemainder := total - rows * step }
+    let residual := total - rows * step
+    let outward := (next == 0 && residual < 0) || (next == filteredCount - 1 && residual > 0)
+    { st with selectedIdx := next, scrollRemainder := if outward then 0 else residual }
 
 /-- Pure key reducer while open (or shortcut check when closed).
 Returns `(nextState, activatedItem?, consumed)`. -/
@@ -129,14 +131,14 @@ def onKey (st : PaletteState) (filtered : Array PaletteItem) (sym mods : UInt32)
     return (st.close, filtered[clamped]?, true)
   | 0xff52 | 0xff97 => -- Up
     let next := if count == 0 then 0 else (clamped + count - 1) % count
-    return ({ st with selectedIdx := next }, none, true)
+    return ({ st with scrollRemainder := 0, selectedIdx := next }, none, true)
   | 0xff54 | 0xff99 => -- Down
     let next := if count == 0 then 0 else (clamped + 1) % count
-    return ({ st with selectedIdx := next }, none, true)
+    return ({ st with scrollRemainder := 0, selectedIdx := next }, none, true)
   | 0xff50 => -- Home
     return ({ st with scrollRemainder := 0, selectedIdx := 0 }, none, true)
   | 0xff57 => -- End
-    return ({ st with selectedIdx := if count == 0 then 0 else count - 1 }, none, true)
+    return ({ st with scrollRemainder := 0, selectedIdx := if count == 0 then 0 else count - 1 }, none, true)
   | 0xff51 | 0xff53 => -- Left / Right
     return ({ st with selectedAll := false }, none, true)
   | _ => pure ()
