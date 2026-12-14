@@ -454,13 +454,11 @@ def runDesktopBench (width height : Nat) (iterations : Nat) : IO UInt32 := do
   let p50Us := sorted[sorted.size / 2]?.getD 0
   let p99Idx := ((sorted.size * 99) / 100)
   let p99Us := sorted[min p99Idx (sorted.size - 1)]?.getD 0
-  let coldMsWhole := coldUs / 1000
-  let coldMsFrac := (coldUs % 1000) / 10
-  let p50MsWhole := p50Us / 1000
-  let p50MsFrac := (p50Us % 1000) / 10
-  let p99MsWhole := p99Us / 1000
-  let p99MsFrac := (p99Us % 1000) / 10
-  IO.println s!"\{\"cold_ms\": {coldMsWhole}.{coldMsFrac}, \"frame_p50_ms\": {p50MsWhole}.{p50MsFrac}, \"frame_p99_ms\": {p99MsWhole}.{p99MsFrac}, \"frames_rendered\": {rt.framesRendered}, \"quiescent_skips\": {rt.quiescentSkips}, \"work_units\": {iters}, \"error_count\": {errorCount}, \"raw_draws\": {totalRawDraws}, \"coalesced_batches\": {totalCoalescedBatches}}"
+  let millis := fun (micros : Nat) =>
+    let hundredths := (micros % 1000) / 10
+    let padding := if hundredths < 10 then "0" else ""
+    s!"{micros / 1000}.{padding}{hundredths}"
+  IO.println s!"\{\"cold_ms\": {millis coldUs}, \"frame_p50_ms\": {millis p50Us}, \"frame_p99_ms\": {millis p99Us}, \"frames_rendered\": {rt.framesRendered}, \"quiescent_skips\": {rt.quiescentSkips}, \"work_units\": {iters}, \"error_count\": {errorCount}, \"raw_draws\": {totalRawDraws}, \"coalesced_batches\": {totalCoalescedBatches}}"
   return (if errorCount == 0 then 0 else 1)
 
 /-- Main entry point for `OrbDesktop`. -/

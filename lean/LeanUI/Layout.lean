@@ -28,6 +28,8 @@ structure ShapedGlyph where
 structure InlineRun where
   /-- Scalar offset of a run in an editable text child. -/
   editorStart : Option Nat := none
+  /-- True Unicode scalar length of the source segment (preserved across multi-char ligatures). -/
+  scalarLen : Option Nat := none
   glyphs : List ShapedGlyph := []
   style : TextStyle := {}
   allowBreakAfter : Bool := true
@@ -40,6 +42,10 @@ namespace InlineRun
 
 @[inline] def advance (r : InlineRun) : SubPx :=
   r.glyphs.foldl (fun x g => x + g.xAdvance) 0
+
+/-- True Unicode scalar count of `r` (`scalarLen` when recorded by shaper/editor, else `glyphs.length`). -/
+@[inline] def effectiveScalarLen (r : InlineRun) : Nat :=
+  r.scalarLen.getD r.glyphs.length
 
 end InlineRun
 
@@ -167,6 +173,32 @@ structure EditorRow where
   height : SubPx
   deriving Inhabited
 
+/-- Coalesce consecutive positioned glyphs sharing an identical `cluster` (e.g. base + combining mark)
+    and subdivide multi-scalar ligature spans (`c1 > c0 + 1`, e.g. `"->"` in `Lilex`) into monotone
+    per-scalar visual stops (`ClusterCaretSpec.subdivideClusterSpan`). -/
+private def expandRowStops (rawStops : List (Nat × SubPx)) : List (Nat × SubPx) := Id.run do
+  -- 1. Deduplicate consecutive equal cluster IDs, keeping the leading glyph's visual X
+  let mut dedup : Array (Nat × SubPx) := #[]
+  for p in rawStops do
+    match dedup.back? with
+    | some prev => if prev.1 != p.1 then dedup := dedup.push p
+    | none => dedup := dedup.push p
+  -- 2. Subdivide monotone multi-scalar ligature intervals `(c0, x0) .. (c1, x1)`
+  let n := dedup.size
+  if n ≤ 1 then return dedup.toList
+  let mut out : Array (Nat × SubPx) := #[]
+  for i in [0 : n - 1] do
+    let (c0, x0) := dedup[i]!
+    let (c1, x1) := dedup[i + 1]!
+    if c1 > c0 + 1 && x1 ≥ x0 && c1 - c0 ≤ 16 then
+      let k := c1 - c0
+      for j in [0 : k] do
+        out := out.push (c0 + j, x0 + ((x1 - x0) * j) / k)
+    else
+      out := out.push (c0, x0)
+  out := out.push dedup[n - 1]!
+  return out.toList
+
 /-- Resolve empty lines and soft-wrap boundaries against the displayed glyph clusters.
 A shared boundary belongs to the start of the following wrapped row. -/
 def editorRows (lines : List WrappedLine) (length : Nat) : List EditorRow := Id.run do
@@ -176,7 +208,8 @@ def editorRows (lines : List WrappedLine) (length : Nat) : List EditorRow := Id.
     let last := rows.isEmpty
     let stop := next - (if !last && line.hardBreakAfter then 1 else 0)
     let ends := if last || line.hardBreakAfter then [(stop, line.widthSub)] else []
-    let stops := line.glyphs.map (fun g => (g.glyph.cluster, g.relX)) ++ ends
+    let rawStops := line.glyphs.map (fun g => (g.glyph.cluster, g.relX)) ++ ends
+    let stops := expandRowStops rawStops
     let first := stops.foldl (fun n p => min n p.1) stop
     rows := { start := first, stops, top := line.ySub, height := line.heightSub } :: rows
     next := first
@@ -184,6 +217,60 @@ def editorRows (lines : List WrappedLine) (length : Nat) : List EditorRow := Id.
 
 def editorRowIndex (rows : List EditorRow) (caret : Nat) : Nat :=
   (rows.takeWhile (·.start ≤ caret)).length - 1
+
+/-- Hit-test a content-relative X coordinate (`relXSub` in `SubPx`) against one `EditorRow`,
+    returning the scalar offset of the closest visual insertion stop (`ClusterCaretSpec.clickXToPos`). -/
+def hitTestEditorRowX (row : EditorRow) (relXSub : Int) : Nat :=
+  let target : Nat := (max 0 relXSub).toNat
+  let dist (a b : Nat) : Nat := max a b - min a b
+  match row.stops with
+  | [] => row.start
+  | hd :: tl =>
+    (tl.foldl (fun best p => if dist p.2 target < dist best.2 target then p else best) hd).1
+
+/-- Hit-test content-relative `(relXSub, relYSub)` coordinates against laid-out `EditorRow`s,
+    clamping above/below the text block to the first/last row (`Bug L6` cure). -/
+def hitTestEditorRows (rows : List EditorRow) (relXSub relYSub : Int) : Nat :=
+  match rows with
+  | [] => 0
+  | first :: _ =>
+    if relYSub < Int.ofNat first.top then hitTestEditorRowX first relXSub
+    else
+      let last := rows.getLastD first
+      let chosen := (rows.find? fun r =>
+        relYSub < Int.ofNat (r.top + max 1 r.height)).getD last
+      hitTestEditorRowX chosen relXSub
+
+/-- Compute content-relative `SubPx` selection highlight rectangles across `rows` for scalar
+    range `[selMin, selMax)` (`selMin < selMax`). -/
+def selectionRectsForRows (rows : List EditorRow) (selMin selMax : Nat) : List Rect := Id.run do
+  if selMin ≥ selMax || rows.isEmpty then return []
+  let mut rects : Array Rect := #[]
+  let n := rows.length
+  for i in [0 : n] do
+    let row := rows[i]!
+    let rowEnd : Nat :=
+      if i + 1 < n then rows[i + 1]!.start
+      else match row.stops.getLast? with | some (p, _) => max row.start p | none => row.start
+    if selMax > row.start && selMin < max (row.start + 1) rowEnd then
+      let xFor (pos : Nat) : SubPx :=
+        match row.stops.find? (fun p => p.1 ≥ pos) with
+        | some (_, x) => x
+        | none => match row.stops.getLast? with | some (_, x) => x | none => 0
+      let x0 := xFor (max selMin row.start)
+      let x1 :=
+        if selMax ≥ rowEnd && i + 1 < n then
+          max (x0 + pxToSub 4) (match row.stops.getLast? with | some (_, x) => x | none => x0)
+        else
+          xFor selMax
+      let w := max (pxToSub 2) (max x0 x1 - min x0 x1)
+      rects := rects.push {
+        x := Int.ofNat (min x0 x1)
+        y := Int.ofNat row.top
+        w := Int.ofNat w
+        h := Int.ofNat (max (pxToSub 2) row.height)
+      }
+  return rects.toList
 
 /-- Scroll state for a 2D or vertical scroll container in `SubPx`. -/
 structure ScrollSpec where

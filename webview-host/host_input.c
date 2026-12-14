@@ -13,7 +13,7 @@ static guint wpe_button(uint32_t b) {
 
 /* Last pointer position (WPE logical px), clickpad wobble state, and held button modifier bits. */
 static double pointer_x, pointer_y, press_x, press_y, last_click_x, last_click_y;
-static guint32 last_click_ms, last_click_btn;
+static guint32 press_ms, last_click_ms, last_click_btn, last_click_count;
 static int press_active, press_dragging;
 static WPEModifiers pointer_buttons, pointer_mods;
 static int pointer_known;
@@ -35,7 +35,7 @@ void orb_input_release_secondary(void) {
         return;
     }
     pointer_buttons &= ~WPE_MODIFIER_POINTER_BUTTON3;
-    WPEModifiers ev_mods = pointer_buttons;
+    WPEModifiers ev_mods = pointer_mods | pointer_buttons;
     guint32 t = (guint32)(g_get_monotonic_time() / 1000);
     WPEEvent *up = wpe_event_pointer_button_new(WPE_EVENT_POINTER_UP, orb_host.view, WPE_INPUT_SOURCE_MOUSE,
                                                 t, ev_mods, WPE_BUTTON_SECONDARY, pointer_x, pointer_y, 0);
@@ -233,28 +233,38 @@ static void flush_scroll(void) {
     g_variant_dict_insert(&args, "m", "u", m);
     static const char js[] =
         "const fn=window.__orbWpeScroll||(window.__orbWpeScroll=(x,y,dx,dy,m)=>{"
-        "const c=window.__orbWpeScrollCache||(window.__orbWpeScrollCache={x:-1,y:-1,t:0,el:null,sc:null,ct:false,ax:0,rx:0,ry:0});"
+        "const c=window.__orbWpeScrollCache||(window.__orbWpeScrollCache="
+        "{x:-1,y:-1,t:0,el:null,sc:null,ct:false,ax:0,tx:null,ty:null,rx:0,ry:0});"
         "const now=performance.now();const lk=!!(m&16);"
         "const el=lk&&c.el?.isConnected?c.el:(document.elementFromPoint(x,y)||document.documentElement);"
         "const same=c.el===el&&(lk||(Math.abs(c.x-x)<2&&Math.abs(c.y-y)<2&&now-c.t<180));"
-        "if(!same){c.rx=0;c.ry=0;}"
         "const ev=new WheelEvent('wheel',{bubbles:true,cancelable:true,clientX:x,clientY:y,deltaX:dx,deltaY:dy,"
         "deltaMode:0,ctrlKey:!!(m&1),shiftKey:!!(m&2),altKey:!!(m&4),metaKey:!!(m&8)});"
-
+        /* Key subpixel remainders `c.rx`/`c.ry` to the resolved scroll target `n` (never resetting on
+         * leaf `<span>` turnover, >=2px finger jitter, or >=180ms pauses) so slow `scroll_factor=0.5`
+         * touchpad frames accumulate losslessly to the exact top (0) and bottom boundaries (Bug L1). */
         "const apply=(n,sx,sy)=>{"
-        "c.rx+=sx;c.ry+=sy;"
-        "const ix=c.rx>=0?Math.floor(c.rx):Math.ceil(c.rx);"
-        "const iy=c.ry>=0?Math.floor(c.ry):Math.ceil(c.ry);"
-        "c.rx-=ix;c.ry-=iy;"
-        "if(ix||iy)n.scrollBy({left:ix,top:iy,behavior:'instant'});};"
-        /* WebKit runs a default scroll for synthetic wheel events on text controls.
-         * Suppress that path while respecting an editor that consumes the event. */
-        "const editor=el.closest('textarea,input,[contenteditable=true]');"
+        "if(sx){if(c.tx!==n||sx*c.rx<0){c.tx=n;c.rx=0;}c.rx+=sx;"
+        "const ix=c.rx>=0?Math.floor(c.rx):Math.ceil(c.rx);c.rx-=ix;"
+        "if(ix)n.scrollBy({left:ix,behavior:'instant'});"
+        "else if(sx>0&&n.scrollLeft+n.clientWidth>=n.scrollWidth-0.6&&n.scrollLeft+n.clientWidth<n.scrollWidth)"
+        "n.scrollLeft=n.scrollWidth-n.clientWidth;"
+        "else if(sx<0&&n.scrollLeft>0&&n.scrollLeft<0.6)n.scrollLeft=0;}"
+        "if(sy){if(c.ty!==n||sy*c.ry<0){c.ty=n;c.ry=0;}c.ry+=sy;"
+        "const iy=c.ry>=0?Math.floor(c.ry):Math.ceil(c.ry);c.ry-=iy;"
+        "if(iy)n.scrollBy({top:iy,behavior:'instant'});"
+        "else if(sy>0&&n.scrollTop+n.clientHeight>=n.scrollHeight-0.6&&n.scrollTop+n.clientHeight<n.scrollHeight)"
+        "n.scrollTop=n.scrollHeight-n.clientHeight;"
+        "else if(sy<0&&n.scrollTop>0&&n.scrollTop<0.6)n.scrollTop=0;}};"
+        /* Attach `cancel` on `window` (bubble phase, after `.cm-scroller` and ancestor wheel handlers),
+         * never `AT_TARGET` on `el`, and resolve horizontal/vertical overflow ancestors independently so
+         * an inner `overflow-x:auto` block never swallows vertical `dy` scrolling (Bug L1). */
+        "const editor=el.closest('textarea,input,[contenteditable]:not([contenteditable=\"false\"])');"
         "if(editor){let handled=true;const cancel=e=>{handled=e.defaultPrevented;e.preventDefault()};"
-        "el.addEventListener('wheel',cancel,{once:true,passive:false});"
-        "try{el.dispatchEvent(ev)}finally{el.removeEventListener('wheel',cancel)}"
+        "window.addEventListener('wheel',cancel,{once:true,passive:false});"
+        "try{el.dispatchEvent(ev)}finally{window.removeEventListener('wheel',cancel)}"
         "c.el=el;c.sc=null;c.x=x;c.y=y;c.t=now;"
-        "if(handled){c.rx=c.ry=0;return;}"
+        "if(handled){return;}"
         "if(editor.matches('textarea,input')){apply(editor,dx,dy);return;}"
         /* Each axis stops at its first declared viewport, even with no range
          * left. A diagonal wheel can therefore move two different wrappers. */
@@ -263,11 +273,11 @@ static void flush_scroll(void) {
         "const s=getComputedStyle(n),sx=dx&&scrollable(s.overflowX),sy=dy&&scrollable(s.overflowY);"
         "if(sx||sy)apply(n,sx?dx:0,sy?dy:0);"
         "if(sx)dx=0;if(sy)dy=0;if(!dx&&!dy)return;}"
-        "if(dx)c.rx=0;if(dy)c.ry=0;return;}"
-        "if(!el.dispatchEvent(ev)){c.el=el;c.sc=null;c.rx=c.ry=0;return;}"
+        "return;}"
+        "if(!el.dispatchEvent(ev)){c.el=el;c.sc=null;return;}"
         "const can=(n,dx,dy)=>{if(!n)return 0;"
-        "const y=dy&&(dy<0?n.scrollTop>0:n.scrollTop+n.clientHeight<n.scrollHeight-0.5)?1:0;"
-        "const x=dx&&(dx<0?n.scrollLeft>0:n.scrollLeft+n.clientWidth<n.scrollWidth-0.5)?2:0;return y|x;};"
+        "const y=dy&&(dy<0?n.scrollTop>0:n.scrollTop+n.clientHeight<n.scrollHeight-0.05)?1:0;"
+        "const x=dx&&(dx<0?n.scrollLeft>0:n.scrollLeft+n.clientWidth<n.scrollWidth-0.05)?2:0;return y|x;};"
         "const wheelTo=(n)=>{if(n&&!n.contains(el))n.dispatchEvent(new WheelEvent('wheel',{bubbles:false,cancelable:false,"
         "clientX:x,clientY:y,deltaX:dx,deltaY:dy,deltaMode:0,ctrlKey:!!(m&1),shiftKey:!!(m&2),altKey:!!(m&4),metaKey:!!(m&8)}));};"
         "const want=(Math.abs(dx)>Math.abs(dy)*1.2)?2:(Math.abs(dy)>Math.abs(dx)*1.2)?1:3;"
@@ -278,8 +288,8 @@ static void flush_scroll(void) {
         "while(cur&&cur!==document.documentElement&&cur!==document.body){"
         "const cs=getComputedStyle(cur);"
         "const oy=cs.overflowY,ox=cs.overflowX;"
-        "const sy=(oy==='auto'||oy==='scroll'||oy==='overlay')&&cur.scrollHeight>cur.clientHeight+0.5;"
-        "const sx=(ox==='auto'||ox==='scroll'||ox==='overlay')&&cur.scrollWidth>cur.clientWidth+0.5;"
+        "const sy=(oy==='auto'||oy==='scroll'||oy==='overlay')&&cur.scrollHeight>cur.clientHeight+0.05;"
+        "const sx=(ox==='auto'||ox==='scroll'||ox==='overlay')&&cur.scrollWidth>cur.clientWidth+0.05;"
         "const f=can(cur,sx?dx:0,sy?dy:0);"
         "const b=(sy&&dy&&(cs.overscrollBehaviorY==='contain'||cs.overscrollBehaviorY==='none'))||"
         "(sx&&dx&&(cs.overscrollBehaviorX==='contain'||cs.overscrollBehaviorX==='none'));"
@@ -301,15 +311,17 @@ static double current_page_zoom(void) {
 }
 
 void orb_input_reset_resize(void) {
-    /* A window resize or display-scale change invalidates prior click coordinates: a click after
-     * resize must never combine with a pre-resize click or wobble-snap to stale coordinates. */
+    /* A window resize or display-scale change invalidates prior click coordinates and clears held
+     * button modifiers so mid-press resizes never leave BUTTON1 stuck (Quorum Q-C). */
     stop_kinetic();
     scroll_dx = scroll_dy = 0;
-    refresh_hover();
+    pointer_buttons = 0;
     last_click_ms = 0;
     last_click_btn = 0;
+    last_click_count = 0;
     press_active = 0;
     press_dragging = 0;
+    refresh_hover();
 }
 
 void orb_view_input(uint32_t kind, int32_t a, int32_t b, uint32_t c, uint32_t mods, const char *text, size_t len) {
@@ -322,9 +334,15 @@ void orb_view_input(uint32_t kind, int32_t a, int32_t b, uint32_t c, uint32_t mo
     switch (kind) {
     case ORB_WV_IN_MOVE: {
         if (press_active && !press_dragging) {
-            double page_zoom = current_page_zoom();
-            if (hypot(x - press_x, y - press_y) <= 2.5 * page_zoom) return;
+            /* Suppress only instantaneous (<= 55 ms), small (<= 2.3 dev px) clickpad tap wobble;
+             * never multiply by page_zoom or block deliberate 1-char narrow glyph drags (Bug L7). */
+            if ((t - press_ms) <= 55 && hypot(x - press_x, y - press_y) * ws <= 2.3) return;
             press_dragging = 1;
+        }
+        if (pointer_buttons) {
+            double page_zoom = current_page_zoom();
+            if (fabs(x - last_click_x) > 4.0 * page_zoom || fabs(y - last_click_y) > 4.0 * page_zoom)
+                last_click_count = 0;
         }
         double dx = x - pointer_x, dy = y - pointer_y;
         if (scroll_coasting && hypot(dx, dy) > 0.5) stop_kinetic();
@@ -338,39 +356,42 @@ void orb_view_input(uint32_t kind, int32_t a, int32_t b, uint32_t c, uint32_t mo
         WPEModifiers bbit = btn == WPE_BUTTON_PRIMARY ? WPE_MODIFIER_POINTER_BUTTON1
                           : btn == WPE_BUTTON_MIDDLE ? WPE_MODIFIER_POINTER_BUTTON2
                           : btn == WPE_BUTTON_SECONDARY ? WPE_MODIFIER_POINTER_BUTTON3 : 0;
-        /* DOM MouseEvent.buttons describes the state AFTER this transition. */
         double page_zoom = current_page_zoom();
         stop_kinetic();
         if (down) {
-            int multi = 0;
             pointer_buttons |= bbit;
-            /* Never relocate press coordinates onto the previous click (which displaces selection
-             * and turns subsequent drags into WebKit text drag-and-drop); keep exact cursor coords
-             * and only preserve multi-click press count within the clickpad drift window. */
-            if (btn == last_click_btn && last_click_ms && (t - last_click_ms) <= 420 &&
+            /* Track coherent spatial+temporal click count in host state: wpe_view_compute_press_count
+             * ignores distance and would emit false count=3 paragraph selection on A -> far B -> B (Q-B). */
+            if (btn == last_click_btn && last_click_count > 0 && (t - last_click_ms) <= 420 &&
                 fabs(x - last_click_x) <= 8.5 * page_zoom && fabs(y - last_click_y) <= 5.0 * page_zoom) {
-                multi = 1;
+                count = last_click_count + 1;
+            } else {
+                count = 1;
             }
             last_click_x = x;
             last_click_y = y;
             last_click_btn = btn;
             last_click_ms = t;
+            last_click_count = count;
             if (btn == WPE_BUTTON_PRIMARY) {
-                press_x = x; press_y = y;
+                press_x = x; press_y = y; press_ms = t;
                 press_active = 1; press_dragging = 0;
             }
-            guint wpe_cnt = wpe_view_compute_press_count(v, x, y, btn, t);
-            count = multi ? (wpe_cnt > 1 ? wpe_cnt : 2) : 1;
         } else {
             pointer_buttons &= ~bbit;
             if (btn == WPE_BUTTON_PRIMARY) {
-                if (press_active && !press_dragging) { x = press_x; y = press_y; }
+                if (press_active && !press_dragging && (t - press_ms) <= 55 &&
+                    hypot(x - press_x, y - press_y) * ws <= 2.3) {
+                    x = press_x; y = press_y;
+                }
                 press_active = 0; press_dragging = 0;
             }
         }
+        /* DOM MouseEvent.buttons describes the state AFTER this transition. */
+        WPEModifiers ev_mods = m | pointer_buttons;
         pointer_x = x, pointer_y = y; pointer_mods = m; pointer_known = 1;
         e = wpe_event_pointer_button_new(down ? WPE_EVENT_POINTER_DOWN : WPE_EVENT_POINTER_UP, v,
-                                         WPE_INPUT_SOURCE_MOUSE, t, m | pointer_buttons, btn, x, y, count);
+                                         WPE_INPUT_SOURCE_MOUSE, t, ev_mods, btn, x, y, count);
         break;
     }
     case ORB_WV_IN_SCROLL: {
@@ -523,7 +544,7 @@ void orb_view_input(uint32_t kind, int32_t a, int32_t b, uint32_t c, uint32_t mo
         WPEToplevel *top = wpe_view_get_toplevel(v);
         if (top) wpe_toplevel_state_changed(top, a ? WPE_TOPLEVEL_STATE_ACTIVE : WPE_TOPLEVEL_STATE_NONE);
         if (a) { orb_clipboard_sync(); wpe_view_focus_in(v); }
-        else { stop_kinetic(); pointer_known = 0; pointer_buttons = 0; press_active = press_dragging = 0; wpe_view_focus_out(v); }
+        else { stop_kinetic(); pointer_known = 0; pointer_buttons = 0; last_click_count = 0; press_active = press_dragging = 0; wpe_view_focus_out(v); }
         if (orb_host.web)
             webkit_web_view_evaluate_javascript(orb_host.web,
                 a ? "document.documentElement&&(document.documentElement.dataset.windowFocused='true');window.dispatchEvent(new CustomEvent('orb:window-focus',{detail:true}))"

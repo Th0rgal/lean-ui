@@ -94,6 +94,16 @@ def insertText (st : PaletteState) (raw : String) : PaletteState :=
 def setPreedit (st : PaletteState) (pre : String) : PaletteState :=
   if !st.isOpen then st else { st with preedit := pre }
 
+/-- Step `selectedIdx` via mouse wheel / touchpad vertical scroll over an open Command Palette. -/
+def onScroll (st : PaletteState) (filteredCount : Nat) (dySub : Int) : PaletteState :=
+  if !st.isOpen || filteredCount == 0 || dySub == 0 then st
+  else
+    let cur := min st.selectedIdx (filteredCount - 1)
+    let next :=
+      if dySub > 0 then min (filteredCount - 1) (cur + 1)
+      else cur - min 1 cur
+    { st with selectedIdx := next }
+
 /-- Pure key reducer while open (or shortcut check when closed).
 Returns `(nextState, activatedItem?, consumed)`. -/
 def onKey (st : PaletteState) (filtered : Array PaletteItem) (sym mods : UInt32)

@@ -24,7 +24,8 @@ namespace LeanUI.Spec.PointerInputSpec
 
 /-- Logical sidebar width in device pixels at `scale120` (mirrors `WpeShell.sidebarDevW`). -/
 def sidebarDevW (scale120 : Nat) (visible : Bool) (logicalW : Nat) : Nat :=
-  if visible then logicalW * scale120 / 120 else 0
+  let scale := if scale120 == 0 then 120 else scale120
+  if visible then (logicalW * scale + 60) / 120 else 0
 
 /-- Pane-local X coordinate forwarded to `orb-webview-host` for a device cursor `dx`. -/
 def paneLocalX (scale120 : Nat) (visible : Bool) (logicalW : Nat) (dx : Int) : Int :=
@@ -204,7 +205,8 @@ def mutantRelocatingOnPress (st : PointerState) (btn t : Nat) (x y dxTol dyTol :
 /-- The pre-fix relocating mutant violates cursor fidelity on the `1.6x` witness reproduced on
     WPE WebKit 2.54.4 (`qa` at `1827`, `qb` at `1839` = `7.5 CSS px` away, `150 ms` later). -/
 theorem mutant_relocating_press_violates_cursor_fidelity :
-    let st : PointerState := { lastClickX := 1827, lastClickY := 82, lastClickMs := 1000, lastClickBtn := 1 }
+    let st : PointerState :=
+      { lastClickX := 1827, lastClickY := 82, lastClickMs := 1000, lastClickBtn := 1 }
     ∀ count, (mutantRelocatingOnPress st 1 1150 1839 82 13 8 1).2 ≠ [.buttonDown 1839 82 count] := by
   intro st count h
   have hm : (mutantRelocatingOnPress st 1 1150 1839 82 13 8 1).2 = [.buttonDown 1827 82 2] := by
@@ -213,5 +215,138 @@ theorem mutant_relocating_press_violates_cursor_fidelity :
   injection h with h1
   injection h1 with hx _ _
   omega
+
+/-! ## Wave 1 Hardened Pointer State Machine (Zero Deadzone, Exact Modifiers, Distance-Aware Count)
+
+Addresses Live Bug L7 and Quorum P0 findings Q-A, Q-B, and Q-C in `webview-host/host_input.c`:
+- **Zero drag deadzone & zero release snap-back (L7)**: every real `ORB_WV_IN_MOVE` forwards
+  immediately and `ORB_WV_IN_BUTTON` (up) releases at the exact cursor `(x, y)` so narrow `3..4 px`
+  1-character selections (`'i'`, `'.'`, `'('` at `1.6x`) never collapse to 0 characters.
+- **Button modifier bitmask updated before event construction (Q-A & Q-C)**: `pointerButtons` adds
+  `bbit` *before* building `buttonDown` modifiers, clears `bbit` *before* building `buttonUp`
+  modifiers, and clears `pointerButtons := 0` on `onResizeV2`.
+- **Host-owned spatial+temporal `clickCount` (Q-B)**: replaces `wpe_view_compute_press_count`
+  (which ignored distance in `WPEView.cpp:1045-1060` and emitted false `count = 3` paragraph
+  triple-clicks on `A -> distant B -> near B`). -/
+
+/-- Dispatched WPE pointer event carrying explicit `WPEModifiers` bitmask (`UInt32`). -/
+inductive DispatchedEventV2 where
+  | move (x y : Int) (mods : UInt32)
+  | buttonDown (x y : Int) (count : Nat) (mods : UInt32)
+  | buttonUp (x y : Int) (mods : UInt32)
+  deriving DecidableEq, Repr
+
+/-- Hardened pointer state tracking host-owned `clickCount` and held `pointerButtons` mask. -/
+structure PointerStateV2 where
+  lastClickX : Int := 0
+  lastClickY : Int := 0
+  lastClickMs : Nat := 0
+  lastClickBtn : Nat := 0
+  clickCount : Nat := 0
+  pointerButtons : UInt32 := 0
+  deriving DecidableEq, Repr
+
+/-- Map WPE button number (`1 = primary, 2 = middle, 3 = secondary`) to its modifier bit. -/
+def buttonModBit : Nat → UInt32
+  | 1 => 256
+  | 2 => 512
+  | 3 => 1024
+  | _ => 0
+
+/-- Resize/scale reset clears both multi-click history AND held button modifiers (fixing Q-C). -/
+def onResizeV2 (st : PointerStateV2) : PointerStateV2 :=
+  { st with lastClickMs := 0, lastClickBtn := 0, clickCount := 0, pointerButtons := 0 }
+
+/-- Spatial + temporal multi-click test (`<= 420 ms`, `|dx| <= dxTol`, `|dy| <= dyTol`). -/
+def isMultiClickV2 (st : PointerStateV2) (btn t : Nat) (x y dxTol dyTol : Int) : Bool :=
+  st.lastClickBtn == btn &&
+  st.clickCount > 0 &&
+  t ≥ st.lastClickMs &&
+  t - st.lastClickMs ≤ 420 &&
+  Int.natAbs (x - st.lastClickX) ≤ dxTol.toNat &&
+  Int.natAbs (y - st.lastClickY) ≤ dyTol.toNat
+
+/-- Hardened `ORB_WV_IN_BUTTON` (down): updates `pointerButtons` BEFORE building `evMods` (Q-A)
+    and increments host-owned `clickCount` iff spatially & temporally within `isMultiClickV2` (Q-B). -/
+def onPressV2 (st : PointerStateV2) (btn t : Nat) (kbMods : UInt32) (x y dxTol dyTol : Int) :
+    PointerStateV2 × List DispatchedEventV2 :=
+  let multi := isMultiClickV2 st btn t x y dxTol dyTol
+  let count := if multi then st.clickCount + 1 else 1
+  let nextBtns := st.pointerButtons ||| buttonModBit btn
+  let evMods := kbMods ||| nextBtns
+  let st' : PointerStateV2 :=
+    { lastClickX := x
+      lastClickY := y
+      lastClickMs := t
+      lastClickBtn := btn
+      clickCount := count
+      pointerButtons := nextBtns }
+  (st', [.buttonDown x y count evMods])
+
+/-- Hardened `ORB_WV_IN_MOVE`: forwards every move without a `2.5 * page_zoom` deadzone (L7) and
+    cancels multi-click chaining once the pointer moves past `dragResetTol` while a button is down. -/
+def onMoveV2 (st : PointerStateV2) (kbMods : UInt32) (x y : Int) (dragResetTol : Nat := 4) :
+    PointerStateV2 × List DispatchedEventV2 :=
+  let movedFar :=
+    st.pointerButtons != 0 &&
+      (Int.natAbs (x - st.lastClickX) > dragResetTol ||
+       Int.natAbs (y - st.lastClickY) > dragResetTol)
+  let st' := if movedFar then { st with clickCount := 0 } else st
+  (st', [.move x y (kbMods ||| st.pointerButtons)])
+
+/-- Hardened `ORB_WV_IN_BUTTON` (up): clears `bbit` BEFORE building `evMods` (Q-A) and always
+    releases at the exact cursor `(x, y)` without snapping back to `pressX` (L7). -/
+def onReleaseV2 (st : PointerStateV2) (btn : Nat) (kbMods : UInt32) (x y : Int) :
+    PointerStateV2 × List DispatchedEventV2 :=
+  let nextBtns := st.pointerButtons &&& (~~~(buttonModBit btn))
+  let evMods := kbMods ||| nextBtns
+  ({ st with pointerButtons := nextBtns }, [.buttonUp x y evMods])
+
+/-- Zero-deadzone drag fidelity: any press-move-release sequence — including a `3 dev px` drag
+    across a narrow `'i'` glyph at `1.6x` — delivers all three events at their exact coordinates. -/
+theorem narrow_glyph_drag_preserved_exact
+    (st : PointerStateV2) (t : Nat) (kbMods : UInt32) (x0 y0 x1 y1 dxTol dyTol : Int) :
+    let (s1, e1) := onPressV2 st 1 t kbMods x0 y0 dxTol dyTol
+    let (s2, e2) := onMoveV2 s1 kbMods x1 y1
+    let (_, e3)  := onReleaseV2 s2 1 kbMods x1 y1
+    (∃ c m1, e1 = [.buttonDown x0 y0 c m1]) ∧
+      (∃ m2, e2 = [.move x1 y1 m2]) ∧
+      (∃ m3, e3 = [.buttonUp x1 y1 m3]) := by
+  dsimp [onPressV2, onMoveV2, onReleaseV2]
+  exact ⟨⟨_, _, rfl⟩, ⟨_, rfl⟩, ⟨_, rfl⟩⟩
+
+/-- Button modifier ordering (Q-A) and resize cleanup (Q-C): primary `buttonDown` includes bit `256`,
+    matching `buttonUp` clears bit `256`, and `onResizeV2` clears all held button bits. -/
+theorem button_modifiers_consistent_on_down_up_and_resize
+    (t : Nat) (x y dxTol dyTol : Int) :
+    let (sDown, eDown) := onPressV2 {} 1 t 0 x y dxTol dyTol
+    let (sUp, eUp) := onReleaseV2 sDown 1 0 x y
+    eDown = [.buttonDown x y 1 256] ∧
+      eUp = [.buttonUp x y 0] ∧
+      sUp.pointerButtons = 0 ∧
+      (onResizeV2 sDown).pointerButtons = 0 := by
+  unfold onPressV2 onReleaseV2 onResizeV2 isMultiClickV2 buttonModBit
+  simp
+
+/-- Distance-aware click sequencing (Q-B): rapid clicks at `A (100, 80)` -> distant `B (900, 80)` ->
+    near `B (902, 80)` produce counts `(1, 1, 2)` (word double-click at `B`), never a false `3`. -/
+theorem distant_click_resets_sequence_to_double_not_triple :
+    let (s1, e1) := onPressV2 {} 1 1000 0 100 80 13 8
+    let (s2, e2) := onPressV2 s1 1 1120 0 900 80 13 8
+    let (_,  e3) := onPressV2 s2 1 1240 0 902 80 13 8
+    e1 = [.buttonDown 100 80 1 256] ∧
+      e2 = [.buttonDown 900 80 1 256] ∧
+      e3 = [.buttonDown 902 80 2 256] := by
+  decide
+
+/-- Bug L7 Refutation: the pre-fix `onMove` (`wobbleTol = 4` at `1.6x`) + `onRelease` snap-back
+    drops the `3 dev px` move from `100` to `103` (`[]`) and snaps `buttonUp` back to `100`,
+    collapsing a 1-character `'i'` selection to zero width! -/
+theorem mutant_deadzone_collapses_narrow_glyph_selection :
+    let (s1, _) := onPress {} 1 1000 100 80 13 8 1
+    let (s2, mEvs) := onMove s1 103 80 4
+    let (_, uEvs) := onRelease s2 1 103 80
+    mEvs = [] ∧ uEvs = [.buttonUp 100 80] := by
+  decide
 
 end LeanUI.Spec.PointerInputSpec

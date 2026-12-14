@@ -787,6 +787,112 @@ int main(int argc, char **argv) {
         free(r);
     }
 
+    /* Wave 1 regressions (L1a/b/c, L7, Q-A, Q-B, Q-C) at 1.6x fractional scale (scale120 = 192):
+     * 1) Ancestor `.cm-scroller` wheel listener sees `defaultPrevented == false` (not poisoned AT_TARGET).
+     * 2) Inner `overflow-x:auto` code block inside `[contenteditable]` does not swallow vertical `dy`.
+     * 3) Ultra-slow 20-SubPx (0.3125 px) frames with >=3px lateral drift & 190ms pauses reach bottom & top. */
+    r = lean_ui_wvh_eval(h,
+        "pane.innerHTML='<div class=cm-scroller id=cmv style=\"height:80px;overflow-y:auto\">"
+        "<div contenteditable=\"plaintext-only\"><pre id=code style=\"overflow-x:auto;margin:0;height:200px;width:900px\">code</pre></div></div>';"
+        "window.__ancSawCancel = -1;"
+        "cmv.addEventListener('wheel', e => { window.__ancSawCancel = e.defaultPrevented ? 1 : 0; }, {once:true});"
+        "'ok'", 2000, &ok, on_msg, NULL);
+    free(r);
+    input(h, ORB_WV_IN_MOVE, 64, 48, 0);
+    input(h, ORB_WV_IN_SCROLL, 0, 40 * 64, 1);
+    for (double end = now_s() + 0.15; now_s() < end;) lean_ui_wvh_pump(h, 15, on_msg, NULL), take_any(h);
+    r = lean_ui_wvh_eval(h, "window.__ancSawCancel + ',' + Math.round(cmv.scrollTop)", 2000, &ok, on_msg, NULL);
+    printf("     L1a/b ancestor bubble + inner overflow-x vertical scroll: %s\n", r ? r : "(null)");
+    check(r && !strcmp(r, "0,40"), "ancestor .cm-scroller sees unprevented wheel and inner overflow-x block scrolls vertically");
+    free(r);
+
+    /* L1c: slow 20-SubPx (0.3125 px) trackpad scroll with lateral jitter + pause reaches exact bottom (120) and top (0). */
+    r = lean_ui_wvh_eval(h, "cmv.scrollTop = 0; 'ok'", 2000, &ok, on_msg, NULL);
+    free(r);
+    for (int i = 0; i < 420; i++) {
+        input(h, ORB_WV_IN_MOVE, 64 + (i % 2 ? 6 : 0), 48, 0); /* 6 dev px = 3.75 CSS px lateral drift */
+        input(h, ORB_WV_IN_SCROLL, 0, 20, 1); /* 20/64 = 0.3125 logical px */
+        if (i == 200) {
+            for (double end = now_s() + 0.20; now_s() < end;) lean_ui_wvh_pump(h, 15, on_msg, NULL), take_any(h);
+        } else if (i % 16 == 0) {
+            lean_ui_wvh_pump(h, 2, on_msg, NULL); take_any(h);
+        }
+    }
+    for (double end = now_s() + 0.20; now_s() < end;) lean_ui_wvh_pump(h, 15, on_msg, NULL), take_any(h);
+    r = lean_ui_wvh_eval(h, "String(Math.round(cmv.scrollHeight - cmv.clientHeight - cmv.scrollTop))", 2000, &ok, on_msg, NULL);
+    printf("     L1c slow subpixel bottom gap: %s\n", r ? r : "(null)");
+    check(r && !strcmp(r, "0"), "slow subpixel scroll with lateral jitter and >180ms pause reaches exact bottom");
+    free(r);
+    for (int i = 0; i < 420; i++) {
+        input(h, ORB_WV_IN_MOVE, 64 + (i % 2 ? 6 : 0), 48, 0);
+        input(h, ORB_WV_IN_SCROLL, 0, -20, 1);
+        if (i % 16 == 0) { lean_ui_wvh_pump(h, 2, on_msg, NULL); take_any(h); }
+    }
+    for (double end = now_s() + 0.20; now_s() < end;) lean_ui_wvh_pump(h, 15, on_msg, NULL), take_any(h);
+    r = lean_ui_wvh_eval(h, "String(Math.round(cmv.scrollTop))", 2000, &ok, on_msg, NULL);
+    check(r && !strcmp(r, "0"), "slow subpixel upward scroll with lateral jitter returns all the way to top (0)");
+    free(r);
+
+    /* L7 + Q-A + Q-B + Q-C: 1-char narrow 'i' drag (~3.5 dev px at 1.6x), button modifier mask,
+     * distant click multi-click reset (1,1,2 not 1,1,3), and mid-press resize button clear. */
+    r = lean_ui_wvh_eval(h,
+        "document.body.innerHTML='<span id=ni style=\"position:absolute;left:100.375px;top:50px;"
+        "font:16px monospace;transform-origin:left top;user-select:text\">i</span>"
+        "<span style=\"position:absolute;left:220px;top:50px\">WORD_TARGET</span>';"
+        "window.__btns=[]; window.__details=[];"
+        "document.addEventListener('mousedown', e => { window.__btns.push('d'+e.buttons); window.__details.push(e.detail); });"
+        "document.addEventListener('mouseup', e => window.__btns.push('u'+e.buttons));"
+        "(() => { const letter = document.getElementById('ni');"
+        "letter.style.transform='scaleX('+((3.5/1.6)/letter.getBoundingClientRect().width)+')';"
+        "const left=document.caretRangeFromPoint(161/1.6,82/1.6);"
+        "const right=document.caretRangeFromPoint(164/1.6,84/1.6);"
+        "return left.startContainer===letter.firstChild && left.startOffset===0 &&"
+        "right.startContainer===letter.firstChild && right.startOffset===1; })()",
+        2000, &ok, on_msg, NULL);
+    check(ok && r && !strcmp(r, "true"), "L7 fixture brackets both insertion stops of the 3.5-device-pixel glyph");
+    free(r);
+    const int ix0 = 161, ix1 = 164, iy0 = 82, iy1 = 84, fx0 = 360;
+    input(h, ORB_WV_IN_MOVE, ix0, iy0, 0);
+    input(h, ORB_WV_IN_BUTTON, ix0, iy0, 0x110 | 0x10000);
+    for (double end = now_s() + 0.065; now_s() < end;) lean_ui_wvh_pump(h, 15, on_msg, NULL), take_any(h);
+    input(h, ORB_WV_IN_MOVE, ix1, iy1, 0);
+    for (double end = now_s() + 0.03; now_s() < end;) lean_ui_wvh_pump(h, 10, on_msg, NULL), take_any(h);
+    input(h, ORB_WV_IN_BUTTON, ix1, iy1, 0x110);
+    for (double end = now_s() + 0.08; now_s() < end;) lean_ui_wvh_pump(h, 15, on_msg, NULL), take_any(h);
+    r = lean_ui_wvh_eval(h, "window.getSelection().toString() + '|' + window.__btns.join(',')", 2000, &ok, on_msg, NULL);
+    printf("     L7+QA narrow 'i' drag & buttons: %s (dx=%d, dy=%d dev px)\n", r ? r : "(null)", ix1 - ix0, iy1 - iy0);
+    check(ok && r && !strcmp(r, "i|d1,u0"), "sub-4-device-pixel drag selects 'i' at 1.6x and sets buttons=1 on down / 0 on up");
+    free(r);
+
+    /* Q-B: click A (ix0) -> rapid distant B (fx0) -> rapid near B (fx0 + 2) -> details are 1,1,2 (never 3). */
+    r = lean_ui_wvh_eval(h, "window.__details = []; 'ok'", 2000, &ok, on_msg, NULL);
+    free(r);
+    for (double end = now_s() + 0.45; now_s() < end;) lean_ui_wvh_pump(h, 20, on_msg, NULL), take_any(h);
+    input(h, ORB_WV_IN_BUTTON, ix0, iy0, 0x110 | 0x10000);
+    input(h, ORB_WV_IN_BUTTON, ix0, iy0, 0x110);
+    input(h, ORB_WV_IN_BUTTON, fx0, iy0, 0x110 | 0x10000);
+    input(h, ORB_WV_IN_BUTTON, fx0, iy0, 0x110);
+    input(h, ORB_WV_IN_BUTTON, fx0 + 2, iy0, 0x110 | 0x10000);
+    input(h, ORB_WV_IN_BUTTON, fx0 + 2, iy0, 0x110);
+    for (double end = now_s() + 0.08; now_s() < end;) lean_ui_wvh_pump(h, 15, on_msg, NULL), take_any(h);
+    r = lean_ui_wvh_eval(h, "window.__details.join(',')", 2000, &ok, on_msg, NULL);
+    printf("     QB A->far B->near B details: %s\n", r ? r : "(null)");
+    check(r && !strcmp(r, "1,1,2"), "distant click resets multi-click sequence so second click at B is detail=2 (not false triple-click 3)");
+    free(r);
+
+    /* Q-C: resize while button 1 is pressed clears held button bit on subsequent moves. */
+    input(h, ORB_WV_IN_BUTTON, fx0, iy0, 0x110 | 0x10000);
+    uint32_t frac_qc[3] = {632, 320, 192};
+    lean_ui_wvh_send(h, ORB_WV_RESIZE, frac_qc, sizeof frac_qc, NULL, 0);
+    for (double end = now_s() + 0.10; now_s() < end;) lean_ui_wvh_pump(h, 15, on_msg, NULL), take_any(h);
+    r = lean_ui_wvh_eval(h, "window.__mvBtns = -1; document.addEventListener('mousemove', e => window.__mvBtns = e.buttons, {once:true}); 'ok'", 2000, &ok, on_msg, NULL);
+    free(r);
+    input(h, ORB_WV_IN_MOVE, fx0 + 10, iy0, 0);
+    for (double end = now_s() + 0.08; now_s() < end;) lean_ui_wvh_pump(h, 15, on_msg, NULL), take_any(h);
+    r = lean_ui_wvh_eval(h, "String(window.__mvBtns)", 2000, &ok, on_msg, NULL);
+    check(r && !strcmp(r, "0"), "orb_view_resize clears held pointer_buttons so post-resize move has buttons=0");
+    free(r);
+
     inbox[0] = '\0';
     lean_ui_wvh_send(h, ORB_WV_LOAD_HTML, page, strlen(page), NULL, 0);
     check(wait_msg(h, "{\"command\":\"__leanui_loaded\"}", 10), "reloading the page emits __leanui_loaded again");

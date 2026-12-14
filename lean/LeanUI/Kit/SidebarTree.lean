@@ -169,6 +169,14 @@ def insertText (ir : InlineRenameState) (raw : String) : InlineRenameState :=
 def setPreedit (ir : InlineRenameState) (pre : String) : InlineRenameState :=
   { ir with preedit := pre }
 
+/-- Position the `InlineRenameState` caret by clicking at field-relative pixel `relXPx`
+    (`Bug L6` cure: replaces `WpeShell.lean:874`'s unconditional jump to `text.length`). -/
+def clickAtPx (ir : InlineRenameState) (relXPx : Int) (avgCharPx : Nat := 7) : InlineRenameState :=
+  let len := ir.text.length
+  let step := max 1 avgCharPx
+  let idx := min len ((max 0 (relXPx - 6) + Int.ofNat (step / 2)).toNat / step)
+  { ir with cursor := idx, selectAll := false }
+
 /-- Outcome of a key press inside the inline rename box. -/
 inductive KeyOutcome where
   | editing (next : InlineRenameState)

@@ -63,7 +63,8 @@ namespace ShellLayoutState
 
 /-- Effective device-pixel sidebar width at `scale120`. -/
 @[inline] def effectiveSidebarWidthDev (st : ShellLayoutState) (scale120 : Nat) : Nat :=
-  (st.effectiveSidebarWidthPx * scale120) / 120
+  let scale := if scale120 == 0 then 120 else scale120
+  (roundDev scale (pxToSub st.effectiveSidebarWidthPx)).toNat
 
 /-- Whether logical X coordinate `lx` lies within `±4px` of the visible sidebar divider. -/
 @[inline] def nearDivider (st : ShellLayoutState) (lx : Int) : Bool :=
@@ -284,12 +285,15 @@ def composeAppShellScene {α : Type} (shape : TreeShaper α) (atlas0 : α)
   -- 5. Floating adaptive Dark/Light `ContextMenu` panels (up to 3 cascading levels, painter's Z-order on top)
   if let some cm := spec.contextMenu then
     let panels := buildContextMenuPanels spec.theme cm (logW : Int) (logH : Int)
+    let mut menuHits : List (EntityId × Rect) := []
     for (r, pNode) in panels do
       let (acM, mOut) ← renderPlacedWidget shape atlas sc spec.theme spec.focus
         r.x r.y r.w.toNat r.h.toNat pNode
       atlas := acM
       scene := scene ++ mOut.prims
-      hits := hits ++ mOut.hitRegionsSub
+      menuHits := menuHits ++ mOut.hitRegionsSub
+    -- Mask background stage/sidebar hit regions while context menu is open (Bug L8 / ScrollReachabilitySpec)
+    hits := menuHits
 
   -- 6. Full-window `560px` `CommandPalette` modal overlay (`Cmd+K` / `Cmd+Shift+F`)
   if spec.palette.isOpen then

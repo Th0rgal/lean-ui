@@ -11,12 +11,15 @@ namespace LeanUI
 /-- Semantic widget identity alias (`EntityId`). -/
 abbrev WidgetId := EntityId
 
-/-- Caret overlay drawn inside a `WidgetPayload.text` when `focusState.owner == some owner`. -/
+/-- Caret & selection overlay drawn inside a `WidgetPayload.text`. -/
 structure TextCaretSpec where
   owner : WidgetId
   pos : Nat
   length : Nat
   color : Color
+  /-- Optional selection anchor (Unicode scalar offset); draws selection quads when `anchor ≠ some pos`. -/
+  anchor : Option Nat := none
+  selectionColor : Color := 0x2D6FD144
   deriving DecidableEq, Repr, Inhabited
 
 /-- Visual payload carried by a declarative `WidgetNode`. -/
@@ -214,6 +217,32 @@ where
       (if gw > 0 && gh > 0 then [Prim.glyph pg.glyph.atlasSrc dst pg.color pg.glyph.isColor pg.glyph.atlasPage] else []) ++
         emitLineGlyphs scale120 originXSub originYSub lineHSub pgs
 
+/-- Emit selection highlight rectangles (if `c.anchor` spans a non-empty range) behind glyphs,
+    plus a crisp vertical caret bar at the logical scalar insertion point when `owner` is focused. -/
+def emitTextSelection (scale120 : Nat) (box : ComputedBox) : Option TextCaretSpec → List Prim
+  | none => []
+  | some c =>
+    match c.anchor with
+    | none => []
+    | some anc =>
+      if anc == c.pos || c.length == 0 then []
+      else
+        let selMin := min anc c.pos
+        let selMax := min c.length (max anc c.pos)
+        if selMin ≥ selMax then []
+        else
+          let rows := editorRows box.lines c.length
+          let rectsSub := selectionRectsForRows rows selMin selMax
+          let rad := scaleSubPx scale120 (pxToSub 2)
+          rectsSub.map fun sr =>
+            let absSub : Rect := {
+              x := box.contentRectSub.x + sr.x
+              y := box.contentRectSub.y + sr.y
+              w := sr.w
+              h := sr.h
+            }
+            Prim.quad (roundRect scale120 absSub) c.selectionColor rad 0 0
+
 /-- Emit a crisp vertical caret bar at the logical scalar insertion point when `owner` is focused. -/
 def emitTextCaret (scale120 : Nat) (focusState : FocusState) (box : ComputedBox)
     (lineH : SubPx) : Option TextCaretSpec → List Prim
@@ -266,7 +295,8 @@ def emitPayloadPrims (scale120 : Nat) (focusState : FocusState) (box : ComputedB
   | .linearGradient c0 c1 angleDeg radius =>
     [.linear box.rectDev c0 c1 angleDeg (scaleSubPx scale120 radius)]
   | .text lineH _ caret =>
-    emitWrappedLineGlyphs scale120 box.contentRectSub.x box.contentRectSub.y box.lines ++
+    emitTextSelection scale120 box caret ++
+      emitWrappedLineGlyphs scale120 box.contentRectSub.x box.contentRectSub.y box.lines ++
       emitTextCaret scale120 focusState box lineH caret
   | .iconMask page src color none =>
     -- Keep un-clamped vector icons 1:1 with their rasterized `src` extent even when independent

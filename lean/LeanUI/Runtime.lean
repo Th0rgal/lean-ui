@@ -348,9 +348,11 @@ where
           damage := d' }
       | .pointerMove px py =>
         let hit := hitTest rt.hitRegions px py
-        { rt with hoveredEntity := hit }
+        { rt with hoveredEntity := hit
+                  damage := rt.damage.addHoverTransition rt.entityDeviceRect rt.hoveredEntity hit }
       | .pointerLeave =>
-        { rt with hoveredEntity := none }
+        { rt with hoveredEntity := none
+                  damage := rt.damage.addHoverTransition rt.entityDeviceRect rt.hoveredEntity none }
       | .pointerButton px py button down =>
         if button != 0x110 then
           if down then rt.clearFocusVisible else rt

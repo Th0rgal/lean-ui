@@ -116,6 +116,14 @@ def flexMainClamped (avail : Nat) (items : List FlexItem) : List Nat :=
     | none => some r
     | some a => some (a.union r)
 
+/-- Repaint the old and new hovered entities only when hover ownership changes. -/
+@[inline] def Damage.addHoverTransition (d : Damage) (rectFor : EntityId → Rect)
+    (previous hit : Option EntityId) : Damage :=
+  if previous = hit then d
+  else
+    let oldDamage := previous.elim d (fun old => d.add (rectFor old))
+    hit.elim oldDamage (fun next => oldDamage.add (rectFor next))
+
 @[inline] def Damage.covers (d : Damage) (px py : Int) : Bool :=
   match d with
   | none => false

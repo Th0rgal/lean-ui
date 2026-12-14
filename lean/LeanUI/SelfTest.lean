@@ -38,6 +38,24 @@ def mixedScrollSelfTest : IO Unit := do
   unless result.app == #[(0, 1), (1, 5), (0, 4)] && result.wayland.axisSource == 2 do
     throw <| IO.userError s!"mixed scroll: {result.app}, final source {result.wayland.axisSource}"
 
+def hoverDamageSelfTest : IO Unit := do
+  let rt : Runtime.RuntimeState Unit := {
+    app := ()
+    wayland := { scale120 := 120 }
+    hitRegions := [(1, ⟨0, 0, 128, 128⟩), (2, ⟨256, 0, 128, 128⟩)] }
+  let noAppDamage := fun (_ : Unit) (_ : Event) => ((), none)
+  let entered := rt.stepEvent noAppDamage (.pointerMove 0 0)
+  let cleanFirst := { entered with damage := none }
+  let repeated := cleanFirst.stepEvent noAppDamage (.pointerMove 64 0)
+  let switched := repeated.stepEvent noAppDamage (.pointerMove 256 0)
+  let left := { switched with damage := none }.stepEvent noAppDamage .pointerLeave
+  unless entered.hoveredEntity == some 1 && entered.damage.covers 0 0 &&
+      repeated.hoveredEntity == some 1 && !needsRedraw repeated.damage &&
+      switched.hoveredEntity == some 2 && switched.damage.covers 0 0 && switched.damage.covers 4 0 &&
+      left.hoveredEntity.isNone && left.damage.covers 4 0 && !left.damage.covers 0 0 do
+    throw (IO.userError "hover damage: expected scoped enter, idle, switch, and leave")
+  IO.println "lean-ui self-test: scoped hover damage and same-entity quiescence"
+
 /-- Compare every intermediate recency ordering and lookup to the existing list model.
 The short hash space also exercises collisions and replacing a value at an existing hash. -/
 def indexedLruSelfTest : IO Unit := do
@@ -303,6 +321,7 @@ def main : IO UInt32 := do
     for fd in [a, b, a2] do LeanUI.FFI.fdClose fd
     unless same && !other do throw (IO.userError s!"fdSameFile: dup {same}, other buffer {other}")
     LeanUI.SelfTest.mixedScrollSelfTest
+    LeanUI.SelfTest.hoverDamageSelfTest
     LeanUI.SelfTest.indexedLruSelfTest
     LeanUI.jsonSelfTest
     LeanUI.WebView.selfTest

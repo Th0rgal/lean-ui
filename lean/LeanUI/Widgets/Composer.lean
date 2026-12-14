@@ -39,6 +39,12 @@ attachment chips, and drag-and-drop hover indicator. -/
 structure ComposerBuffer where
   text : String := ""
   cursorOffset : Nat := 0
+  /-- Optional selection anchor (Unicode scalar offset); active range when `≠ some cursorOffset`. -/
+  selectionAnchor : Option Nat := none
+  /-- Optional IME preedit cursor scalar offset (`none` = end of `imePreeditText`). -/
+  imeCursorScalar : Option Nat := none
+  /-- Maximum visible lines in pill mode before vertical scrolling takes over (`1` = fixed 42px pill). -/
+  maxPillLines : Nat := 5
   wheelTop : Option SubPx := none
   preferredX : Option SubPx := none
   undoStack : List ComposerSnapshot := []
@@ -62,6 +68,39 @@ namespace ComposerBuffer
 /-- Clamp `cursorOffset` into `[0, text.length]`. -/
 @[inline] def clampCursor (text : String) (off : Nat) : Nat :=
   min off text.length
+
+/-- Ordered `(selMin, selMax)` scalar range when a non-empty selection is active. -/
+def selectionRange? (buf : ComposerBuffer) : Option (Nat × Nat) :=
+  match buf.selectionAnchor with
+  | none => none
+  | some rawAnc =>
+    let anc := clampCursor buf.text rawAnc
+    let cur := clampCursor buf.text buf.cursorOffset
+    if anc == cur then none else some (min anc cur, max anc cur)
+
+/-- True iff `selectionAnchor` spans at least one scalar relative to `cursorOffset`. -/
+@[inline] def hasSelection (buf : ComposerBuffer) : Bool :=
+  buf.selectionRange?.isSome
+
+/-- Substring currently selected in `buf` (`""` when no non-empty selection is active). -/
+def selectedText (buf : ComposerBuffer) : String :=
+  match buf.selectionRange? with
+  | none => ""
+  | some (lo, hi) => String.ofList ((buf.text.toList.drop lo).take (hi - lo))
+
+/-- Clear any active selection without moving `cursorOffset`. -/
+@[inline] def clearSelection (buf : ComposerBuffer) : ComposerBuffer :=
+  { buf with selectionAnchor := none }
+
+/-- Select the entire committed text (`anchor = 0, cursor = text.length`). -/
+def selectAll (buf : ComposerBuffer) : ComposerBuffer :=
+  if buf.text.isEmpty then { buf with selectionAnchor := none, cursorOffset := 0 }
+  else
+    { buf with
+      selectionAnchor := some 0
+      cursorOffset := buf.text.length
+      imePreeditOffset := buf.text.length
+      preferredX := none }
 
 /-- Visible text with any active IME preedit spliced at the clamped cursor offset. -/
 def displayText (buf : ComposerBuffer) : String :=
@@ -174,22 +213,166 @@ def redo (buf : ComposerBuffer) : ComposerBuffer :=
       imePreeditLen := 0
       imePreeditText := "" }
 
-/-- Edit an active text field using XKB navigation and editing keys. Leave IME
+/-- Insert text, replacing the active selection as one undoable edit if a selection is active. -/
+def insertTextReplacingSelection (buf : ComposerBuffer) (inserted : String) : ComposerBuffer :=
+  match buf.selectionRange? with
+  | none => (buf.insertText inserted).clearSelection
+  | some (lo, hi) =>
+    let chars := buf.text.toList
+    let nextCur := lo + inserted.length
+    { buf.pushUndoSnapshot with
+      text := String.ofList (chars.take lo ++ inserted.toList ++ chars.drop hi)
+      selectionAnchor := none
+      wheelTop := none
+      preferredX := none
+      cursorOffset := nextCur
+      imePreeditOffset := nextCur
+      imePreeditLen := 0
+      imePreeditText := "" }
+
+/-- Delete the active selection if present, otherwise delete `(delBefore, delAfter)` around caret. -/
+def deleteSelectionOrAround (buf : ComposerBuffer) (delBefore delAfter : Nat) : ComposerBuffer :=
+  match buf.selectionRange? with
+  | some (lo, hi) =>
+    let chars := buf.text.toList
+    { buf.pushUndoSnapshot with
+      text := String.ofList (chars.take lo ++ chars.drop hi)
+      selectionAnchor := none
+      wheelTop := none
+      preferredX := none
+      cursorOffset := lo
+      imePreeditOffset := lo
+      imePreeditLen := 0
+      imePreeditText := "" }
+  | none => buf.deleteAroundCursor delBefore delAfter
+
+/-- Map a display-space scalar index (which includes spliced `imePreeditText`) back to a committed
+    buffer scalar index without splitting an active IME composition (`Quorum Q3`). -/
+def displayToCommittedScalar (buf : ComposerBuffer) (dispPos : Nat) : Nat :=
+  if buf.imePreeditText.isEmpty then clampCursor buf.text dispPos
+  else
+    let cur := clampCursor buf.text buf.cursorOffset
+    let preLen := buf.imePreeditText.length
+    if dispPos ≤ cur then dispPos
+    else if dispPos ≥ cur + preLen then clampCursor buf.text (dispPos - preLen)
+    else cur
+
+/-- Place or extend (`shiftHeld = true`) the caret/selection at content-relative `(relXSub, relYSub)`
+    against laid-out `EditorRow`s (`Bug L6` cure). -/
+def clickAt (buf : ComposerBuffer) (rows : List EditorRow)
+    (relXSub relYSub : Int) (shiftHeld : Bool := false) : ComposerBuffer :=
+  if buf.text.isEmpty && buf.imePreeditText.isEmpty then
+    { buf with cursorOffset := 0, selectionAnchor := none, preferredX := none }
+  else
+    let rawPos := hitTestEditorRows rows relXSub relYSub
+    let pos := buf.displayToCommittedScalar rawPos
+    let cur := clampCursor buf.text buf.cursorOffset
+    let nextAnc :=
+      if shiftHeld then
+        let a := buf.selectionAnchor.map (clampCursor buf.text) |>.getD cur
+        if a == pos then none else some a
+      else none
+    { buf with
+      cursorOffset := pos
+      imePreeditOffset := pos
+      selectionAnchor := nextAnc
+      preferredX := none }
+
+/-- Extend pointer drag selection from the press anchor to `(relXSub, relYSub)`. -/
+def dragTo (buf : ComposerBuffer) (rows : List EditorRow) (relXSub relYSub : Int) : ComposerBuffer :=
+  if buf.text.isEmpty then buf
+  else
+    let cur := clampCursor buf.text buf.cursorOffset
+    let anc := buf.selectionAnchor.map (clampCursor buf.text) |>.getD cur
+    let pos := buf.displayToCommittedScalar (hitTestEditorRows rows relXSub relYSub)
+    { buf with
+      cursorOffset := pos
+      imePreeditOffset := pos
+      selectionAnchor := if anc == pos then some anc else some anc
+      preferredX := none }
+
+/-- Word character predicate for double-click word selection. -/
+private def isWordChar (c : Char) : Bool :=
+  c.isAlphanum || c == '_' || c.toNat ≥ 0x80
+
+/-- Select the word (or contiguous whitespace/punctuation span) under `(relXSub, relYSub)`. -/
+def doubleClickAt (buf : ComposerBuffer) (rows : List EditorRow) (relXSub relYSub : Int) :
+    ComposerBuffer := Id.run do
+  if buf.text.isEmpty then return buf
+  let chars := buf.text.toList.toArray
+  let n := chars.size
+  let hit := min (n - 1) (buf.displayToCommittedScalar (hitTestEditorRows rows relXSub relYSub))
+  let cls := isWordChar chars[hit]!
+  let mut lo := hit
+  while lo > 0 && isWordChar chars[lo - 1]! == cls && chars[lo - 1]! != '\n' do
+    lo := lo - 1
+  let mut hi := hit + 1
+  while hi < n && isWordChar chars[hi]! == cls && chars[hi]! != '\n' do
+    hi := hi + 1
+  return {
+    buf with
+    selectionAnchor := if lo == hi then none else some lo
+    cursorOffset := hi
+    imePreeditOffset := hi
+    preferredX := none }
+
+/-- Select the logical line (`'\n'`-delimited) under `(relXSub, relYSub)` on triple-click. -/
+def tripleClickAt (buf : ComposerBuffer) (rows : List EditorRow) (relXSub relYSub : Int) :
+    ComposerBuffer := Id.run do
+  if buf.text.isEmpty then return buf
+  let chars := buf.text.toList.toArray
+  let n := chars.size
+  let hit := min n (buf.displayToCommittedScalar (hitTestEditorRows rows relXSub relYSub))
+  let mut lo := min hit n
+  while lo > 0 && chars[lo - 1]! != '\n' do
+    lo := lo - 1
+  let mut hi := min hit n
+  while hi < n && chars[hi]! != '\n' do
+    hi := hi + 1
+  if hi < n && chars[hi]! == '\n' then hi := hi + 1
+  return {
+    buf with
+    selectionAnchor := if lo == hi then none else some lo
+    cursorOffset := hi
+    imePreeditOffset := hi
+    preferredX := none }
+
+/-- Edit an active text field using XKB navigation, Shift-selection, and editing keys. Leave IME
     preedit to the input method until it commits or cancels. -/
 def editKey? (buf : ComposerBuffer) (key mods : UInt32)
     (rows : List EditorRow := []) : Option ComposerBuffer := Id.run do
   if !buf.imePreeditText.isEmpty then return none
-  if mods == 2 || mods == 8 then
-    if key == 0x7a then return some buf.undo
-    if key == 0x79 then return some buf.redo
-  if (mods == 3 || mods == 9) && (key == 0x5a || key == 0x7a) then return some buf.redo
-  if mods != 0 then return none
+  let shiftHeld := (mods &&& 1) != 0
+  let primaryHeld := ((mods &&& 2) != 0 || (mods &&& 8) != 0) && (mods &&& 4) == 0
+  let lower := if 0x41 ≤ key && key ≤ 0x5a then key + 0x20 else key
+  if primaryHeld && !shiftHeld then
+    if lower == 0x7a then return some buf.undo.clearSelection
+    if lower == 0x79 then return some buf.redo.clearSelection
+    if lower == 0x61 then return some buf.selectAll
+  if primaryHeld && shiftHeld && lower == 0x7a then return some buf.redo.clearSelection
+  if mods != 0 && mods != 1 then return none
   let cur := clampCursor buf.text buf.cursorOffset
   let len := buf.text.length
-  if key == 0xff08 then return some (if cur == 0 then buf else buf.deleteAroundCursor 1 0)
-  if key == 0xffff then return some (if cur == len then buf else buf.deleteAroundCursor 0 1)
+  let withMoved (pos : Nat) (keepGoal : Option SubPx := none) : ComposerBuffer :=
+    let nextAnc :=
+      if shiftHeld then
+        let a := buf.selectionAnchor.map (clampCursor buf.text) |>.getD cur
+        if a == pos then none else some a
+      else none
+    { buf with
+      cursorOffset := pos
+      imePreeditOffset := pos
+      selectionAnchor := nextAnc
+      preferredX := keepGoal
+      wheelTop := none }
+  if key == 0xff08 then
+    if buf.hasSelection then return some (buf.deleteSelectionOrAround 0 0)
+    return some (if cur == 0 then buf else buf.deleteAroundCursor 1 0)
+  if key == 0xffff then
+    if buf.hasSelection then return some (buf.deleteSelectionOrAround 0 0)
+    return some (if cur == len then buf else buf.deleteAroundCursor 0 1)
   if (key == 0xff52 || key == 0xff54) && !rows.isEmpty then
-    if len == 0 then return some buf
+    if len == 0 then return some (buf.clearSelection)
     let i := editorRowIndex rows cur
     let row := rows[i]!
     let closest (points : List (Nat × Nat)) (goal : Nat) :=
@@ -201,14 +384,18 @@ def editKey? (buf : ComposerBuffer) (key mods : UInt32)
     let pos := if i == j then (if key == 0xff52 then 0 else len) else
       (closest (rows[j]!.stops.map Prod.swap) goal).2
     let pos := min len pos
-    return some { buf with cursorOffset := pos, imePreeditOffset := pos, preferredX := some goal, wheelTop := none }
+    return some (withMoved pos (some goal))
+  if !shiftHeld then
+    if let some (lo, hi) := buf.selectionRange? then
+      if key == 0xff51 then return some (withMoved lo)
+      if key == 0xff53 then return some (withMoved hi)
   let pos ← match key with
     | 0xff51 => pure (cur - 1)
     | 0xff53 => pure (min len (cur + 1))
     | 0xff50 => pure (cur - ((buf.text.toList.take cur).reverse.takeWhile (· != '\n')).length)
     | 0xff57 => pure (cur + ((buf.text.toList.drop cur).takeWhile (· != '\n')).length)
     | _ => return none
-  return some { buf with cursorOffset := pos, imePreeditOffset := pos, preferredX := none, wheelTop := none }
+  return some (withMoved pos)
 
 /-- Attach a file/payload chip to the composer buffer. -/
 def addAttachment (buf : ComposerBuffer) (att : ComposerAttachment) : ComposerBuffer :=
@@ -255,15 +442,17 @@ end ComposerBuffer
 /-- Deterministic fallback `InlineRun` synthesizer for composer text, IME preedit, and chips. -/
 @[inline] def composerSynthRun (style : TextStyle) (text : String) : InlineRun :=
   let charAdv : SubPx := max (6 * subPerPx) (style.sizeSub / 2)
+  let cs := text.toList
   let glyphs : List ShapedGlyph :=
-    text.toList.mapIdx fun idx c => {
+    cs.mapIdx fun idx c => {
       glyphId := c.toNat
       cluster := idx
       xAdvance := charAdv
       isBreakOpportunity := c == ' '
       isHardBreak := c == '\n'
     }
-  { glyphs := glyphs, style := style, allowBreakAfter := true, hardBreakAfter := false, isSynthetic := true }
+  { scalarLen := some cs.length, glyphs := glyphs, style := style,
+    allowBreakAfter := true, hardBreakAfter := false, isSynthetic := true }
 
 /-- Keep explicit line breaks and word boundaries through native font shaping. -/
 private def composerTextRuns (style : TextStyle) (text : String) : List InlineRun := Id.run do
@@ -312,18 +501,25 @@ def buildComposerInlineRuns (theme : Theme) (buf : ComposerBuffer)
       beforeRun ++ preeditRun ++ afterRun
 
 /-- Index editor inline runs with monotonically increasing logical scalar `editorStart` / `cluster`
-offsets, appending an empty trailing line when the text ends with a hard line break. -/
+offsets using `r.effectiveScalarLen` (preserving multi-char ligature counts, `Bug L5` cure),
+appending an empty trailing line when the text ends with a hard line break. -/
 def buildComposerEditorRuns (rs : List InlineRun) : List InlineRun := Id.run do
   let mut start := 0
   let mut indexed := #[]
   for r in rs do
-    let glyphs := r.glyphs.map fun g => { g with cluster := start + g.cluster }
-    indexed := indexed.push { r with editorStart := some start, glyphs }
-    start := start + glyphs.length + (if r.hardBreakAfter then 1 else 0)
+    let glyphs :=
+      if r.editorStart.isSome then r.glyphs
+      else r.glyphs.map fun g => { g with cluster := start + g.cluster }
+    let sLen := r.effectiveScalarLen
+    indexed := indexed.push { r with editorStart := some start, scalarLen := some sLen, glyphs }
+    start := start + sLen + (if r.hardBreakAfter then 1 else 0)
   let out := indexed.toList
-  -- A final newline opens an empty editing line.
+  -- A final newline opens an empty editing line anchored at `start`.
   match out.getLast? with
-  | some r => if r.hardBreakAfter then out ++ [{ r with glyphs := [] }] else out
+  | some r =>
+    if r.hardBreakAfter then
+      out ++ [{ r with editorStart := some start, scalarLen := some 0, glyphs := [] }]
+    else out
   | none => []
 
 /-- Build an attachment chip widget for a single `ComposerAttachment`. -/
@@ -395,10 +591,35 @@ def buildComposerWidget (theme : Theme) (availW composerH : SubPx)
   let lineH := pxToSub 18
   let editW := colW - pxToSub 26
   let inset := Edges.trbl 0 0 0 (pxToSub 2)
-  let caretPos := ComposerBuffer.clampCursor buf.text buf.cursorOffset + buf.imePreeditText.length
+  let preeditCaretOff :=
+    if buf.imePreeditText.isEmpty then 0
+    else min buf.imePreeditText.length (buf.imeCursorScalar.getD buf.imePreeditText.length)
+  let caretPos := ComposerBuffer.clampCursor buf.text buf.cursorOffset + preeditCaretOff
   let caretLen := buf.text.length + buf.imePreeditText.length
+  let dispAnchor : Option Nat :=
+    if !buf.imePreeditText.isEmpty then none
+    else buf.selectionAnchor.map (ComposerBuffer.clampCursor buf.text)
+  let selColor : Color := if theme.isDark then 0x3B82F64D else 0x2563EB38
   let caretSpec : Option TextCaretSpec :=
-    some { owner := buf.composerWidgetId, pos := caretPos, length := caretLen, color := pal.textPrimary }
+    some {
+      owner := buf.composerWidgetId
+      pos := caretPos
+      length := caretLen
+      color := pal.textPrimary
+      anchor := dispAnchor
+      selectionColor := selColor
+    }
+  -- Estimate visible line count for standard pill mode (`1` line keeps exact `42px` golden height;
+  -- multi-line drafts expand up to `buf.maxPillLines` and scroll via `composerViewportId`, `Bug L3` cure).
+  let charsPerPillLine : Nat := max 12 ((placeholderWidth / max 1 (pxToSub 7)))
+  let rawLines : Nat :=
+    if !hasText then 1
+    else
+      (buf.displayText.splitOn "\n").foldl (fun acc seg =>
+        acc + max 1 ((seg.length + charsPerPillLine - 1) / charsPerPillLine)) 0
+  let visiblePillLines : Nat := max 1 (min (max 1 buf.maxPillLines) rawLines)
+  let pillTextH : SubPx := visiblePillLines * lineH
+  let pillOuterH : SubPx := pxToSub 42 + (visiblePillLines - 1) * lineH
   let textNode : WidgetNode := if tall then
     let style := { BoxStyle.col 0 with
       minWidth := editW, maxWidth := editW
@@ -411,11 +632,13 @@ def buildComposerWidget (theme : Theme) (availW composerH : SubPx)
       (WidgetNode.text childStyle lineH editorRuns none caretSpec) (some composerViewportId) (hitTestable := false)
   else if hasText then
     let editorRuns := buildComposerEditorRuns runs
+    let caret := if buf.wheelTop.isSome then none else some (caretPos, caretLen)
     let clipStyle := { BoxStyle.col 0 with
-      grow := 1, maxWidth := placeholderWidth, minHeight := lineH, maxHeight := lineH }
+      grow := 1, maxWidth := placeholderWidth, minHeight := pillTextH, maxHeight := pillTextH }
     let childStyle := { BoxStyle.row 0 with maxWidth := placeholderWidth, padding := inset }
-    WidgetNode.scrollClip clipStyle { revealCaret := some (caretPos, caretLen), offsetY := 0 }
-      (WidgetNode.text childStyle lineH editorRuns none caretSpec) none (hitTestable := false)
+    WidgetNode.scrollClip clipStyle
+      { revealCaret := caret, offsetY := buf.wheelTop.getD 0, showScrollbar := rawLines > visiblePillLines }
+      (WidgetNode.text childStyle lineH editorRuns none caretSpec) (some composerViewportId) (hitTestable := false)
   else
     WidgetNode.text
       { BoxStyle.row 0 with
@@ -446,9 +669,9 @@ def buildComposerWidget (theme : Theme) (availW composerH : SubPx)
     WidgetNode.focusable buf.composerWidgetId <|
       WidgetNode.box
         (BoxStyle.row (pxToSub 8)
-          |>.withAlign .center
+          |>.withAlign (if visiblePillLines > 1 then .«end» else .center)
           |>.withPadding (Edges.trbl (pxToSub 9) (pxToSub 10) (pxToSub 9) (pxToSub 12))
-          |>.withFixedSize colW (pxToSub 42)
+          |>.withFixedSize colW pillOuterH
           |>.withBg pillBg
           |>.withRadius (pxToSub 21)
           |>.withBorder focusedPillBorderW borderCol
