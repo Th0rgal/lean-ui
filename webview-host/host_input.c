@@ -34,8 +34,8 @@ void orb_input_release_secondary(void) {
         pointer_buttons &= ~WPE_MODIFIER_POINTER_BUTTON3;
         return;
     }
-    WPEModifiers ev_mods = pointer_buttons;
     pointer_buttons &= ~WPE_MODIFIER_POINTER_BUTTON3;
+    WPEModifiers ev_mods = pointer_buttons;
     guint32 t = (guint32)(g_get_monotonic_time() / 1000);
     WPEEvent *up = wpe_event_pointer_button_new(WPE_EVENT_POINTER_UP, orb_host.view, WPE_INPUT_SOURCE_MOUSE,
                                                 t, ev_mods, WPE_BUTTON_SECONDARY, pointer_x, pointer_y, 0);
@@ -338,7 +338,7 @@ void orb_view_input(uint32_t kind, int32_t a, int32_t b, uint32_t c, uint32_t mo
         WPEModifiers bbit = btn == WPE_BUTTON_PRIMARY ? WPE_MODIFIER_POINTER_BUTTON1
                           : btn == WPE_BUTTON_MIDDLE ? WPE_MODIFIER_POINTER_BUTTON2
                           : btn == WPE_BUTTON_SECONDARY ? WPE_MODIFIER_POINTER_BUTTON3 : 0;
-        WPEModifiers ev_mods = m | pointer_buttons;
+        /* DOM MouseEvent.buttons describes the state AFTER this transition. */
         double page_zoom = current_page_zoom();
         stop_kinetic();
         if (down) {
@@ -370,7 +370,7 @@ void orb_view_input(uint32_t kind, int32_t a, int32_t b, uint32_t c, uint32_t mo
         }
         pointer_x = x, pointer_y = y; pointer_mods = m; pointer_known = 1;
         e = wpe_event_pointer_button_new(down ? WPE_EVENT_POINTER_DOWN : WPE_EVENT_POINTER_UP, v,
-                                         WPE_INPUT_SOURCE_MOUSE, t, ev_mods, btn, x, y, count);
+                                         WPE_INPUT_SOURCE_MOUSE, t, m | pointer_buttons, btn, x, y, count);
         break;
     }
     case ORB_WV_IN_SCROLL: {
