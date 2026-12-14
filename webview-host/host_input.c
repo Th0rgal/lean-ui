@@ -256,13 +256,14 @@ static void flush_scroll(void) {
         "c.el=el;c.sc=null;c.x=x;c.y=y;c.t=now;"
         "if(handled){c.rx=c.ry=0;return;}"
         "if(editor.matches('textarea,input')){apply(editor,dx,dy);return;}"
-        /* Rich editors may put overflow on a wrapper. Stop at the first declared
-         * viewport even when it is short or at an edge; never chain to the page. */
+        /* Each axis stops at its first declared viewport, even with no range
+         * left. A diagonal wheel can therefore move two different wrappers. */
         "const scrollable=v=>v==='auto'||v==='scroll'||v==='overlay';"
         "for(let n=editor;n&&n!==document.body&&n!==document.documentElement;n=n.parentElement){"
-        "const s=getComputedStyle(n),sx=scrollable(s.overflowX),sy=scrollable(s.overflowY);"
-        "if(sx||sy){apply(n,sx?dx:0,sy?dy:0);return;}}"
-        "c.rx=c.ry=0;return;}"
+        "const s=getComputedStyle(n),sx=dx&&scrollable(s.overflowX),sy=dy&&scrollable(s.overflowY);"
+        "if(sx||sy)apply(n,sx?dx:0,sy?dy:0);"
+        "if(sx)dx=0;if(sy)dy=0;if(!dx&&!dy)return;}"
+        "if(dx)c.rx=0;if(dy)c.ry=0;return;}"
         "if(!el.dispatchEvent(ev)){c.el=el;c.sc=null;c.rx=c.ry=0;return;}"
         "const can=(n,dx,dy)=>{if(!n)return 0;"
         "const y=dy&&(dy<0?n.scrollTop>0:n.scrollTop+n.clientHeight<n.scrollHeight-0.5)?1:0;"
