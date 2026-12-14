@@ -84,7 +84,10 @@ def insertText (st : PaletteState) (raw : String) : PaletteState :=
     if clean.isEmpty then { st with preedit := "" }
     else
       let base := if st.selectedAll then "" else st.query
-      let nextQ := String.ofList ((base ++ clean).toList.take 240)
+      let full := (base ++ clean).toList
+      let fullArr := full.toArray
+      let capLen := if fullArr.size ≤ 240 then fullArr.size else snapToGraphemeStart fullArr 240
+      let nextQ := String.ofList (full.take capLen)
       { st with
         query := nextQ
         preedit := ""
@@ -153,8 +156,11 @@ def onKey (st : PaletteState) (filtered : Array PaletteItem) (sym mods : UInt32)
       else if isCtrlW || (sym == 0xff08 && wordMod) then
         let cs := st.query.toList
         let arr := cs.toArray
-        String.ofList (cs.take (prevWordPos arr arr.size))
-      else String.ofList st.query.toList.dropLast
+        String.ofList (cs.take (prevWordGraphemePos arr arr.size))
+      else
+        let cs := st.query.toList
+        let arr := cs.toArray
+        String.ofList (cs.take (prevGraphemePos arr arr.size))
     return ({ st with query := nextQ, selectedIdx := 0, selectedAll := false }, none, true)
   return (st, none, true)
 

@@ -435,35 +435,44 @@ def editKey? (buf : ComposerBuffer) (key mods : UInt32)
       selectionAnchor := nextAnc
       preferredX := keepGoal
       wheelTop := none }
-  -- Readline / GTK `Ctrl+W` deletes previous word (or active selection).
+  -- Readline / GTK `Ctrl+W` deletes previous grapheme-aligned word (or active selection).
+  let charsArr := buf.text.toList.toArray
   if ctrlHeld && !altHeld && !logoHeld && !shiftHeld && lower == 0x77 then
     if buf.hasSelection then return some (buf.deleteSelectionOrAround 0 0)
     if cur == 0 then return some buf
-    let prev := prevWordPos buf.text.toList.toArray cur
-    return some (buf.deleteSelectionOrAround (cur - prev) 0)
+    let prev := prevWordGraphemePos charsArr cur
+    let endCur := snapToGraphemeEnd charsArr cur
+    return some (buf.deleteSelectionOrAround (cur - prev) (endCur - cur))
   if key == 0xff08 then
     if wordMod && !shiftHeld then
       if buf.hasSelection then return some (buf.deleteSelectionOrAround 0 0)
       if cur == 0 then return some buf
-      let prev := prevWordPos buf.text.toList.toArray cur
-      return some (buf.deleteSelectionOrAround (cur - prev) 0)
+      let prev := prevWordGraphemePos charsArr cur
+      let endCur := snapToGraphemeEnd charsArr cur
+      return some (buf.deleteSelectionOrAround (cur - prev) (endCur - cur))
     if plainNav then
       if buf.hasSelection then return some (buf.deleteSelectionOrAround 0 0)
-      return some (if cur == 0 then buf else buf.deleteSelectionOrAround 1 0)
+      if cur == 0 then return some buf
+      let prev := prevGraphemePos charsArr cur
+      let endCur := snapToGraphemeEnd charsArr cur
+      return some (buf.deleteSelectionOrAround (cur - prev) (endCur - cur))
     return none
   if key == 0xffff then
     if wordMod && !shiftHeld then
       if buf.hasSelection then return some (buf.deleteSelectionOrAround 0 0)
       if cur == len then return some buf
-      let nxt := nextWordPos buf.text.toList.toArray cur
-      return some (buf.deleteSelectionOrAround 0 (nxt - cur))
+      let startCur := snapToGraphemeStart charsArr cur
+      let nxt := nextWordGraphemePos charsArr cur
+      return some (buf.deleteSelectionOrAround (cur - startCur) (nxt - cur))
     if plainNav then
       if buf.hasSelection then return some (buf.deleteSelectionOrAround 0 0)
-      return some (if cur == len then buf else buf.deleteSelectionOrAround 0 1)
+      if cur == len then return some buf
+      let startCur := snapToGraphemeStart charsArr cur
+      let nxt := nextGraphemePos charsArr cur
+      return some (buf.deleteSelectionOrAround (cur - startCur) (nxt - cur))
     return none
   if wordMod && (key == 0xff51 || key == 0xff53) then
-    let chars := buf.text.toList.toArray
-    let pos := if key == 0xff51 then prevWordPos chars cur else nextWordPos chars cur
+    let pos := if key == 0xff51 then prevWordGraphemePos charsArr cur else nextWordGraphemePos charsArr cur
     return some (withMoved pos)
   if ctrlHeld && !altHeld && !logoHeld && (key == 0xff50 || key == 0xff57) then
     return some (withMoved (if key == 0xff50 then 0 else len))
@@ -487,10 +496,15 @@ def editKey? (buf : ComposerBuffer) (key mods : UInt32)
       if key == 0xff51 then return some (withMoved lo)
       if key == 0xff53 then return some (withMoved hi)
   let pos ← match key with
-    | 0xff51 => pure (cur - 1)
-    | 0xff53 => pure (min len (cur + 1))
-    | 0xff50 => pure (cur - ((buf.text.toList.take cur).reverse.takeWhile (· != '\n')).length)
-    | 0xff57 => pure (cur + ((buf.text.toList.drop cur).takeWhile (· != '\n')).length)
+    | 0xff51 => pure (prevGraphemePos charsArr cur)
+    | 0xff53 => pure (nextGraphemePos charsArr cur)
+    | 0xff50 =>
+      let lineStart := cur - ((buf.text.toList.take cur).reverse.takeWhile (· != '\n')).length
+      pure (snapToGraphemeEnd charsArr lineStart)
+    | 0xff57 =>
+      let searchFrom := snapToGraphemeStart charsArr cur
+      let rawEnd := searchFrom + ((buf.text.toList.drop searchFrom).takeWhile (· != '\n')).length
+      pure (snapToGraphemeStart charsArr rawEnd)
     | _ => return none
   return some (withMoved pos)
 
@@ -554,32 +568,39 @@ def insertNewline (buf : ComposerBuffer) : ComposerBuffer :=
 
 end ComposerBuffer
 
-/-- Deterministic fallback `InlineRun` synthesizer for composer text, IME preedit, and chips. -/
+/-- Deterministic fallback `InlineRun` synthesizer for composer text, IME preedit, and chips.
+    Groups extended grapheme clusters (`isGraphemeBoundaryAt`) under their base scalar `cluster`
+    while keeping one `ShapedGlyph` per `Char` so `shapeKitWidgetTree` reconstructs `txt` intact. -/
 @[inline] def composerSynthRun (style : TextStyle) (text : String) : InlineRun :=
   let charAdv : SubPx := max (6 * subPerPx) (style.sizeSub / 2)
   let cs := text.toList
+  let arr := cs.toArray
   let glyphs : List ShapedGlyph :=
-    cs.mapIdx fun idx c => {
-      glyphId := c.toNat
-      cluster := idx
-      xAdvance := charAdv
-      isBreakOpportunity := c == ' '
-      isHardBreak := c == '\n'
-    }
+    cs.mapIdx fun idx c =>
+      let isBase := isGraphemeBoundaryAt arr idx
+      { glyphId := c.toNat
+        cluster := if isBase then idx else prevGraphemePos arr idx
+        xAdvance := if isBase then charAdv else 0
+        isBreakOpportunity := c == ' '
+        isHardBreak := c == '\n' }
   { scalarLen := some cs.length, glyphs := glyphs, style := style,
     allowBreakAfter := true, hardBreakAfter := false, isSynthetic := true }
 
-/-- Keep explicit line breaks and word boundaries through native font shaping. -/
+/-- Keep explicit line breaks and word boundaries through native font shaping without splitting
+    a space from any trailing combining marks (`" \u0301"`, `Quorum Q6-5`). -/
 private def composerTextRuns (style : TextStyle) (text : String) : List InlineRun := Id.run do
+  let arr := text.toList.toArray
+  let n := arr.size
   let mut out := #[]
   let mut word := ""
-  for ch in text.toList do
+  for idx in [0 : n] do
+    let ch := arr[idx]!
     if ch == '\n' then
       out := out.push { (composerSynthRun style word) with hardBreakAfter := true }
       word := ""
     else
       word := word.push ch
-      if ch == ' ' then
+      if ch == ' ' && isGraphemeBoundaryAt arr (idx + 1) then
         out := out.push (composerSynthRun style word)
         word := ""
   if !word.isEmpty then out := out.push (composerSynthRun style word)
@@ -624,7 +645,8 @@ def buildComposerEditorRuns (rs : List InlineRun) : List InlineRun := Id.run do
   for r in rs do
     let glyphs :=
       if r.editorStart.isSome then r.glyphs
-      else r.glyphs.map fun g => { g with cluster := start + g.cluster }
+      else r.glyphs.map fun g =>
+        { g with cluster := start + g.cluster, innerStops := g.innerStops.map (start + ·) }
     let sLen := r.effectiveScalarLen
     indexed := indexed.push { r with editorStart := some start, scalarLen := some sLen, glyphs }
     start := start + sLen + (if r.hardBreakAfter then 1 else 0)
@@ -724,14 +746,14 @@ def buildComposerWidget (theme : Theme) (availW composerH : SubPx)
       anchor := dispAnchor
       selectionColor := selColor
     }
-  -- Estimate visible line count for standard pill mode (`1` line keeps exact `42px` golden height;
-  -- multi-line drafts expand up to `buf.maxPillLines` and scroll via `composerViewportId`, `Bug L3` cure).
-  let charsPerPillLine : Nat := max 12 ((placeholderWidth / max 1 (pxToSub 7)))
+  -- Derive visible line count for standard pill mode directly from `wrapInlineRuns` (`1` line keeps
+  -- exact `42px` golden height; multi-line & emergency-wrapped URLs expand up to `buf.maxPillLines`
+  -- and scroll via `composerViewportId`, `Bug L3` & Wave 6 `D5` cure).
+  let editorRuns := if hasText || tall then buildComposerEditorRuns runs else []
+  let textInnerW : SubPx := placeholderWidth - inset.horizontal
   let rawLines : Nat :=
     if !hasText then 1
-    else
-      (buf.displayText.splitOn "\n").foldl (fun acc seg =>
-        acc + max 1 ((seg.length + charsPerPillLine - 1) / charsPerPillLine)) 0
+    else max 1 (wrapInlineRuns textInnerW lineH editorRuns).1.length
   let visiblePillLines : Nat := max 1 (min (max 1 buf.maxPillLines) rawLines)
   let pillTextH : SubPx := visiblePillLines * lineH
   let pillOuterH : SubPx := pxToSub 42 + (visiblePillLines - 1) * lineH
@@ -739,14 +761,12 @@ def buildComposerWidget (theme : Theme) (availW composerH : SubPx)
     let style := { BoxStyle.col 0 with
       minWidth := editW, maxWidth := editW
       minHeight := pxToSub 48, maxHeight := pxToSub 180 }
-    let editorRuns := buildComposerEditorRuns runs
     let caret := if buf.wheelTop.isSome then none else some (caretPos, caretLen)
     let childStyle := { BoxStyle.row 0 with
       minWidth := editW, maxWidth := editW, padding := Edges.trbl 0 (pxToSub 12) 0 (pxToSub 2) }
     WidgetNode.scrollClip style { revealCaret := caret, offsetY := buf.wheelTop.getD 0 }
       (WidgetNode.text childStyle lineH editorRuns none caretSpec) (some composerViewportId) (hitTestable := false)
   else if hasText then
-    let editorRuns := buildComposerEditorRuns runs
     let caret := if buf.wheelTop.isSome then none else some (caretPos, caretLen)
     let clipStyle := { BoxStyle.col 0 with
       grow := 1, maxWidth := placeholderWidth, minHeight := pillTextH, maxHeight := pillTextH }

@@ -1107,10 +1107,14 @@ def stepWireEvent (c : WaylandClient) (ev : WlWireEvent) (nowMs : Nat := 0) : IO
         let xkb ← try FFI.xkbKeymap fd sz catch _ => pure 0
         st := { st with xkbState := xkb }
     else if ev.opcode == 1 then
-      st := { st with repeatKey := none }
+      if st.xkbState != 0 then
+        discard <| (try FFI.xkbModifiers st.xkbState 0 0 0 0x40000000 catch _ => pure 0)
+      st := { st with xkbComposing := false, fallbackDeadSym := none, repeatKey := none }
       out := out.push (.modifiers 0)
       out := out.push (.windowFocus true)
     else if ev.opcode == 2 then
+      if st.xkbState != 0 then
+        discard <| (try FFI.xkbModifiers st.xkbState 0 0 0 0x40000000 catch _ => pure 0)
       let wasComposing := st.xkbComposing || st.fallbackDeadSym.isSome
       st := { st with pressedKeysyms := [], suppressedKeys := [], xkbComposing := false, fallbackDeadSym := none, repeatKey := none }
       if wasComposing then out := out.push (.preedit "" 0 0)

@@ -71,8 +71,9 @@ private def naiveLocate (hs : Array Nat) (y : Nat) : Nat × Nat := Id.run do
 private def scales : Array Nat := #[120, 150, 180, 192, 240]
 
 private def corpusSnippets : Array String := #[
-  "a", "i", "hello ", "café -> ok ", "e\u0301 ", "👨‍👩‍👧‍👦 ", "x != y <= z >= 0\n",
-  "Omarchnix 2560x1600@1.6x ", "çüñß ", "\nline\n"
+  "a", "i", "hello ", "café -> ok ", "e\u0301 ", "👨‍👩‍👧‍👦 ", "🇫🇷 ",
+  "https://example.test/omarchnix_2560x1600_160x_unbroken_token_abcdefghijklmnopqrstuvwxyz0123456789 ",
+  "x != y <= z >= 0\n", "Omarchnix 2560x1600@1.6x ", "çüñß ", "\nline\n"
 ]
 
 example : (({} : ComposerBuffer).clickAt
@@ -217,18 +218,23 @@ def runMonkey (seed : UInt64) (steps : Nat) : IO UInt32 := do
           else
             composer := ({ text := "café -> ok", cursorOffset := 4 } : ComposerBuffer)
         else if op == 1 then
-          let (pos, r3) := rng.nextNat (textLen + 1)
+          let (rawPos, r3) := rng.nextNat (textLen + 1)
           rng := r3
+          let arr := composer.text.toList.toArray
+          let pos := if isGraphemeBoundaryAt arr rawPos then rawPos else prevGraphemePos arr rawPos
           composer := { composer with cursorOffset := pos, selectionAnchor := none }
         else if op == 2 then
-          let (a, r3) := rng.nextNat (textLen + 1)
-          let (b, r4) := r3.nextNat (textLen + 1)
+          let (rawA, r3) := rng.nextNat (textLen + 1)
+          let (rawB, r4) := r3.nextNat (textLen + 1)
           rng := r4
+          let arr := composer.text.toList.toArray
+          let a := if isGraphemeBoundaryAt arr rawA then rawA else prevGraphemePos arr rawA
+          let b := if isGraphemeBoundaryAt arr rawB then rawB else prevGraphemePos arr rawB
           composer := { composer with
             cursorOffset := b
             selectionAnchor := if a == b then none else some a }
         else if op == 3 then
-          composer := composer.deleteSelectionOrAround 1 0
+          composer := (composer.editKey? 0xff08 0).getD composer
         else if op == 4 then
           composer := composer.selectAll
         else if op == 5 then
@@ -286,16 +292,25 @@ def runMonkey (seed : UInt64) (steps : Nat) : IO UInt32 := do
               IO.eprintln s!"FAIL seed={seed} step={step}: placeholder produced an editable stop"
               return 1
           else
+            let textArr := composer.text.toList.toArray
             for row in rows do
               let stops := row.stops
+              for (pos, x) in stops do
+                if !isGraphemeBoundaryAt textArr pos then
+                  IO.eprintln s!"FAIL seed={seed} step={step}: stop {pos} split grapheme in {repr composer.text}: {repr stops}"
+                  return 1
+                let clicked := hitTestEditorRowX row (Int.ofNat x)
+                if resolveRowCaretX row clicked != x then
+                  IO.eprintln s!"FAIL seed={seed} step={step}: click/paint caret mismatch at x={x}: {repr stops}"
+                  return 1
               for ((pos, x), (nextPos, nextX)) in stops.zip (stops.drop 1) do
                 if pos > nextPos || x > nextX then
                   IO.eprintln s!"FAIL seed={seed} step={step}: non-monotone stops for {repr composer.text}: {repr stops}"
                   return 1
 
       else
-        -- Runtime.stepEvent lifecycle fuzzing (press / move / focus steal / scale hot-switch)
-        let (op, r2) := rng.nextNat 6
+        -- Runtime.stepEvent lifecycle fuzzing (press / move / focus steal / scale / modal traps / scrollbar rebase)
+        let (op, r2) := rng.nextNat 9
         rng := r2
         let onEv := fun (seen : Array EntityId) (ev : Event) =>
           match ev with
@@ -304,11 +319,11 @@ def runMonkey (seed : UInt64) (steps : Nat) : IO UInt32 := do
         if op == 0 then
           rt := rt.stepEvent onEv (.pointerButton (30 * 64) (30 * 64) 0x110 true)
         else if op == 1 then
-          let hadPress := rt.pressedEntity.isSome
+          let hadAdmittedPress := rt.pressedEntity.any rt.focus.admits
           let prevCount := rt.app.size
           rt := rt.stepEvent onEv (.pointerButton (30 * 64) (30 * 64) 0x110 false)
-          if !hadPress && rt.app.size != prevCount then
-            IO.eprintln s!"FAIL seed={seed} step={step}: ghost activation fired without prior press!"
+          if !hadAdmittedPress && rt.app.size != prevCount then
+            IO.eprintln s!"FAIL seed={seed} step={step}: ghost or modal-blocked activation fired!"
             return 1
         else if op == 2 then
           rt := rt.stepEvent onEv (.windowFocus false)
@@ -325,13 +340,49 @@ def runMonkey (seed : UInt64) (steps : Nat) : IO UInt32 := do
           if rt.activeScrollbarDrag.isSome then
             IO.eprintln s!"FAIL seed={seed} step={step}: scale hot-switch retained stale scrollbar drag"
             return 1
-        else
+        else if op == 5 then
           let first := ({ rt with damage := none }).stepEvent onEv (.pointerMove (30 * 64) (30 * 64))
           let second := ({ first with damage := none }).stepEvent onEv (.pointerMove (35 * 64) (30 * 64))
           if needsRedraw second.damage then
             IO.eprintln s!"FAIL seed={seed} step={step}: same-entity pointerMove emitted spurious damage"
             return 1
           rt := second
+        else if op == 6 then
+          -- Modal trap confinement: trapping `[202]` must evict `11` and block Enter & background click
+          let trapped := ({ rt with focus := { owner := some 11, traps := [] } }).applyFocusTraps [[202]]
+          let beforeSz := trapped.app.size
+          let afterKey := trapped.stepEvent onEv (.key 0xff0d 0 .pressed)
+          let afterClick := (afterKey.stepEvent onEv (.pointerButton (30 * 64) (30 * 64) 0x110 true)).stepEvent onEv
+            (.pointerButton (30 * 64) (30 * 64) 0x110 false)
+          if trapped.focus.owner.isSome || afterClick.app.size != beforeSz then
+            IO.eprintln s!"FAIL seed={seed} step={step}: modal trap leaked background activation"
+            return 1
+          rt := afterClick.applyFocusTraps []
+        else if op == 7 then
+          -- Empty focusableOrder & Ctrl+Tab / Ctrl+Space hygiene
+          let emptyRt := { rt with focus := { owner := some 11, traps := [] }, focusableOrder := [], pendingFocusTarget := none }
+          if (emptyRt.stepEvent onEv (.key 0xff0d 0 .pressed)).app.size != emptyRt.app.size then
+            IO.eprintln s!"FAIL seed={seed} step={step}: empty focusableOrder activated removed widget"
+            return 1
+          let focusedRt := { rt with focus := { owner := some 11, traps := [] }, focusableOrder := [11, composer.composerWidgetId] }
+          if (focusedRt.stepEvent onEv (.key 0xff09 2 .pressed)).focus.owner != some 11 ||
+              (focusedRt.stepEvent onEv (.key 0x20 2 .pressed)).app.size != focusedRt.app.size then
+            IO.eprintln s!"FAIL seed={seed} step={step}: Ctrl+Tab or Ctrl+Space hijacked focus/activation"
+            return 1
+        else
+          -- Mid-drag content shrink monotonic rebase & zero-travel guard
+          let bounds : Rect := ⟨0, 0, 6400, 6400⟩
+          if let some gOld := scrollbarGeometry bounds 12800 6400 then
+            let (_, grab) := gOld.pointerPress 6400 6200 2859
+            let d0 : Runtime.ScrollbarDragState := { regionId := 1, grabOffsetSub := grab, lastPy := 2859, geom := gOld }
+            if let some d1 := Runtime.reconcileScrollbarDrag (some d0) [{ id := 1, bounds, limitY := 6400, offsetY := 6400 }] then
+              if d1.geom.offsetForThumbTop (2923 - d1.grabOffsetSub) < 6400 then
+                IO.eprintln s!"FAIL seed={seed} step={step}: shrunk scrollbar drag jumped upward"
+                return 1
+          let shortReg : Runtime.ScrollRegion := { id := 2, bounds := ⟨0, 0, 6400, 18 * 64⟩, limitY := 12800, offsetY := 6400 }
+          if (Runtime.hitTestScrollbar [shortReg] 6200 512).isSome then
+            IO.eprintln s!"FAIL seed={seed} step={step}: zero-travel scrollbar captured hit"
+            return 1
 
         let imeRect := resolveImeCaretRect Runtime.externalTextOwner
           (some composer.composerWidgetId) none rt.hitRegions

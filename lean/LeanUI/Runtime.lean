@@ -105,25 +105,43 @@ structure ScrollbarDragState where
   grabOffsetSub : Int
   lastPy : Int
   geom : ScrollbarGeometry
+  /-- Offset last emitted via `.scrollTo` by this drag (used to detect external `offsetY` jumps). -/
+  lastDispatchedOffset : Option SubPx := none
   deriving DecidableEq, Repr, Inhabited
 
 /-- Refresh an active scrollbar drag's geometry against the latest `scrollRegions` produced by
-`view`, clearing the drag if its region vanished, hid its scrollbar, or became non-scrollable (`limitY == 0`). -/
+`view`: clears the drag if its region vanished, is excluded by `admits`, hid its scrollbar, became
+non-scrollable (`limitY == 0`), or lost positive thumb travel (`travelSub ≤ 0`), and rebases
+`grabOffsetSub` against the displayed thumb whenever track/content metrics changed OR `r.offsetY`
+diverged from `lastDispatchedOffset` so shrinking content or external jumps never reverse drag direction. -/
 def reconcileScrollbarDrag (drag? : Option ScrollbarDragState)
-    (scrollRegions : List ScrollRegion) : Option ScrollbarDragState :=
+    (scrollRegions : List ScrollRegion) (admits : EntityId → Bool := fun _ => true) :
+    Option ScrollbarDragState :=
   drag?.bind fun drag =>
-    (scrollRegions.find? (·.id == drag.regionId)).bind fun r =>
+    if !admits drag.regionId then none
+    else (scrollRegions.find? (·.id == drag.regionId)).bind fun r =>
       if !r.hasScrollbar then none
-      else (scrollbarGeometry r.bounds r.limitY r.offsetY).map fun geom =>
-        { drag with geom }
+      else (scrollbarGeometry r.bounds r.limitY r.offsetY).bind fun geom =>
+        if !geom.isDraggable then none
+        else if geom.sameTrackMetrics drag.geom && drag.lastDispatchedOffset.all (· == r.offsetY) then
+          some { drag with geom }
+        else
+          some {
+            drag with
+            geom
+            grabOffsetSub := drag.lastPy - geom.thumbRectSub.y
+            lastDispatchedOffset := some r.offsetY
+          }
 
-/-- Find the topmost scrollable `ScrollRegion` with a visible scrollbar whose right-edge gutter contains `(px, py)`. -/
-def hitTestScrollbar (regions : List ScrollRegion) (px py : Int) :
+/-- Find the topmost draggable `ScrollRegion` (`travelSub > 0`) admitted by `admits` with a visible
+scrollbar whose right-edge gutter contains `(px, py)`. -/
+def hitTestScrollbar (regions : List ScrollRegion) (px py : Int)
+    (admits : EntityId → Bool := fun _ => true) :
     Option (ScrollRegion × ScrollbarGeometry) :=
   regions.foldl (fun acc r =>
-    if !r.hasScrollbar then acc
+    if !r.hasScrollbar || !admits r.id then acc
     else match scrollbarGeometry r.bounds r.limitY r.offsetY with
-    | some g => if g.trackRectSub.contains px py then some (r, g) else acc
+    | some g => if g.isDraggable && g.trackRectSub.contains px py then some (r, g) else acc
     | none => acc) none
 
 abbrev FrameView := Text.GlyphAtlasCache × Color × Scene × List (EntityId × Rect) × List EntityId
@@ -155,6 +173,12 @@ structure RuntimeState (σ : Type) where
       even if focus returns to the same `EntityId` within the same `pumpEvents` batch. -/
   imeCyclePending : Bool := false
   hoveredEntity : Option EntityId := none
+  /-- Latest surface-local logical pointer position (`SubPx`), cleared on `.pointerLeave` and used
+      to reconcile `hoveredEntity` whenever `stepFrameWithRegions` publishes updated `hitRegions`. -/
+  lastPointerSub : Option (Int × Int) := none
+  /-- Pointer coordinate already granted one post-publication hover repaint in the current pointer/layout
+      epoch (prevents infinite oscillation on pathological hover-mutating views, `Quorum Q6-8`). -/
+  hoverReconciledFor : Option (Int × Int) := none
   hitRegions : List (EntityId × Rect) := []
   scrollRegions : List ScrollRegion := []
   activeScrollbarDrag : Option ScrollbarDragState := none
@@ -226,20 +250,26 @@ def entityDeviceRect (rt : RuntimeState σ) (id : EntityId) : Rect :=
   | some (_, r) => roundRectOut rt.wayland.scale120 r
   | none => rt.viewportDeviceRect
 
-/-- Whether `id` is focusable in the latest layout or was just focused programmatically by
-`focusChange` before the next `view` pass rebuilt `focusableOrder`. -/
+/-- Whether `id` is admitted by the active modal trap and present in the latest published
+`focusableOrder` (or was just requested by `focusChange` via `pendingFocusTarget` before the next `view`). -/
 @[inline] def isFocusPresent (rt : RuntimeState σ) (id : EntityId) : Bool :=
-  rt.focusableOrder.isEmpty || rt.focusableOrder.contains id || rt.pendingFocusTarget == some id
+  rt.focus.admits id && (rt.focusableOrder.contains id || rt.pendingFocusTarget == some id)
 
-/-- Update modal focus traps; whenever traps change (e.g. a modal/menu opens or closes),
-cancel any active scrollbar drag and pressed entity and damage the viewport. -/
+/-- Update modal focus traps via `FocusState.setTraps` (evicting any disallowed `focus.owner`);
+whenever traps or focus ownership change, cancel any active scrollbar drag / disallowed press and damage the viewport. -/
 def applyFocusTraps (rt : RuntimeState σ) (traps' : List (List EntityId)) : RuntimeState σ :=
-  if traps' != rt.focus.traps then
+  let focus' := rt.focus.setTraps traps'
+  let drag' := if traps' != rt.focus.traps then none
+    else rt.activeScrollbarDrag.filter (fun d => focus'.admits d.regionId)
+  let pressed' := if traps' != rt.focus.traps then none
+    else rt.pressedEntity.filter focus'.admits
+  if traps' != rt.focus.traps || focus'.owner != rt.focus.owner ||
+      drag' != rt.activeScrollbarDrag || pressed' != rt.pressedEntity then
     { rt with
-      focus := { rt.focus with traps := traps' }
-      pendingFocusTarget := none
-      activeScrollbarDrag := none
-      pressedEntity := none
+      focus := focus'
+      pendingFocusTarget := rt.pendingFocusTarget.filter focus'.admits
+      activeScrollbarDrag := drag'
+      pressedEntity := pressed'
       damage := Damage.add rt.damage rt.viewportDeviceRect }
   else rt
 
@@ -286,14 +316,20 @@ def requestFocus (rt : RuntimeState σ) (entityId : EntityId) (focusRect : Rect)
 /-- Apply one `Event` to the runtime state and invoke the application's event reducer `onEvent`. -/
 def stepEvent (rt : RuntimeState σ) (onEvent : σ → Event → σ × Damage) (ev : Event) :
     RuntimeState σ :=
-  -- Consume pointer press/move/release when interacting with an overlay scrollbar so
-  -- dragging never clicks, focuses, or activates underlying rows/widgets.
+  let rt := match ev with
+    | .pointerMove px py | .pointerButton px py _ _ =>
+      { rt with lastPointerSub := some (px, py), hoverReconciledFor := none }
+    | .pointerLeave => { rt with lastPointerSub := none, hoverReconciledFor := none }
+    | .resize .. | .scale .. => { rt with hoverReconciledFor := none }
+    | _ => rt
+  -- Consume pointer press/move/release when interacting with an admitted overlay scrollbar so
+  -- dragging never clicks, focuses, or activates underlying rows/widgets (nor escapes modal traps).
   match ev with
   | .pointerButton px py 0x110 true =>
-    if let some (region, geom) := hitTestScrollbar rt.scrollRegions px py then
+    if let some (region, geom) := hitTestScrollbar rt.scrollRegions px py rt.focus.admits then
       let (nextOff, grabOffsetSub) := geom.pointerPress region.offsetY px py
       let drag : ScrollbarDragState :=
-        { regionId := region.id, grabOffsetSub, lastPy := py, geom }
+        { regionId := region.id, grabOffsetSub, lastPy := py, geom, lastDispatchedOffset := some nextOff }
       let rt0 := { rt.clearFocusVisible with pressedEntity := none, activeScrollbarDrag := some drag }
       let (app', appDmg) := onEvent rt0.app (.scrollTo region.id nextOff)
       let finalDmg := appDmg.elim rt0.damage (Damage.add rt0.damage)
@@ -302,14 +338,16 @@ def stepEvent (rt : RuntimeState σ) (onEvent : σ → Event → σ × Damage) (
       stepEventNormal rt onEvent ev
   | .pointerMove _px py =>
     if let some drag := rt.activeScrollbarDrag then
-      if py == drag.lastPy then rt
+      if !rt.focus.admits drag.regionId then
+        stepEventNormal { rt with activeScrollbarDrag := none } onEvent ev
+      else if py == drag.lastPy then rt
       else
         let nextOff := drag.geom.offsetForThumbTop (py - drag.grabOffsetSub)
         let (app', appDmg) := onEvent rt.app (.scrollTo drag.regionId nextOff)
         let finalDmg := appDmg.elim rt.damage (Damage.add rt.damage)
         { rt with
           app := app'
-          activeScrollbarDrag := some { drag with lastPy := py }
+          activeScrollbarDrag := some { drag with lastPy := py, lastDispatchedOffset := some nextOff }
           damage := finalDmg }
     else
       stepEventNormal rt onEvent ev
@@ -364,19 +402,22 @@ where
         else if down then
           match hitTest rt.hitRegions px py with
           | some id =>
-            let r := (rt.hitRegions.find? (·.1 == id)).map (·.2) |>.getD rt.viewportDeviceRect
-            let devR := roundRectOut rt.wayland.scale120 r
-            let focused := if rt.focusableOrder.isEmpty || rt.focusableOrder.contains id then
-                rt.requestFocusWithVisibility id devR false
-              else rt.clearFocusVisible
-            let pending' := rt.pendingFocusTarget.filter (fun t => focused.focus.owner == some t)
-            { focused with pendingFocusTarget := pending', pressedEntity := some id }
+            if !rt.focus.admits id then
+              { rt.clearFocusVisible with pressedEntity := none }
+            else
+              let r := (rt.hitRegions.find? (·.1 == id)).map (·.2) |>.getD rt.viewportDeviceRect
+              let devR := roundRectOut rt.wayland.scale120 r
+              let focused := if rt.focusableOrder.contains id || rt.pendingFocusTarget == some id then
+                  rt.requestFocusWithVisibility id devR false
+                else rt.clearFocusVisible
+              let pending' := rt.pendingFocusTarget.filter (fun t => focused.focus.owner == some t)
+              { focused with pendingFocusTarget := pending', pressedEntity := some id }
           | none => rt.clearFocusVisible
         else
           match hitTest rt.hitRegions px py, rt.pressedEntity with
           | some id, some pressed =>
             let rt' := { rt with pressedEntity := none }
-            if id == pressed then
+            if id == pressed && rt'.focus.admits id then
               let (app', appDmg) := onEvent rt'.app (.activate id)
               let finalDmg := match appDmg with
                 | none => rt'.damage
@@ -394,9 +435,10 @@ where
         { rt with running := false, activeScrollbarDrag := none }
       | .key keysym mods state =>
         if state == .pressed || state == .repeated then
-          -- Tab is handled here so every screen shares one focus traversal policy.
-          if keysym == 0xff09 || keysym == 0xfe20 then
-            let reverse := keysym == 0xfe20 || mods &&& 1 != 0
+          let kmods := maskKeyMods mods
+          -- Plain Tab / Shift+Tab share one focus traversal policy; Ctrl/Alt/Logo+Tab pass through to the app.
+          if (keysym == 0xff09 || keysym == 0xfe20) && (kmods &&& 0xE) == 0 then
+            let reverse := keysym == 0xfe20 || (kmods &&& 1) != 0
             let focus' := cycleFocusRuntime rt.focus (if reverse then rt.focusableOrder.reverse else rt.focusableOrder)
             let dmg' :=
               if focus'.owner == rt.focus.owner && rt.focusVisible then rt.damage
@@ -422,9 +464,10 @@ where
                 if isInput && keysym == 0x20 then rt
                 else
                   let editorReturn := isInput && keysym != 0x20
-                  if state == .repeated then rt else
+                  let modsAllowed := if editorReturn then (kmods &&& 0xE) == 0 else kmods == 0
+                  if state == .repeated || !modsAllowed then rt else
                   let action := if editorReturn then
-                      Event.composerReturn (mods &&& 1 != 0)
+                      Event.composerReturn ((kmods &&& 1) != 0)
                     else Event.activate id
                   let (app', appDmg) := onEvent rt.app action
                   let finalDmg := match appDmg with
@@ -464,9 +507,10 @@ def effectiveEvent (rt : RuntimeState σ) (ev : Event) : Event :=
   | .pointerButton px py 0x110 false =>
     if rt.activeScrollbarDrag.isSome then ev
     else match hitTest rt.hitRegions px py, rt.pressedEntity with
-    | some id, some pressed => if id == pressed then .activate id else ev
+    | some id, some pressed => if id == pressed && rt.focus.admits id then .activate id else ev
     | _, _ => ev
   | .key keysym mods state =>
+    let kmods := maskKeyMods mods
     if (state == .pressed || state == .repeated) &&
         (keysym == 0xff0d || keysym == 0xff8d || keysym == 0x20) then
       match rt.focus.owner with
@@ -475,9 +519,12 @@ def effectiveEvent (rt : RuntimeState σ) (ev : Event) : Event :=
         else
           let isInput := isTextInputEntity id
           if isInput && keysym == 0x20 then ev
-          else if state == .repeated then ev
-          else if isInput then .composerReturn (mods &&& 1 != 0)
-          else .activate id
+          else
+            let editorReturn := isInput && keysym != 0x20
+            let modsAllowed := if editorReturn then (kmods &&& 0xE) == 0 else kmods == 0
+            if state == .repeated || !modsAllowed then ev
+            else if editorReturn then .composerReturn ((kmods &&& 1) != 0)
+            else .activate id
       | none => ev
     else ev
   | _ => ev
@@ -538,11 +585,13 @@ def applyEventRuns {σ : Type} (rt : RuntimeState σ) (runs : Array Wayland.Even
     (focusTraps : σ → List (List EntityId) := fun _ => [])
     (imeSessionKey : σ → String := fun _ => "")
     (clearPreedit : σ → σ × Bool := fun s => (s, false)) : RuntimeState σ := Id.run do
-  let mut st := rt
+  -- Reconcile active modal traps before reducing the first event (and even on empty batches, `Quorum Q6-1`).
+  let mut st := rt.applyFocusTraps (focusTraps rt.app)
   let mut imeContextSwitched :=
-    rt.imeCyclePending ||
-    (rt.lastImeOwner.isSome && rt.lastImeOwner != some externalTextOwner &&
-      (rt.focus.owner != rt.lastImeOwner || imeSessionKey rt.app != rt.lastImeContext))
+    st.imeCyclePending ||
+    (st.focus.owner != rt.focus.owner && rt.focus.owner.any isTextInputEntity) ||
+    (st.lastImeOwner.isSome && st.lastImeOwner != some externalTextOwner &&
+      (st.focus.owner != st.lastImeOwner || imeSessionKey st.app != st.lastImeContext))
   let mut suppressActivatedSpaceText := false
   for run in runs do
     st := { st with wayland := { st.wayland with axisSource := run.source } }
@@ -629,7 +678,38 @@ def stepFrameWithRegions {σ : Type} (rt : RuntimeState σ)
         framebuffer := ByteArray.empty }
     else st.vulkan
   let ((atlas', clearColor, scene, regions, focusOrder), scrollRegions) ← view { st with vulkan := vk0 }
-  let activeScrollbarDrag := reconcileScrollbarDrag st.activeScrollbarDrag scrollRegions
+  let activeScrollbarDrag := reconcileScrollbarDrag st.activeScrollbarDrag scrollRegions st.focus.admits
+  let prevHitRegions := st.hitRegions
+  let prevFocusOwner := st.focus.owner
+  let focusPub : FocusState :=
+    { st.focus with owner := prevFocusOwner.filter (fun id => st.focus.admits id && focusOrder.contains id) }
+  let pressedPub := st.pressedEntity.filter (fun id => focusPub.admits id && regions.any (·.1 == id))
+  let nextHover := st.lastPointerSub.bind (fun (px, py) => hitTest regions px py)
+  let pubRectFor (id : EntityId) : Rect :=
+    match (regions.find? (·.1 == id)).orElse (fun _ => prevHitRegions.find? (·.1 == id)) with
+    | some (_, r) => roundRectOut st.wayland.scale120 r
+    | none => st.viewportDeviceRect
+  let allowHoverRepaint :=
+    nextHover != st.hoveredEntity && (st.lastPointerSub.isNone || st.hoverReconciledFor != st.lastPointerSub)
+  let nextHoverReconciled :=
+    if allowHoverRepaint then st.lastPointerSub else st.hoverReconciledFor
+  let mut postPubDamage : Damage :=
+    if allowHoverRepaint then Damage.addHoverTransition none pubRectFor st.hoveredEntity nextHover
+    else none
+  let mut appPub := st.app
+  let mut imeCyclePub := st.imeCyclePending
+  if focusPub.owner != prevFocusOwner then
+    if st.lastImeOwner.isSome || prevFocusOwner.any isTextInputEntity then
+      imeCyclePub := true
+    if prevFocusOwner.any isTextInputEntity then
+      let (appCleared, cleared) := clearPreedit appPub
+      if cleared then
+        appPub := appCleared
+        postPubDamage := Damage.add postPubDamage st.viewportDeviceRect
+      else
+        let (appPre, dmgPre) := onEvent st appPub (.preedit "" 0 0)
+        appPub := appPre
+        postPubDamage := dmgPre.elim postPubDamage (Damage.add postPubDamage)
   -- Transfer the old surface into the painter; retaining it in `st` forces
   -- a framebuffer-sized copy even for a small in-place repaint.
   st := { st with vulkan := default }
@@ -650,22 +730,29 @@ def stepFrameWithRegions {σ : Type} (rt : RuntimeState σ)
       if didPresent then
         return {
           st with
+          app := appPub
           wayland := wlAfter
           vulkan := vkGpu
           atlas := atlasGpu
+          focus := focusPub
+          imeCyclePending := imeCyclePub
+          hoveredEntity := nextHover
+          hoverReconciledFor := nextHoverReconciled
+          pressedEntity := pressedPub
           hitRegions := regions
           scrollRegions
           activeScrollbarDrag
           focusableOrder := focusOrder
           pendingFocusTarget := none
-          damage := none
+          damage := postPubDamage
           forceFullRepaint := false
           framesRendered := st.framesRendered + 1
           presentCount := st.presentCount + 1
           lastFrameTotalNs := (frameT1 - frameT0).toUInt64
         }
       else
-        -- Swapchain recreation / zero-extent suspension: preserve damage so next frame retries
+        -- Swapchain recreation / zero-extent suspension: the user still sees the previous frame,
+        -- so retain the previously displayed interaction geometry until presentation succeeds (`Quorum Q6-2`).
         let retainedDamage :=
           if bw > 0 && bh > 0 then some ⟨0, 0, bw, bh⟩ else st.damage
         return {
@@ -673,11 +760,6 @@ def stepFrameWithRegions {σ : Type} (rt : RuntimeState σ)
           wayland := wlAfter
           vulkan := vkGpu
           atlas := atlasGpu
-          hitRegions := regions
-          scrollRegions
-          activeScrollbarDrag
-          focusableOrder := focusOrder
-          pendingFocusTarget := none
           damage := retainedDamage
           lastFrameTotalNs := (frameT1 - frameT0).toUInt64
         }
@@ -686,15 +768,21 @@ def stepFrameWithRegions {σ : Type} (rt : RuntimeState σ)
     let frameT1 ← IO.monoNanosNow
     return {
       st with
+      app := appPub
       wayland := wlAfter
       vulkan := vkCpu
       atlas := atlasGpu
+      focus := focusPub
+      imeCyclePending := imeCyclePub
+      hoveredEntity := nextHover
+      hoverReconciledFor := nextHoverReconciled
+      pressedEntity := pressedPub
       hitRegions := regions
       scrollRegions
       activeScrollbarDrag
       focusableOrder := focusOrder
       pendingFocusTarget := none
-      damage := none
+      damage := postPubDamage
       forceFullRepaint := false
       framesRendered := st.framesRendered + 1
       lastFrameTotalNs := (frameT1 - frameT0).toUInt64
@@ -705,14 +793,20 @@ def stepFrameWithRegions {σ : Type} (rt : RuntimeState σ)
   let frameT1 ← IO.monoNanosNow
   return {
     st with
+    app := appPub
     vulkan := vk'
     atlas := atlas'
+    focus := focusPub
+    imeCyclePending := imeCyclePub
+    hoveredEntity := nextHover
+    hoverReconciledFor := nextHoverReconciled
+    pressedEntity := pressedPub
     hitRegions := regions
     scrollRegions
     activeScrollbarDrag
     focusableOrder := focusOrder
     pendingFocusTarget := none
-    damage := none
+    damage := postPubDamage
     forceFullRepaint := false
     framesRendered := st.framesRendered + 1
     lastFrameTotalNs := (frameT1 - frameT0).toUInt64
@@ -836,6 +930,7 @@ def initRuntimeOn {σ : Type} (cfg : RuntimeConfig) (wl : Wayland.WaylandClient)
     mediumFont := medium
     semiboldFont := semibold
     focus := focus0
+    pendingFocusTarget := some 1
     windowFocused := true
     damage := initDmg
     sessionId := sid
@@ -994,7 +1089,7 @@ def runWindow {σ : Type} (rt0 : RuntimeState σ)
       let textOwner : Option EntityId :=
         if !rt.windowFocused then none
         else if external.isSome then some externalTextOwner
-        else rt.focus.owner.filter (fun id => isTextInputEntity id && (rt.focusableOrder.contains id || rt.pendingFocusTarget == some id))
+        else rt.focus.owner.filter (fun id => isTextInputEntity id && rt.isFocusPresent id)
       let imeCtx := imeSessionKey rt.app
       let imeWillDisableOrCycle :=
         rt.lastImeOwner.isSome && (rt.imeCyclePending || textOwner != rt.lastImeOwner || imeCtx != rt.lastImeContext)

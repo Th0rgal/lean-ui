@@ -9,6 +9,7 @@ import LeanUI.Runtime
 import LeanUI.Widgets.Composer
 import LeanUI.Kit.SidebarTree
 import LeanUI.Kit.CommandPalette
+import LeanUI.Kit.Shaper
 /-!
 # LeanUI.SelfTest — headless `Prim.image` and DMA-BUF import self-test (`lean-ui-selftest`)
 
@@ -138,6 +139,134 @@ def wordMotionAndSelectionSelfTest : IO Unit := do
   unless nbspRes.text == "foo\u00A0" do
     throw (IO.userError s!"NBSP merged words on Ctrl+Backspace: {reprStr nbspRes.text}")
   IO.println "lean-ui self-test: word motion, CapsLock hygiene, selection-aware insertNewline & surroundingUtf8"
+
+def wave6ReliabilityAndShadowSelfTest : IO Unit := do
+  let onAct := fun (seen : Array EntityId) (ev : Event) =>
+    match ev with
+    | .activate id => (seen.push id, none)
+    | _ => (seen, none)
+  -- D1: Modal trap opening evicts disallowed background owner; Enter & background click never escape trap.
+  let rtBg : Runtime.RuntimeState (Array EntityId) := {
+    app := #[]
+    wayland := { scale120 := 192 }
+    focus := { owner := some 101, traps := [] }
+    focusableOrder := [101, 202]
+    hitRegions := [(101, ⟨0, 0, 6400, 2000⟩), (202, ⟨0, 3000, 6400, 2000⟩)] }
+  let rtTrapped := rtBg.applyFocusTraps [[202]]
+  let rtAfterEnter := rtTrapped.stepEvent onAct (.key 0xff0d 0 .pressed)
+  let rtBgClick := (rtTrapped.stepEvent onAct (.pointerButton 640 640 0x110 true)).stepEvent onAct
+    (.pointerButton 640 640 0x110 false)
+  unless rtTrapped.focus.owner.isNone && rtAfterEnter.app.isEmpty && rtBgClick.app.isEmpty do
+    throw (IO.userError s!"Wave 6 D1 modal trap leaked activation: enter={rtAfterEnter.app} click={rtBgClick.app}")
+  -- D2 & D2b: Empty focusableOrder blocks removed widget activation; Ctrl+Tab & Ctrl+Space do not hijack.
+  let rtRemoved : Runtime.RuntimeState (Array EntityId) := {
+    app := #[], focus := { owner := some 101 }, focusableOrder := [], hitRegions := [] }
+  let rtRemovedEnter := rtRemoved.stepEvent onAct (.key 0xff0d 0 .pressed)
+  let rtCtrlTab := rtBg.stepEvent onAct (.key 0xff09 2 .pressed)
+  let rtCtrlSpace := rtBg.stepEvent onAct (.key 0x20 2 .pressed)
+  unless rtRemovedEnter.app.isEmpty && rtCtrlTab.focus.owner == some 101 && rtCtrlSpace.app.isEmpty do
+    throw (IO.userError "Wave 6 D2/D2b empty focusableOrder or Ctrl+Tab/Ctrl+Space guard failed")
+  -- D3: Extended grapheme clusters (`e + U+0301` and `👨‍👩‍👧‍👦`) stay atomic under motion, deletion & stops.
+  let comb := "e\u0301"
+  let fam := "👨‍👩‍👧‍👦"
+  for sample in [comb, fam] do
+    let n := sample.length
+    let bEnd : Widgets.ComposerBuffer := { text := sample, cursorOffset := n }
+    let bStart : Widgets.ComposerBuffer := { text := sample, cursorOffset := 0 }
+    let some bLeft := bEnd.editKey? 0xff51 0 | throw (IO.userError "grapheme Left failed")
+    let some bRight := bStart.editKey? 0xff53 0 | throw (IO.userError "grapheme Right failed")
+    let some bBs := bEnd.editKey? 0xff08 0 | throw (IO.userError "grapheme Backspace failed")
+    let some bDel := bStart.editKey? 0xffff 0 | throw (IO.userError "grapheme Delete failed")
+    let (lines, _, _) := wrapInlineRuns 0 (pxToSub 18)
+      (Widgets.buildComposerEditorRuns [Widgets.composerSynthRun {} sample])
+    let stops := (editorRows lines n).headD default |>.stops.map Prod.fst
+    unless bLeft.cursorOffset == 0 && bRight.cursorOffset == n &&
+        bBs.text.isEmpty && bDel.text.isEmpty && stops == [0, n] do
+      throw (IO.userError s!"Wave 6 D3 grapheme split on {reprStr sample}: stops={stops}")
+  -- D5: 200-char unbroken URL emergency-wraps within maxWidthSub and keeps end caret reachable.
+  let url := "https://example.test/" ++ String.ofList (List.replicate 179 'a')
+  let (urlLines, urlMaxW, _) := wrapInlineRuns 7680 (pxToSub 18)
+    (Widgets.buildComposerEditorRuns [Widgets.composerSynthRun {} url])
+  let urlRows := editorRows urlLines url.length
+  let endRow := urlRows[editorRowIndex urlRows url.length]!
+  let endCaretX := resolveRowCaretX endRow url.length
+  unless urlLines.length > 1 && urlMaxW ≤ 7680 && endCaretX ≤ 7680 do
+    throw (IO.userError s!"Wave 6 D5 unbroken URL overflowed: lines={urlLines.length} maxW={urlMaxW} endX={endCaretX}")
+  -- D6: Non-monotone RTL stop table round-trips click -> caret X (`(scalar 0, xSub 2312)` -> `58 dev px` @ 1.6x).
+  let rtlRow : EditorRow := {
+    start := 0
+    stops := [(5, 0), (4, 462), (3, 924), (2, 1386), (1, 1848), (0, 2312), (6, 2774), (11, 5000)]
+    top := 0, height := pxToSub 18 }
+  let clickedScalar := hitTestEditorRowX rtlRow 2312
+  let paintedXSub := resolveRowCaretX rtlRow clickedScalar
+  unless clickedScalar == 0 && paintedXSub == 2312 && roundDev 192 paintedXSub == 58 do
+    throw (IO.userError s!"Wave 6 D6 RTL caret round-trip failed: scalar={clickedScalar} xSub={paintedXSub}")
+  -- D7 & D9: Shrinking content mid-drag rebases monotonically; zero-travel short scrollbar never captures drag.
+  let bounds100 : Rect := ⟨0, 0, 6400, 6400⟩
+  let some g12800 := scrollbarGeometry bounds100 12800 6400 | throw (IO.userError "missing g12800")
+  let (_, grab0) := g12800.pointerPress 6400 6200 2859
+  let drag0 : Runtime.ScrollbarDragState := { regionId := 1, grabOffsetSub := grab0, lastPy := 2859, geom := g12800 }
+  let shrunkReg : Runtime.ScrollRegion := { id := 1, bounds := bounds100, limitY := 6400, offsetY := 6400 }
+  let some dragRebased := Runtime.reconcileScrollbarDrag (some drag0) [shrunkReg]
+    | throw (IO.userError "expected rebased drag")
+  let nextOffDown := dragRebased.geom.offsetForThumbTop (2923 - dragRebased.grabOffsetSub)
+  unless nextOffDown == 6400 do
+    throw (IO.userError s!"Wave 6 D7 shrunk scrollbar drag jumped upward to {nextOffDown}")
+  let shortReg : Runtime.ScrollRegion := { id := 2, bounds := ⟨0, 0, 6400, 18 * 64⟩, limitY := 12800, offsetY := 6400 }
+  unless (Runtime.hitTestScrollbar [shortReg] 6200 512).isNone do
+    throw (IO.userError "Wave 6 D9 zero-travel short scrollbar captured pointer hit")
+  -- D8: Geometry publication reconciles `hoveredEntity` at stationary `lastPointerSub`.
+  let rtHov0 : Runtime.RuntimeState Unit := {
+    app := (), wayland := { headless := true, pendingW := 200, pendingH := 100, scale120 := 120 }
+    vulkan := ← Vulkan.initVulkan 200 100
+    hitRegions := [(103, ⟨100 * 64, 10 * 64, 50 * 64, 30 * 64⟩)]
+    damage := some ⟨0, 0, 200, 100⟩ }
+  let rtHov1 := rtHov0.stepEvent (fun _ _ => ((), none)) (.pointerMove (110 * 64) (20 * 64))
+  let rtHov2 ← Runtime.stepFrame rtHov1 (fun _ _ => ((), none)) fun st =>
+    pure (st.atlas, 0x282828FF, #[], [(103, ⟨160 * 64, 10 * 64, 30 * 64, 30 * 64⟩)], [103])
+  Vulkan.shutdownVulkan rtHov2.vulkan
+  unless rtHov1.hoveredEntity == some 103 && rtHov2.hoveredEntity.isNone do
+    throw (IO.userError s!"Wave 6 D8 post-publication hover stale: {reprStr rtHov2.hoveredEntity}")
+  -- Shadow optimization: C11 `blurShadowMask` matches 4-channel `blurBackdrop` byte-for-byte across radii.
+  for (mw, mh, sig) in [(32, 24, 1), (48, 36, 3), (64, 40, 8), (53, 29, 12)] do
+    let (mask, _) := Vulkan.rasterizeScene mw mh 0x00000000 {}
+      #[.quad ⟨6, 5, (mw - 12 : Int), (mh - 10 : Int)⟩ 0xFFFFFFFF 6 0 0]
+    let refBlur := Vulkan.blurBackdrop mask mw mh sig
+    let fastBlur := Vulkan.blurShadowMask mask mw mh sig
+    let pureBlur := Vulkan.blurShadowMaskPure mask mw mh sig
+    unless fastBlur == refBlur && pureBlur == refBlur do
+      throw (IO.userError s!"Wave 6 shadow alpha blur mismatch at {(mw, mh, sig)}")
+  -- Quorum Q6-1..Q6-14 + Muse H1/H2/M1 checks:
+  -- (a) Modal trap blocks background scrollbar press; external offset jump rebases mid-drag;
+  -- (b) Hover-mutating view terminates repaint after 1 post-publication hover reconciliation!
+  let bgSb : Runtime.ScrollRegion := { id := 1, bounds := bounds100, limitY := 12800, offsetY := 6400 }
+  let rtModalSb : Runtime.RuntimeState (Array EntityId) := {
+    app := #[], focus := { owner := some 202, traps := [[202]] }, scrollRegions := [bgSb] }
+  let rtModalSbPressed := rtModalSb.stepEvent (fun seen ev =>
+    match ev with | .scrollTo id _ => (seen.push id, none) | _ => (seen, none))
+    (.pointerButton 6200 512 0x110 true)
+  unless rtModalSbPressed.app.isEmpty && rtModalSbPressed.activeScrollbarDrag.isNone do
+    throw (IO.userError "Wave 6 Muse-H1 modal trap leaked background scrollbar capture")
+  let dragExt : Runtime.ScrollbarDragState := {
+    regionId := 1, grabOffsetSub := grab0, lastPy := 2859, geom := g12800, lastDispatchedOffset := some 6400 }
+  let some dragExtRebased := Runtime.reconcileScrollbarDrag (some dragExt)
+    [{ id := 1, bounds := bounds100, limitY := 12800, offsetY := 12800 }]
+    | throw (IO.userError "expected external-offset rebased drag")
+  unless dragExtRebased.geom.offsetForThumbTop (2923 - dragExtRebased.grabOffsetSub) == 12800 do
+    throw (IO.userError "Wave 6 Q6-9 external offset jump reversed drag")
+  let mut rtOsc : Runtime.RuntimeState Unit := {
+    app := (), wayland := { headless := true, pendingW := 100, pendingH := 100, scale120 := 120 }
+    vulkan := ← Vulkan.initVulkan 100 100
+    lastPointerSub := some (10 * 64, 10 * 64)
+    damage := some ⟨0, 0, 100, 100⟩ }
+  for _ in [0:4] do
+    rtOsc ← Runtime.stepFrame rtOsc (fun _ _ => ((), none)) fun st =>
+      let regs := if st.hoveredEntity.isNone then [(103, ⟨0, 0, 40 * 64, 40 * 64⟩)] else []
+      pure (st.atlas, 0x282828FF, #[], regs, [103])
+  Vulkan.shutdownVulkan rtOsc.vulkan
+  unless rtOsc.quiescentSkips ≥ 2 && !needsRedraw rtOsc.damage do
+    throw (IO.userError s!"Wave 6 Q6-8 hover-mutating view oscillated: skips={rtOsc.quiescentSkips}")
+  IO.println "lean-ui self-test: Wave 6 modal traps, graphemes, URL wrap, RTL caret, scrollbar rebase & alpha shadow blur"
 
 /-- Compare every intermediate recency ordering and lookup to the existing list model.
 The short hash space also exercises collisions and replacing a value at an existing hash. -/
@@ -407,6 +536,7 @@ def main : IO UInt32 := do
     LeanUI.SelfTest.hoverDamageSelfTest
     LeanUI.SelfTest.runtimeLifecycleSelfTest
     LeanUI.SelfTest.wordMotionAndSelectionSelfTest
+    LeanUI.SelfTest.wave6ReliabilityAndShadowSelfTest
     LeanUI.SelfTest.indexedLruSelfTest
     LeanUI.jsonSelfTest
     LeanUI.WebView.selfTest

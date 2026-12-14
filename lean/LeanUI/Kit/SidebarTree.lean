@@ -149,7 +149,9 @@ def insertText (ir : InlineRenameState) (raw : String) : InlineRenameState :=
     c.toNat ≥ 0x20 && c.toNat != 0x7f && c != '\t' && c != '\n' && c != '\r'
   if clean.isEmpty then { ir with preedit := "" }
   else if ir.selectAll then
-    let capped := clean.take 200
+    let cleanArr := clean.toArray
+    let capLen := if cleanArr.size ≤ 200 then cleanArr.size else snapToGraphemeStart cleanArr 200
+    let capped := clean.take capLen
     { ir with
       text := String.ofList capped
       cursor := capped.length
@@ -158,8 +160,12 @@ def insertText (ir : InlineRenameState) (raw : String) : InlineRenameState :=
   else
     let cs := ir.text.toList
     let cur := min ir.cursor cs.length
-    let merged := (cs.take cur ++ clean ++ cs.drop cur).take 200
-    let nextCur := min merged.length (cur + clean.length)
+    let full := cs.take cur ++ clean ++ cs.drop cur
+    let fullArr := full.toArray
+    let capLen := if fullArr.size ≤ 200 then fullArr.size else snapToGraphemeStart fullArr 200
+    let merged := full.take capLen
+    let mergedArr := merged.toArray
+    let nextCur := snapToGraphemeEnd mergedArr (min merged.length (cur + clean.length))
     { ir with
       text := String.ofList merged
       cursor := nextCur
@@ -209,16 +215,16 @@ def onKey (ir : InlineRenameState) (sym mods : UInt32) : KeyOutcome :=
     let cur := min ir.cursor cs.size
     let nextCur :=
       if ir.selectAll then 0
-      else if wordMod then prevWordPos cs cur
-      else cur - min 1 cur
+      else if wordMod then prevWordGraphemePos cs cur
+      else prevGraphemePos cs cur
     .editing { ir with cursor := nextCur, selectAll := false }
   else if sym == 0xff53 then -- Right (or Ctrl/Alt+Right word jump)
     let cs := ir.text.toList.toArray
     let cur := min ir.cursor cs.size
     let nextCur :=
       if ir.selectAll then cs.size
-      else if wordMod then nextWordPos cs cur
-      else min cs.size (cur + 1)
+      else if wordMod then nextWordGraphemePos cs cur
+      else nextGraphemePos cs cur
     .editing { ir with cursor := nextCur, selectAll := false }
   else if sym == 0xff50 then -- Home
     .editing { ir with cursor := 0, selectAll := false }
@@ -234,8 +240,9 @@ def onKey (ir : InlineRenameState) (sym mods : UInt32) : KeyOutcome :=
       let cur := min ir.cursor arr.size
       if cur == 0 then .editing ir
       else
-        let prev := if wordMod || lower == 0x77 then prevWordPos arr cur else cur - 1
-        let nextCs := cs.take prev ++ cs.drop cur
+        let prev := if wordMod || lower == 0x77 then prevWordGraphemePos arr cur else prevGraphemePos arr cur
+        let endCur := snapToGraphemeEnd arr cur
+        let nextCs := cs.take prev ++ cs.drop endCur
         .editing { ir with text := String.ofList nextCs, cursor := prev, selectAll := false }
   else if sym == 0xffff then -- Delete (or Ctrl/Alt+Delete word delete)
     if ir.selectAll then .editing { ir with text := "", cursor := 0, selectAll := false }
@@ -245,9 +252,10 @@ def onKey (ir : InlineRenameState) (sym mods : UInt32) : KeyOutcome :=
       let cur := min ir.cursor arr.size
       if cur ≥ arr.size then .editing ir
       else
-        let nxt := if wordMod then nextWordPos arr cur else cur + 1
-        let nextCs := cs.take cur ++ cs.drop nxt
-        .editing { ir with text := String.ofList nextCs, cursor := cur, selectAll := false }
+        let startCur := snapToGraphemeStart arr cur
+        let nxt := if wordMod then nextWordGraphemePos arr cur else nextGraphemePos arr cur
+        let nextCs := cs.take startCur ++ cs.drop nxt
+        .editing { ir with text := String.ofList nextCs, cursor := startCur, selectAll := false }
   else
     .editing ir
 
