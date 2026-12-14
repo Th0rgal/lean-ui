@@ -217,6 +217,20 @@ theorem emptyOrder_and_modalTrap_block_actual_reducer_dispatch :
     batchSb.app = #[] ∧ batchSb.activeScrollbarDrag = none := by
   decide
 
+/-- The `Runtime.stepFrame` compatibility default `(focusTraps := fun _ => rt.focus.traps)` preserves
+    any pre-populated confined modal `rt.focus` (`07_modal_search`, `08_modal_confirm`) on quiescent
+    empty event batches with `damage = none` (`0` spurious redraws in `--bench` / golden runners). -/
+theorem stepFrame_preserves_prepopulated_modal_traps_quiescent :
+    let modalFocus : FocusState := { owner := some 701, traps := [[701, 702, 703]] }
+    let rt : Runtime.RuntimeState Unit := {
+      app := (), focus := modalFocus, focusableOrder := [701, 702, 703], damage := none }
+    let after := Runtime.applyEventRuns rt #[] (fun _ s _ => (s, none))
+      (focusTraps := fun _ => rt.focus.traps)
+    after.focus = modalFocus ∧
+    after.damage = none ∧
+    needsRedraw after.damage = false := by
+  decide
+
 /-! ## 2. Extended Grapheme Cluster Segmentation & Motion/Deletion (D3) -/
 
 theorem isGraphemeBoundaryAt_zero_and_ge (chars : Array Char) (idx : Nat) :
@@ -431,6 +445,7 @@ theorem icu78_multiscript_and_midcluster_quorum_suite :
     boundaries "\u1780\u17B6" = [0, 2] ∧
     boundaries "\u1820\u180B" = [0, 2] ∧
     boundaries "\u0600a" = [0, 2] ∧
+    boundaries "\u0D4E\u0D2E" = [0, 2] ∧
     boundaries "a\u2028\u0301b" = [0, 1, 2, 3, 4] ∧
     prevWordPos "-\u0301a".toList.toArray 3 = 1 ∧
     prevWordGraphemePos "-\u0301a".toList.toArray 3 = 0 ∧

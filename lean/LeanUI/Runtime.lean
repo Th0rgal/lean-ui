@@ -812,10 +812,14 @@ def stepFrameWithRegions {σ : Type} (rt : RuntimeState σ)
     lastFrameTotalNs := (frameT1 - frameT0).toUInt64
   }
 
-/-- Frame tick for views without independently scrollable input regions. -/
+/-- Frame tick for views without independently scrollable input regions.
+    Preserves any modal `rt.focus.traps` pre-populated on `rt` when no explicit `focusTraps`
+    callback is supplied (e.g. `LeanUIDemo` modal golden & quiescence benchmarks). -/
 def stepFrame {σ : Type} (rt : RuntimeState σ) (onEvent : σ → Event → σ × Damage)
-    (view : RuntimeState σ → IO FrameView) : IO (RuntimeState σ) :=
-  stepFrameWithRegions rt (fun _ => onEvent) fun st => do return (← view st, [])
+    (view : RuntimeState σ → IO FrameView)
+    (focusTraps : σ → List (List EntityId) := fun _ => rt.focus.traps) : IO (RuntimeState σ) :=
+  stepFrameWithRegions rt (fun _ => onEvent) (fun st => do return (← view st, []))
+    (focusTraps := focusTraps)
 
 /-- Build the canonical Orb Desktop canary scene. -/
 def buildCanaryScene (rt : RuntimeState Unit) :

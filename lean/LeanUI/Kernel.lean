@@ -418,11 +418,16 @@ def kineticBrakeThresholdMilliPxPerMs : Nat := 200
   n == 0x200B || (0x200E ≤ n && n ≤ 0x200F) || (0x2028 ≤ n && n ≤ 0x202E) ||
   (0x2060 ≤ n && n ≤ 0x206F) || n == 0xFEFF || (0xFFF9 ≤ n && n ≤ 0xFFFB)
 
-/-- UAX #29 `Prepend` (`GCB = Prepend`, GB9b: `Prepend ×` non-control): Arabic/Syriac/Indic subtending marks. -/
+/-- UAX #29 `Prepend` (`GCB = Prepend`, GB9b: `Prepend ×` non-control): complete Unicode `Prepend`
+    class including Arabic/Syriac/Kaithi subtending marks, Malayalam dot reph (`U+0D4E`), and Brahmic
+    cluster-initial repha/jihvamuliya signs (`U+111C2..U+11F02`). -/
 @[inline] def isGraphemePrepend (c : Char) : Bool :=
   let n := c.toNat
   (0x0600 ≤ n && n ≤ 0x0605) || n == 0x06DD || n == 0x070F ||
-  (0x0890 ≤ n && n ≤ 0x0891) || n == 0x08E2 || n == 0x110BD || n == 0x110CD
+  (0x0890 ≤ n && n ≤ 0x0891) || n == 0x08E2 || n == 0x0D4E ||
+  n == 0x110BD || n == 0x110CD || (0x111C2 ≤ n && n ≤ 0x111C3) ||
+  n == 0x1193F || n == 0x11941 || n == 0x11A3A ||
+  (0x11A84 ≤ n && n ≤ 0x11A89) || n == 0x11D46 || n == 0x11F02
 
 /-- Hangul Jamo & precomposed syllable classes for UAX #29 GB6–GB8 (`L`, `V`, `T`, `LV`, `LVT`). -/
 @[inline] def isHangulL (c : Char) : Bool :=
