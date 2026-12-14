@@ -59,6 +59,7 @@ void orb_input_reset_resize(void);
 /* host_ime.c: text-input-v3 batches from LeanUI as the web view's input method context */
 void orb_ime_attach(WebKitWebView *web);
 void orb_ime_input(uint32_t kind, uint32_t a, uint32_t b, const char *text, size_t len);
+void orb_ime_reset_crash(void);
 
 /* host_clipboard.c: Wayland clipboard bridge (wl-copy / wl-paste) */
 void orb_clipboard_init(WPEDisplay *display);

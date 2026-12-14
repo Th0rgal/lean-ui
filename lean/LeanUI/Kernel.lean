@@ -255,4 +255,25 @@ end HashCache
 @[inline] def focusBorderDamage (before after : Bool) (rect : Rect) : Damage :=
   if before == after then none else Damage.add none rect
 
+/-- Convert a `SubPx` (`1/64` logical px) hit-region rectangle to a non-empty surface-local
+logical-pixel rectangle for `zwp_text_input_v3.set_cursor_rectangle`. -/
+@[inline] def subRectToImeLogical (r : Rect) : Rect :=
+  { x := r.x / (subPerPx : Int)
+    y := r.y / (subPerPx : Int)
+    w := max 1 ((r.w + (subPerPx : Int) - 1) / (subPerPx : Int))
+    h := max 1 ((r.h + (subPerPx : Int) - 1) / (subPerPx : Int)) }
+
+/-- Resolve the surface-local logical-pixel IME cursor rectangle for either an app-drawn field
+(`externalOwner`) or a native focused `LeanUI` text input (`hitRegions` in `SubPx`). -/
+def resolveImeCaretRect (externalOwner : EntityId) (textOwner : Option EntityId)
+    (external : Option Rect) (hitRegions : List (EntityId × Rect)) : Option Rect :=
+  if textOwner == some externalOwner then external
+  else match textOwner with
+    | some id => (hitRegions.find? (·.1 == id)).map (fun (_, sr) => subRectToImeLogical sr)
+    | none => none
+
+/-- Drop transient pointer press / scrollbar drag ownership whenever the window loses focus. -/
+@[inline] def retainOnFocus {α : Type} (focused : Bool) (cur : Option α) : Option α :=
+  if focused then cur else none
+
 end LeanUI

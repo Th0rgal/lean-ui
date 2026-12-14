@@ -56,6 +56,38 @@ def hoverDamageSelfTest : IO Unit := do
     throw (IO.userError "hover damage: expected scoped enter, idle, switch, and leave")
   IO.println "lean-ui self-test: scoped hover damage and same-entity quiescence"
 
+def runtimeLifecycleSelfTest : IO Unit := do
+  -- 1. Focus loss mid-press must clear `pressedEntity` so returning and releasing never ghost-activates.
+  let rt0 : Runtime.RuntimeState (Array EntityId) := {
+    app := #[]
+    wayland := { scale120 := 192 }
+    hitRegions := [(42, ⟨10 * 64, 10 * 64, 80 * 64, 30 * 64⟩)]
+    focusableOrder := [42] }
+  let onEv := fun (seen : Array EntityId) (ev : Event) =>
+    match ev with
+    | .activate id => (seen.push id, none)
+    | _ => (seen, none)
+  let pressed := rt0.stepEvent onEv (.pointerButton (20 * 64) (20 * 64) 0x110 true)
+  let blurred := pressed.stepEvent onEv (.windowFocus false)
+  let refocused := blurred.stepEvent onEv (.windowFocus true)
+  let released := refocused.stepEvent onEv (.pointerButton (20 * 64) (20 * 64) 0x110 false)
+  unless pressed.pressedEntity == some 42 && blurred.pressedEntity.isNone && released.app.isEmpty do
+    throw (IO.userError s!"focus loss mid-press fired ghost activation: {released.app}")
+  -- 2. Scale hot-switch (`1.6x -> 2.0x`) clears active scrollbar drag geometry.
+  let some dragGeom := scrollbarGeometry ⟨0, 0, 612 * 64, 400 * 64⟩ (1000 * 64) 0
+    | throw (IO.userError "expected scrollbar geometry")
+  let dragging := { rt0 with
+    activeScrollbarDrag := some { regionId := 9, grabOffsetSub := 10, lastPy := 10, geom := dragGeom } }
+  let rescaled := dragging.stepEvent onEv (.scale 240)
+  unless rescaled.activeScrollbarDrag.isNone && rescaled.wayland.scale120 == 240 do
+    throw (IO.userError "scale hot-switch failed to clear activeScrollbarDrag")
+  -- 3. Native focused text inputs resolve a non-empty surface-local logical IME cursor rectangle.
+  let caret := resolveImeCaretRect Runtime.externalTextOwner (some 5001) none
+    [(5001, ⟨240 * 64, 720 * 64, 600 * 64, 42 * 64⟩)]
+  unless caret == some ⟨240, 720, 600, 42⟩ do
+    throw (IO.userError s!"native IME cursor rect mismatch: {reprStr caret}")
+  IO.println "lean-ui self-test: focus-loss press reset, scale drag reset, and native IME cursor rect"
+
 /-- Compare every intermediate recency ordering and lookup to the existing list model.
 The short hash space also exercises collisions and replacing a value at an existing hash. -/
 def indexedLruSelfTest : IO Unit := do
@@ -322,6 +354,7 @@ def main : IO UInt32 := do
     unless same && !other do throw (IO.userError s!"fdSameFile: dup {same}, other buffer {other}")
     LeanUI.SelfTest.mixedScrollSelfTest
     LeanUI.SelfTest.hoverDamageSelfTest
+    LeanUI.SelfTest.runtimeLifecycleSelfTest
     LeanUI.SelfTest.indexedLruSelfTest
     LeanUI.jsonSelfTest
     LeanUI.WebView.selfTest

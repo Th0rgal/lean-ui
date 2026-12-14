@@ -3,11 +3,14 @@
  *   ORB_WEBVIEW_HOST=/path/orb-webview-host test-webview-host [out.ppm] */
 #define _GNU_SOURCE
 #include "lean_ui_webview_ipc.h"
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <time.h>
+#include <unistd.h>
 
 static char inbox[4096];
 static int failures;
@@ -101,6 +104,64 @@ static void input_text(LeanUiWvHost *h, uint32_t kind, int32_t a, int32_t b, uin
     lean_ui_wvh_send(h, ORB_WV_INPUT, ev, sizeof ev, text, text ? strlen(text) : 0);
 }
 #define input(h, kind, a, b, c) input_text(h, kind, a, b, c, NULL)
+
+static int kill_web_process(pid_t host_pid) {
+    char path[128], exe[4096];
+    snprintf(path, sizeof path, "/proc/%d/task/%d/children", host_pid, host_pid);
+    FILE *children = fopen(path, "r");
+    if (!children) return 0;
+    int pid, killed = 0;
+    while (!killed && fscanf(children, "%d", &pid) == 1 && pid > 0) {
+        int fd = (int)syscall(SYS_pidfd_open, pid, 0);
+        if (fd < 0) continue;
+        snprintf(path, sizeof path, "/proc/%d/exe", pid);
+        ssize_t len = readlink(path, exe, sizeof exe - 1);
+        if (len > 0) {
+            exe[len] = '\0';
+            const char *name = strrchr(exe, '/');
+            if (name && !strcmp(name + 1, "WPEWebProcess"))
+                killed = syscall(SYS_pidfd_send_signal, fd, SIGKILL, NULL, 0) == 0;
+        }
+        close(fd);
+    }
+    fclose(children);
+    return killed;
+}
+
+static void test_crash_recovery(LeanUiWvHost *h) {
+    static const char uri[] = "data:text/html,<!doctype html><input id=t><script>"
+        "const post=m=>window.webkit.messageHandlers.orbNative.postMessage(m);post('w4-ready')</script>";
+    const uint8_t fresh[3] = {128, 64, 32};
+    int ok = 0;
+    inbox[0] = '\0';
+    lean_ui_wvh_send(h, ORB_WV_LOAD_URI, uri, strlen(uri), NULL, 0);
+    check(wait_msg(h, "w4-ready\n", 10) && wait_msg(h, "{\"command\":\"__leanui_loaded\"}", 10),
+          "W4-5: crash fixture is loaded");
+    input(h, ORB_WV_IN_FOCUS, 1, 0, 0);
+    free(lean_ui_wvh_eval(h, "const field = document.getElementById('t');"
+        "field.addEventListener('compositionupdate', e => post('w4-preedit:' + e.data));"
+        "document.addEventListener('mousedown', e => { e.preventDefault(); post('w4-held:' + e.buttons); });"
+        "field.focus()", 5000, &ok, on_msg, NULL));
+    check(wait_msg(h, "\"__leanui_ime\",\"args\":{\"focus\":1", 10), "W4-5: input acquires IME focus");
+    input_text(h, ORB_WV_IN_IME_PREEDIT, 2, 2, 0, "ni");
+    check(wait_msg(h, "w4-preedit:ni\n", 10), "W4-5: composition is active before the crash");
+    input(h, ORB_WV_IN_BUTTON, 20, 20, 0x110 | 0x10000);
+    check(wait_msg(h, "w4-held:1\n", 10), "W4-5: primary button is held before the crash");
+
+    inbox[0] = '\0';
+    int killed = kill_web_process(h->pid);
+    check(killed, "W4-5: SIGKILL the host's WPEWebProcess");
+    if (!killed) return;
+    check(wait_msg(h, "\"__leanui_ime\",\"args\":{\"focus\":0", 10), "W4-5: crash resets IME focus");
+    check(wait_msg(h, "{\"command\":\"__leanui_loaded\"}", 30) && wait_msg(h, "w4-ready\n", 10),
+          "W4-5: host automatically reloads the document");
+    free(lean_ui_wvh_eval(h, "document.addEventListener('mousemove', e => {"
+        "post('w4-move:' + e.buttons); document.body.style.background = 'rgb(128,64,32)'; }, {once:true})",
+        5000, &ok, on_msg, NULL));
+    input(h, ORB_WV_IN_MOVE, 60, 40, 0);
+    check(wait_frame(h, 632, 320, 600, 300, fresh, 10), "W4-5: fresh input drives a new frame");
+    check(wait_msg(h, "w4-move:0\n", 5), "W4-5: first motion after reload has no held buttons");
+}
 
 static const char *page =
     "<!doctype html><html><body style='margin:0;background:#ff0000'>"
@@ -896,6 +957,8 @@ int main(int argc, char **argv) {
     inbox[0] = '\0';
     lean_ui_wvh_send(h, ORB_WV_LOAD_HTML, page, strlen(page), NULL, 0);
     check(wait_msg(h, "{\"command\":\"__leanui_loaded\"}", 10), "reloading the page emits __leanui_loaded again");
+
+    test_crash_recovery(h);
 
     if (argc > 1 && rgba) {
         FILE *f = fopen(argv[1], "wb");

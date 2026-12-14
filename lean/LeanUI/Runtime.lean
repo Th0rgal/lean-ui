@@ -338,13 +338,18 @@ where
         let sc := if s120 > 0 then s120 else 120
         let wl' := { rt.wayland with scale120 := sc }
         let (bw, bh) := wl'.deviceBufferSize
-        { rt with wayland := wl', forceFullRepaint := true, damage := Damage.add rt.damage { x := 0, y := 0, w := (bw : Int), h := (bh : Int) } }
+        { rt with
+          wayland := wl'
+          activeScrollbarDrag := none
+          forceFullRepaint := true
+          damage := Damage.add rt.damage { x := 0, y := 0, w := (bw : Int), h := (bh : Int) } }
       | .windowFocus f =>
         let dmg := focusBorderDamage rt.windowFocused f rt.viewportDeviceRect
         let d' := match dmg with | none => rt.damage | some r => Damage.add rt.damage r
         { rt with
           windowFocused := f
-          activeScrollbarDrag := if f then rt.activeScrollbarDrag else none
+          activeScrollbarDrag := retainOnFocus f rt.activeScrollbarDrag
+          pressedEntity := retainOnFocus f rt.pressedEntity
           damage := d' }
       | .pointerMove px py =>
         let hit := hitTest rt.hitRegions px py
@@ -1003,7 +1008,7 @@ def runWindow {σ : Type} (rt0 : RuntimeState σ)
         else pure wl
       let wasImeEnabled := wl.imeEnabled
       let wl ← Wayland.syncTextFocus wl textOwner.isSome
-      let caret := if textOwner == some externalTextOwner then external else none
+      let caret := resolveImeCaretRect externalTextOwner textOwner external rt.hitRegions
       let wl ← match caret with
         -- Also after a cycle or late `zwp_text_input_v3.enter`: disable/enable reset the rectangle.
         | some r => if (!wasImeEnabled && wl.imeEnabled) || caret != rt.lastImeRect || textOwner != rt.lastImeOwner || imeCtx != rt.lastImeContext then

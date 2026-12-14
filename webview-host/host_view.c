@@ -196,6 +196,8 @@ static void on_load(WebKitWebView *web, WebKitLoadEvent ev, gpointer data) {
 
 static void on_crash(WebKitWebView *web, WebKitWebProcessTerminationReason reason, gpointer data) {
     (void)data;
+    orb_input_reset_resize();
+    orb_ime_reset_crash();
     send_u32(ORB_WV_CRASHED, (uint32_t)reason);
     for (int i = 0; i < ORB_WV_MAX_HELD; i++) g_clear_object(&orb_host.held[i].buffer);
     webkit_web_view_reload(web);
