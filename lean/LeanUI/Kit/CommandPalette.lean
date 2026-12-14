@@ -329,15 +329,16 @@ def buildCommandPaletteWidget (theme : LeanUI.Theme) (vpWidthPx vpHeightPx : Nat
   }
   let cardBg : Color := if theme.isDark then 0x1E1E1ED8 else 0xF6F6F4EE
   let card : WidgetNode :=
-    WidgetNode.box
-      (BoxStyle.col 0
-        |>.withFixedSize cardW cardH
-        |>.withBg cardBg
-        |>.withRadius theme.radiusLg
-        |>.withBorder theme.borderWidth pal.border
-        |>.withShadow sh)
-      [searchBar, divider, listBox, footer]
-      (some paletteCardHitId)
+    WidgetNode.focusable paletteCardHitId <|
+      WidgetNode.box
+        (BoxStyle.col 0
+          |>.withFixedSize cardW cardH
+          |>.withBg cardBg
+          |>.withRadius theme.radiusLg
+          |>.withBorder theme.borderWidth pal.border
+          |>.withShadow sh)
+        [searchBar, divider, listBox, footer]
+        (some paletteCardHitId)
   WidgetNode.box
     (BoxStyle.col 0
       |>.withAlign .center

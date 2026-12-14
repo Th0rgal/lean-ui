@@ -40,6 +40,9 @@ def rowPlusHitBase : Nat := 820000
 /-- Base hit-region offset for a row's disclosure pill (`rowDisclosureHitBase + widgetId`). -/
 def rowDisclosureHitBase : Nat := 830000
 
+/-- Focusable text-input entity ID for an active in-place `InlineRenameState` editor (`isTextInputEntity`). -/
+def inlineRenameHitId : Nat := 810098
+
 /-- Scroll viewport entity ID for the sidebar roster. -/
 def sidebarScrollId : Nat := 810099
 
@@ -175,13 +178,70 @@ def insertText (ir : InlineRenameState) (raw : String) : InlineRenameState :=
 def setPreedit (ir : InlineRenameState) (pre : String) : InlineRenameState :=
   { ir with preedit := pre }
 
+/-- Proportional `SubPx` (`1/64` px) advance estimate per base scalar for `IBM Plex Sans 13px`
+fallback hit-testing when HarfBuzz-shaped `stops` are not supplied (`W7-3` cure). -/
+@[inline] def estimateRenameCharSub (c : Char) (avgCharPx : Nat := 7) : SubPx :=
+  let scale := max 1 avgCharPx
+  if c == 'i' || c == 'l' || c == 'I' || c == '1' || c == '!' || c == '.' ||
+      c == ',' || c == ':' || c == ';' || c == '|' || c == '\'' || c == '`' || c == ' ' then
+    (scale * 208) / 7
+  else if c == 'j' || c == 'f' || c == 't' || c == 'r' || c == '(' || c == ')' ||
+      c == '[' || c == ']' || c == '{' || c == '}' || c == '-' then
+    (scale * 288) / 7
+  else if c == 'W' || c == 'M' then
+    (scale * 736) / 7
+  else if c == 'w' || c == 'm' || c == '@' || c == '%' then
+    (scale * 640) / 7
+  else if c.toNat ≥ 0x1100 then
+    (scale * 1024) / 7
+  else
+    scale * subPerPx
+
+/-- Build UAX #29 grapheme-aligned `(scalarIdx, xSub)` caret stops by structural recursion. -/
+def renameGraphemeStopsAux (chars : Array Char) (avgCharPx : Nat) (idx curX : Nat) :
+    Nat → List (Nat × SubPx)
+  | 0 => [(min idx chars.size, curX)]
+  | fuel + 1 =>
+    if idx ≥ chars.size then [(chars.size, curX)]
+    else
+      let nxt := nextGraphemePos chars idx
+      let adv := estimateRenameCharSub chars[idx]! avgCharPx
+      if nxt ≤ idx then [(chars.size, curX)]
+      else (idx, curX) :: renameGraphemeStopsAux chars avgCharPx nxt (curX + adv) fuel
+
+/-- Select the stop `(scalarIdx, xSub)` nearest `targetSub` (ties at midpoint advance rightward via `x > bestX`),
+snapping the result to a valid UAX #29 extended-grapheme boundary in `chars`. -/
+def nearestRenameGraphemeStopAux (targetSub bestIdx bestX bestDist : Nat) : List (Nat × SubPx) → Nat
+  | [] => bestIdx
+  | (s, x) :: rest =>
+    let dist := max x targetSub - min x targetSub
+    if dist < bestDist || (dist == bestDist && x > bestX) then
+      nearestRenameGraphemeStopAux targetSub s x dist rest
+    else
+      nearestRenameGraphemeStopAux targetSub bestIdx bestX bestDist rest
+
+/-- Position the `InlineRenameState` caret against pre-shaped `(scalarIdx, xSub)` stops
+(snapping to a UAX #29 grapheme boundary in `ir.text` so multi-scalar clusters never split). -/
+def clickAtStops (ir : InlineRenameState) (relXSub : Int) (stops : List (Nat × SubPx)) :
+    InlineRenameState :=
+  let chars := ir.text.toList.toArray
+  let targetSub : Nat := (max 0 relXSub).toNat
+  let rawIdx := match stops with
+    | [] => 0
+    | (s0, x0) :: rest =>
+      let d0 := max x0 targetSub - min x0 targetSub
+      nearestRenameGraphemeStopAux targetSub s0 x0 d0 rest
+  { ir with cursor := snapToGraphemeStart chars rawIdx, selectAll := false }
+
 /-- Position the `InlineRenameState` caret by clicking at field-relative pixel `relXPx`
-    (`Bug L6` cure: replaces `WpeShell.lean:874`'s unconditional jump to `text.length`). -/
+    (`Bug L6` & Wave 7 `W7-3` cure: UAX #29 grapheme-cluster-aligned proportional `SubPx` stops). -/
 def clickAtPx (ir : InlineRenameState) (relXPx : Int) (avgCharPx : Nat := 7) : InlineRenameState :=
-  let len := ir.text.length
-  let step := max 1 avgCharPx
-  let idx := min len ((max 0 (relXPx - 6) + Int.ofNat (step / 2)).toNat / step)
-  { ir with cursor := idx, selectAll := false }
+  let chars := ir.text.toList.toArray
+  if chars.isEmpty then { ir with cursor := 0, selectAll := false }
+  else
+    let stops := renameGraphemeStopsAux chars avgCharPx 0 0 chars.size
+    let relSub : Int := (relXPx - 6) * Int.ofNat subPerPx
+    clickAtStops ir relSub stops
 
 /-- Outcome of a key press inside the inline rename box. -/
 inductive KeyOutcome where
@@ -346,17 +406,19 @@ def buildInlineRenameField (theme : LeanUI.Theme) (availW : SubPx) (ir : InlineR
       (if ir.preedit.isEmpty then [] else [measuredLabel (pxToSub 18) [unshapedRun preStyle ir.preedit]]) ++
       [caret] ++
       (if afterStr.isEmpty then [] else [measuredLabel (pxToSub 18) [unshapedRun txtStyle afterStr]])
-  WidgetNode.rrect
-    (BoxStyle.row 0
-      |>.withAlign .center
-      |>.withPadding (Edges.xy (pxToSub 6) 0)
-      |>.withFixedSize availW (pxToSub 24))
-    pal.surface
-    (CornerRadii.uniform (pxToSub 7))
-    (BorderStyle.uniform theme.borderWidth pal.borderStrong)
-    [WidgetNode.box
-      { (BoxStyle.row 0 |>.withAlign .center |>.withFixedSize innerW (pxToSub 18)) with clip := true }
-      content]
+  WidgetNode.focusable inlineRenameHitId <|
+    WidgetNode.rrect
+      (BoxStyle.row 0
+        |>.withAlign .center
+        |>.withPadding (Edges.xy (pxToSub 6) 0)
+        |>.withFixedSize availW (pxToSub 24))
+      pal.surface
+      (CornerRadii.uniform (pxToSub 7))
+      (BorderStyle.uniform theme.borderWidth pal.borderStrong)
+      [WidgetNode.box
+        { (BoxStyle.row 0 |>.withAlign .center |>.withFixedSize innerW (pxToSub 18)) with clip := true }
+        content]
+      (some inlineRenameHitId)
 
 /-- Build one frosted `SidebarRow` (`30px` height, `9px` radius; `18px` for section headers; `32px` for footer). -/
 def buildKitSidebarRow (theme : LeanUI.Theme) (innerW : SubPx) (row : SidebarRow)

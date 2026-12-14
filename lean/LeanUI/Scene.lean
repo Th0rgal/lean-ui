@@ -385,9 +385,10 @@ def nodeShowsFocusRing (id : Option WidgetId) (style : BoxStyle) (payload : Widg
     | some wid => isTextInputEntity wid
     | none => false
   let hasVisibleBorder : Bool :=
-    match payload with
-    | .rrect _ _ border => border.isVisible
-    | _ => style.border.isVisible
+    if id.any isKitModalTextInputEntity then false
+    else match payload with
+      | .rrect _ _ border => border.isVisible
+      | _ => style.border.isVisible
   isFocused && (if isTextInput then hasVisibleBorder else focusVisible)
 
 /-- Fingerprint paint-affecting node content without including child nodes, which are tracked by

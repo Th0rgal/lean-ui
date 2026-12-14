@@ -759,7 +759,7 @@ def layoutNode (scale120 : Nat) (focusOwner : Option EntityId) (focusColor : Col
         let lines := (wrapInlineRuns (contentW - textStyle.padding.horizontal) lineH runs).1
         let rows := editorRows lines length
         match rows[editorRowIndex rows caret]? with
-        | some row => max (min sc.offsetY row.top) (row.top + row.height - vpH)
+        | some row => max (min sc.offsetY row.top) (min row.top (row.top + row.height - vpH))
         | none => sc.offsetY
       | _, _ => sc.offsetY
     let limX := scrollLimit contentW vpW
@@ -801,13 +801,14 @@ where
         (curMain + m + stepGap) stepGap cs ms mws
     | _, _, _ => []
 
-/-- Content-addressed layout cache key combining node identity/hash, viewport bounds, and scale. -/
+/-- Content-addressed layout cache key combining node identity/hash, viewport bounds, scale, and focus chrome. -/
 structure LayoutCacheKey where
   nodeHash : UInt64
   availW : SubPx
   availH : SubPx
   scale120 : Nat
   focusOwner : Option EntityId
+  focusColor : Color := 0
   deriving DecidableEq, Repr, Inhabited
 
 /-- FNV-1a 64-bit hash combiner for `LayoutCacheKey`. -/
@@ -823,31 +824,116 @@ structure LayoutCacheKey where
   let focusVal : UInt64 := match k.focusOwner with
     | none => 0
     | some eid => eid.toUInt64 + 1
-  mixU64 h4 focusVal
+  mixU64 (mixU64 h4 focusVal) k.focusColor.toUInt64
 
-/-- Structural 64-bit hash of a `LayoutNode` for `LayoutCache`. -/
+@[inline] def mixBool (h : UInt64) (b : Bool) : UInt64 :=
+  mixU64 h (if b then 1 else 0)
+
+@[inline] def mixInt (h : UInt64) (z : Int) : UInt64 :=
+  let tag : UInt64 := if z < 0 then 1 else 0
+  mixU64 (mixU64 h tag) z.natAbs.toUInt64
+
+@[inline] def mixOptNat (h : UInt64) (o : Option Nat) : UInt64 :=
+  match o with
+  | none => mixU64 h 0
+  | some n => mixU64 (mixU64 h 1) n.toUInt64
+
+@[inline] def hashEdges (h : UInt64) (e : Edges) : UInt64 :=
+  mixU64 (mixU64 (mixU64 (mixU64 h e.top.toUInt64) e.right.toUInt64) e.bottom.toUInt64) e.left.toUInt64
+
+@[inline] def hashRect (h : UInt64) (r : Rect) : UInt64 :=
+  mixInt (mixInt (mixInt (mixInt h r.x) r.y) r.w) r.h
+
+@[inline] def hashCornerRadii (h : UInt64) (c : CornerRadii) : UInt64 :=
+  mixU64 (mixU64 (mixU64 (mixU64 h c.topLeft.toUInt64) c.topRight.toUInt64)
+    c.bottomRight.toUInt64) c.bottomLeft.toUInt64
+
+@[inline] def hashBorderStyle (h : UInt64) (b : BorderStyle) : UInt64 :=
+  mixU64 (hashEdges h b.widths) b.color.toUInt64
+
+@[inline] def hashShadowStyle (h : UInt64) (sh : ShadowStyle) : UInt64 :=
+  let h1 := mixInt (mixInt h sh.offsetX) sh.offsetY
+  let h2 := mixInt (mixU64 h1 sh.blur.toUInt64) sh.spread
+  mixU64 h2 sh.color.toUInt64
+
+@[inline] def hashTextStyle (h : UInt64) (ts : TextStyle) : UInt64 :=
+  let roleTag : UInt64 := match ts.role with
+    | .uiChrome => 1 | .editorialProse => 2 | .monoCode => 3 | .iconGlyph => 4
+  let h1 := mixU64 (mixU64 (mixU64 (mixU64 (mixU64 h ts.fontId.toUInt64) ts.sizeSub.toUInt64)
+    ts.lineHeightSub.toUInt64) ts.weight.toUInt64) ts.color.toUInt64
+  let h2 := mixBool (mixBool (mixBool h1 ts.monospace) ts.italic) ts.underline
+  mixBool (mixBool (mixU64 h2 roleTag) ts.tabularNums) ts.ligatures
+
+/-- Mix every geometry- and `ComputedBox`-determining field of `BoxStyle` into `LayoutCache` node hashes (`W7-4` cure:
+prevents false cache hits when `minHeight`/`maxHeight`/`minWidth`/`maxWidth`/padding/margin/align/paint change). -/
+@[inline] def hashBoxStyleLayout (h : UInt64) (s : BoxStyle) : UInt64 :=
+  let axisTag : UInt64 := match s.axis with | .row => 1 | .column => 2
+  let alignTag : UInt64 := match s.align with
+    | .start => 1 | .center => 2 | .«end» => 3 | .stretch => 4
+  let justifyTag : UInt64 := match s.justify with
+    | .start => 1 | .center => 2 | .end_ => 3 | .spaceBetween => 4
+  let h1 := mixU64 (mixU64 (mixU64 h axisTag) alignTag) justifyTag
+  let h2 := hashEdges (hashEdges h1 s.padding) s.margin
+  let h3 := mixU64 (mixU64 (mixU64 (mixU64 h2 s.gap.toUInt64) s.basis.toUInt64) s.grow.toUInt64) s.shrink.toUInt64
+  let h4 := mixU64 (mixU64 (mixU64 (mixU64 h3 s.minWidth.toUInt64) s.maxWidth.toUInt64)
+    s.minHeight.toUInt64) s.maxHeight.toUInt64
+  let h5 := hashShadowStyle (hashBorderStyle (hashCornerRadii (mixU64 h4 s.background.toUInt64) s.radii) s.border) s.shadow
+  mixBool (mixBool (mixU64 h5 s.opacity.toUInt64) s.clip) s.clipRounded
+
+def hashNatList (h : UInt64) : List Nat → UInt64
+  | [] => mixU64 h 0
+  | n :: ns => hashNatList (mixU64 (mixU64 h 1) n.toUInt64) ns
+
+def hashShapedGlyphs (h : UInt64) : List ShapedGlyph → UInt64
+  | [] => mixU64 h 0
+  | g :: gs =>
+    let h1 := mixU64 (mixU64 (mixU64 (mixU64 h 1) g.glyphId.toUInt64) g.cluster.toUInt64) g.xAdvance.toUInt64
+    let h2 := mixInt (mixInt (mixInt h1 g.yAdvance) g.xOffset) g.yOffset
+    let h3 := mixU64 (mixU64 (mixU64 (hashRect h2 g.atlasSrc) g.atlasPage.toUInt64)
+      g.sizePx.1.toUInt64) g.sizePx.2.toUInt64
+    let h4 := mixInt (mixInt h3 g.bearingPx.1) g.bearingPx.2
+    let h5 := mixBool (mixBool (mixBool h4 g.isColor) g.isBreakOpportunity) g.isHardBreak
+    let h6 := hashNatList h5 g.innerStops
+    hashShapedGlyphs h6 gs
+
+def hashInlineRuns (h : UInt64) : List InlineRun → UInt64
+  | [] => mixU64 h 0
+  | r :: rs =>
+    let h1 := mixOptNat (mixOptNat (mixU64 h 1) r.editorStart) r.scalarLen
+    let h2 := hashTextStyle h1 r.style
+    let h3 := mixBool (mixBool (mixBool h2 r.allowBreakAfter) r.hardBreakAfter) r.isSynthetic
+    let h4 := hashShapedGlyphs h3 r.glyphs
+    hashInlineRuns h4 rs
+
+@[inline] def hashScrollSpec (h : UInt64) (sc : ScrollSpec) : UInt64 :=
+  let h1 := mixU64 (mixU64 (mixU64 (mixU64 h sc.offsetX.toUInt64) sc.offsetY.toUInt64)
+    sc.contentWidth.toUInt64) sc.contentHeight.toUInt64
+  let h2 := match sc.revealCaret with
+    | none => mixU64 h1 0
+    | some (c, l) => mixU64 (mixU64 (mixU64 h1 1) c.toUInt64) l.toUInt64
+  mixU64 (mixBool h2 sc.showScrollbar) sc.scrollbarOpacity.toUInt64
+
+/-- Structural 64-bit hash of a `LayoutNode` for `LayoutCache`, covering all layout-affecting
+`BoxStyle`, `ScrollSpec`, and `InlineRun`/`ShapedGlyph` geometry inputs (`W7-4`). -/
 def hashLayoutNode : LayoutNode → UInt64
   | .box id s children =>
     let h0 := mixU64 14695981039346656037 (match id with | none => 0 | some i => i.toUInt64 + 1)
-    let h1 := mixU64 h0 s.basis.toUInt64
-    let h2 := mixU64 h1 s.grow.toUInt64
-    let h3 := mixU64 h2 s.gap.toUInt64
-    hashLayoutNodeList h3 children
+    let h1 := hashBoxStyleLayout (mixU64 h0 11) s
+    hashLayoutNodeList h1 children
   | .text id s lh runs =>
     let h0 := mixU64 14695981039346656037 (match id with | none => 0 | some i => i.toUInt64 + 2)
-    let h1 := mixU64 h0 s.basis.toUInt64
+    let h1 := hashBoxStyleLayout (mixU64 h0 23) s
     let h2 := mixU64 h1 lh.toUInt64
-    mixU64 h2 runs.length.toUInt64
+    hashInlineRuns h2 runs
   | .scroll id s sc child =>
     let h0 := mixU64 14695981039346656037 (match id with | none => 0 | some i => i.toUInt64 + 3)
-    let h1 := mixU64 h0 sc.offsetX.toUInt64
-    let h2 := mixU64 h1 sc.offsetY.toUInt64
-    let h3 := mixU64 h2 s.basis.toUInt64
-    mixU64 (mixU64 h3 (hash sc.revealCaret)) (hashLayoutNode child)
+    let h1 := hashBoxStyleLayout (mixU64 h0 37) s
+    let h2 := hashScrollSpec h1 sc
+    mixU64 h2 (hashLayoutNode child)
 where
   hashLayoutNodeList (acc : UInt64) : List LayoutNode → UInt64
-    | [] => acc
-    | n :: ns => hashLayoutNodeList (mixU64 acc (hashLayoutNode n)) ns
+    | [] => mixU64 acc 0
+    | n :: ns => hashLayoutNodeList (mixU64 (mixU64 acc 1) (hashLayoutNode n)) ns
 
 /-- Deterministic 64-bit FNV-1a/Mix64 of content plus constraints. Same bits as `hashLayoutCacheKey`. -/
 @[inline] def hashLayoutKey (k : LayoutCacheKey) : UInt64 :=
@@ -891,6 +977,7 @@ def layoutWithCache (cache : LayoutCache) (scale120 : Nat) (focusOwner : Option 
     availH := availH
     scale120 := scale120
     focusOwner := focusOwner
+    focusColor := focusColor
   }
   match cache.lookup hashLayoutKey key with
   | some computed =>

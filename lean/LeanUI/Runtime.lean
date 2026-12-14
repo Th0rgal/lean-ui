@@ -255,19 +255,62 @@ def entityDeviceRect (rt : RuntimeState σ) (id : EntityId) : Rect :=
 @[inline] def isFocusPresent (rt : RuntimeState σ) (id : EntityId) : Bool :=
   rt.focus.admits id && (rt.focusableOrder.contains id || rt.pendingFocusTarget == some id)
 
-/-- Update modal focus traps via `FocusState.setTraps` (evicting any disallowed `focus.owner`);
-whenever traps or focus ownership change, cancel any active scrollbar drag / disallowed press and damage the viewport. -/
+/-- Active `LeanUI.Kit` modal text-input owner (`InlineRename` `810098` or `CommandPalette` `910000`)
+    when hosted inside the innermost active modal trap (`focus.traps.head?`) and present in focus order.
+    Prefers an explicit `pendingFocusTarget` inside the trap before the trap's primary listed input (`Muse F3`). -/
+@[inline] def modalKitTextOwner (rt : RuntimeState σ) : Option EntityId :=
+  match rt.focus.traps with
+  | inner :: _ =>
+    match rt.pendingFocusTarget.filter (fun id =>
+        isKitModalTextInputEntity id && inner.contains id && rt.isFocusPresent id) with
+    | some id => some id
+    | none => inner.find? (fun id => isKitModalTextInputEntity id && rt.isFocusPresent id)
+  | [] => none
+
+/-- Unified native text/IME owner: the focused `isTextInputEntity` when present, falling back to an
+    active `LeanUI.Kit` modal text input (`910000` / `810098`) even while `Tab`-browsing modal rows. -/
+@[inline] def effectiveTextOwner (rt : RuntimeState σ) : Option EntityId :=
+  match rt.focus.owner.filter (fun id => isTextInputEntity id && rt.isFocusPresent id) with
+  | some id => some id
+  | none => rt.modalKitTextOwner
+
+/-- Update modal focus traps via `FocusState.setTraps` (evicting any disallowed `focus.owner`,
+retiring any `LeanUI.Kit` modal text-input owner once it leaves the innermost active modal trap,
+and auto-focusing the innermost modal trap's primary text-input entity when opening a modal with
+no admitted owner); whenever traps or focus ownership change, cancel any active scrollbar drag /
+disallowed press and damage the viewport. -/
 def applyFocusTraps (rt : RuntimeState σ) (traps' : List (List EntityId)) : RuntimeState σ :=
-  let focus' := rt.focus.setTraps traps'
+  let keepKitModal (id : EntityId) : Bool :=
+    !isKitModalTextInputEntity id ||
+      match traps' with
+      | inner :: _ => inner.contains id
+      | [] => false
+  let raw0 := rt.focus.setTraps traps'
+  let rawFocus : FocusState := { raw0 with owner := raw0.owner.filter keepKitModal }
+  let autoModalInput : Option EntityId :=
+    if traps' != rt.focus.traps && rawFocus.owner.isNone then
+      match traps' with
+      | inner :: _ => inner.find? isTextInputEntity
+      | [] => none
+    else none
+  let focus' := match autoModalInput with
+    | some tid => rawFocus.request tid
+    | none => rawFocus
+  let pending' := match autoModalInput with
+    | some tid => some tid
+    | none => rt.pendingFocusTarget.filter (fun id => focus'.admits id && keepKitModal id)
+  let vis' := if autoModalInput.isSome then false else rt.focusVisible
   let drag' := if traps' != rt.focus.traps then none
     else rt.activeScrollbarDrag.filter (fun d => focus'.admits d.regionId)
   let pressed' := if traps' != rt.focus.traps then none
     else rt.pressedEntity.filter focus'.admits
   if traps' != rt.focus.traps || focus'.owner != rt.focus.owner ||
+      pending' != rt.pendingFocusTarget ||
       drag' != rt.activeScrollbarDrag || pressed' != rt.pressedEntity then
     { rt with
       focus := focus'
-      pendingFocusTarget := rt.pendingFocusTarget.filter focus'.admits
+      focusVisible := vis'
+      pendingFocusTarget := pending'
       activeScrollbarDrag := drag'
       pressedEntity := pressed'
       damage := Damage.add rt.damage rt.viewportDeviceRect }
@@ -458,32 +501,39 @@ where
             match rt.focus.owner with
             | some id =>
               if !rt.isFocusPresent id then rt
-              else
-                let isInput := isTextInputEntity id
-                -- Space inserts a space character into focused text inputs rather than activating them.
-                if isInput && keysym == 0x20 then rt
+              else if keysym == 0x20 then
+                -- Space inserts `" "` into focused text inputs or an active modal Kit text input (`910000` / `810098`).
+                if isTextInputEntity id || rt.modalKitTextOwner.isSome then rt
+                else if state == .repeated || kmods != 0 then rt
                 else
-                  let editorReturn := isInput && keysym != 0x20
-                  let modsAllowed := if editorReturn then (kmods &&& 0xE) == 0 else kmods == 0
-                  if state == .repeated || !modsAllowed then rt else
-                  let action := if editorReturn then
-                      Event.composerReturn ((kmods &&& 1) != 0)
-                    else Event.activate id
-                  let (app', appDmg) := onEvent rt.app action
+                  let (app', appDmg) := onEvent rt.app (Event.activate id)
                   let finalDmg := match appDmg with
                     | none => rt.damage
                     | some r => Damage.add rt.damage r
                   { rt with app := app', damage := finalDmg }
+              else if isKitModalTextInputEntity id then
+                -- `CommandPalette` (`910000`) and `InlineRename` (`810098`) handle `Return` via raw `.key` without `.composerReturn`.
+                rt
+              else
+                let editorReturn := isComposerReturnEntity id
+                let modsAllowed := if editorReturn then (kmods &&& 0xE) == 0 else kmods == 0
+                if state == .repeated || !modsAllowed then rt else
+                let action := if editorReturn then
+                    Event.composerReturn ((kmods &&& 1) != 0)
+                  else Event.activate id
+                let (app', appDmg) := onEvent rt.app action
+                let finalDmg := match appDmg with
+                  | none => rt.damage
+                  | some r => Damage.add rt.damage r
+                { rt with app := app', damage := finalDmg }
             | none => rt
           else rt
         else rt
       | _ => rt
-    let isActiveInput (st : RuntimeState σ) : Bool :=
-      st.focus.owner.any (fun id => isTextInputEntity id && st.isFocusPresent id)
-    let wasInput := isActiveInput rt
-    let isInputNow := isActiveInput rt1
-    let lostEditor := wasInput &&
-      (!isInputNow || rt1.focus.owner != rt.focus.owner || (rt.windowFocused && !rt1.windowFocused))
+    let prevTextOwner := rt.effectiveTextOwner
+    let nextTextOwner := rt1.effectiveTextOwner
+    let lostEditor := prevTextOwner.isSome &&
+      (nextTextOwner != prevTextOwner || (rt.windowFocused && !rt1.windowFocused))
     let rt1 := if lostEditor then
         let (app, dmg) := onEvent rt1.app (.preedit "" 0 0)
         { rt1 with app, damage := dmg.elim rt1.damage (Damage.add rt1.damage) }
@@ -491,9 +541,9 @@ where
     let isText := match ev with
       | .text _ | .preedit .. | .imeBatch .. => true
       | _ => false
-    -- Text and IME events go to the focused native editor, or to the app's own editable element
-    -- (`externalTextFocus`, which then owns text input).
-    if isText && !isInputNow && rt1.lastImeOwner != some externalTextOwner then rt1 else
+    -- Text and IME events go to `effectiveTextOwner` (focused native editor or active `LeanUI.Kit`
+    -- modal text input `910000` / `810098`) or to `externalTextFocus` (`externalTextOwner`).
+    if isText && nextTextOwner.isNone && rt1.lastImeOwner != some externalTextOwner then rt1 else
     let (app', appDmg) := onEvent rt1.app ev
     let finalDmg := match appDmg with
       | none => rt1.damage
@@ -516,15 +566,17 @@ def effectiveEvent (rt : RuntimeState σ) (ev : Event) : Event :=
       match rt.focus.owner with
       | some id =>
         if !rt.isFocusPresent id then ev
+        else if keysym == 0x20 then
+          if isTextInputEntity id || rt.modalKitTextOwner.isSome then ev
+          else if state == .repeated || kmods != 0 then ev
+          else .activate id
+        else if isKitModalTextInputEntity id then ev
         else
-          let isInput := isTextInputEntity id
-          if isInput && keysym == 0x20 then ev
-          else
-            let editorReturn := isInput && keysym != 0x20
-            let modsAllowed := if editorReturn then (kmods &&& 0xE) == 0 else kmods == 0
-            if state == .repeated || !modsAllowed then ev
-            else if editorReturn then .composerReturn ((kmods &&& 1) != 0)
-            else .activate id
+          let editorReturn := isComposerReturnEntity id
+          let modsAllowed := if editorReturn then (kmods &&& 0xE) == 0 else kmods == 0
+          if state == .repeated || !modsAllowed then ev
+          else if editorReturn then .composerReturn ((kmods &&& 1) != 0)
+          else .activate id
       | none => ev
     else ev
   | _ => ev
@@ -587,11 +639,13 @@ def applyEventRuns {σ : Type} (rt : RuntimeState σ) (runs : Array Wayland.Even
     (clearPreedit : σ → σ × Bool := fun s => (s, false)) : RuntimeState σ := Id.run do
   -- Reconcile active modal traps before reducing the first event (and even on empty batches, `Quorum Q6-1`).
   let mut st := rt.applyFocusTraps (focusTraps rt.app)
+  let rtEffOwner := rt.effectiveTextOwner
+  let stEffOwner := st.effectiveTextOwner
   let mut imeContextSwitched :=
     st.imeCyclePending ||
-    (st.focus.owner != rt.focus.owner && rt.focus.owner.any isTextInputEntity) ||
+    (stEffOwner != rtEffOwner && stEffOwner.isSome) ||
     (st.lastImeOwner.isSome && st.lastImeOwner != some externalTextOwner &&
-      (st.focus.owner != st.lastImeOwner || imeSessionKey st.app != st.lastImeContext))
+      (stEffOwner != st.lastImeOwner || imeSessionKey st.app != st.lastImeContext))
   let mut suppressActivatedSpaceText := false
   for run in runs do
     st := { st with wayland := { st.wayland with axisSource := run.source } }
@@ -604,6 +658,7 @@ def applyEventRuns {σ : Type} (rt : RuntimeState σ) (runs : Array Wayland.Even
           continue
       let before := st.app
       let prevOwner := st.focus.owner
+      let prevTextOwner := st.effectiveTextOwner
       let prevCtx := imeSessionKey before
       let dispatched := st.effectiveEvent ev
       let spaceActivated : Bool :=
@@ -616,18 +671,24 @@ def applyEventRuns {σ : Type} (rt : RuntimeState σ) (runs : Array Wayland.Even
         st := { st.requestFocus target st.viewportDeviceRect with pendingFocusTarget := some target }
       if spaceActivated then
         suppressActivatedSpaceText := true
-      let switched := st.focus.owner != prevOwner || imeSessionKey st.app != prevCtx
+      let nextTextOwner := st.effectiveTextOwner
+      let switched := st.focus.owner != prevOwner || nextTextOwner != prevTextOwner || imeSessionKey st.app != prevCtx
       if switched then
-        imeContextSwitched := true
-        if st.lastImeOwner.isSome || prevOwner.any isTextInputEntity then
-          st := { st with imeCyclePending := true }
-        if prevOwner.any isTextInputEntity || st.focus.owner != prevOwner then
+        if nextTextOwner != prevTextOwner || imeSessionKey st.app != prevCtx then
+          imeContextSwitched := true
+          if st.lastImeOwner.isSome || prevTextOwner.isSome then
+            st := { st with imeCyclePending := true }
+        if prevTextOwner.isSome && (nextTextOwner != prevTextOwner || imeSessionKey st.app != prevCtx) then
           let (app', cleared) := clearPreedit st.app
           if cleared then
             st := { st with app := app', damage := Damage.add st.damage st.viewportDeviceRect }
-          else if prevOwner.any isTextInputEntity && st.focus.owner != prevOwner then
+          else if nextTextOwner != prevTextOwner then
             let (app'', dmg'') := onEvent st st.app (.preedit "" 0 0)
             st := { st with app := app'', damage := dmg''.elim st.damage (Damage.add st.damage) }
+        else if st.focus.owner != prevOwner && prevOwner.any isTextInputEntity && nextTextOwner != prevTextOwner then
+          let (app', cleared) := clearPreedit st.app
+          if cleared then
+            st := { st with app := app', damage := Damage.add st.damage st.viewportDeviceRect }
   return { st with wayland := { st.wayland with axisSource := rt.wayland.axisSource } }
 
 /-- Dispatch a flat batch from a single source without coalescing. -/
@@ -698,10 +759,18 @@ def stepFrameWithRegions {σ : Type} (rt : RuntimeState σ)
     else none
   let mut appPub := st.app
   let mut imeCyclePub := st.imeCyclePending
-  if focusPub.owner != prevFocusOwner then
-    if st.lastImeOwner.isSome || prevFocusOwner.any isTextInputEntity then
+  let prevEffOwner := st.effectiveTextOwner
+  let nextEffOwner : Option EntityId :=
+    match focusPub.owner.filter isTextInputEntity with
+    | some id => some id
+    | none =>
+      match focusPub.traps with
+      | inner :: _ => inner.find? (fun id => isKitModalTextInputEntity id && focusPub.admits id && focusOrder.contains id)
+      | [] => none
+  if focusPub.owner != prevFocusOwner || nextEffOwner != prevEffOwner then
+    if st.lastImeOwner.isSome || prevEffOwner.isSome then
       imeCyclePub := true
-    if prevFocusOwner.any isTextInputEntity then
+    if prevEffOwner.isSome && nextEffOwner != prevEffOwner then
       let (appCleared, cleared) := clearPreedit appPub
       if cleared then
         appPub := appCleared
@@ -1093,7 +1162,7 @@ def runWindow {σ : Type} (rt0 : RuntimeState σ)
       let textOwner : Option EntityId :=
         if !rt.windowFocused then none
         else if external.isSome then some externalTextOwner
-        else rt.focus.owner.filter (fun id => isTextInputEntity id && rt.isFocusPresent id)
+        else rt.effectiveTextOwner
       let imeCtx := imeSessionKey rt.app
       let imeWillDisableOrCycle :=
         rt.lastImeOwner.isSome && (rt.imeCyclePending || textOwner != rt.lastImeOwner || imeCtx != rt.lastImeContext)

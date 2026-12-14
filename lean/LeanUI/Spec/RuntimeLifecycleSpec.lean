@@ -85,6 +85,7 @@ theorem scale_clears_drag {σ : Type} (rt : Runtime.RuntimeState σ)
     let next := rt.stepEvent onEvent (.scale scale)
     next.activeScrollbarDrag = none ∧ next.wayland.scale120 = (if scale > 0 then scale else 120) := by
   simp [Runtime.RuntimeState.stepEvent, Runtime.RuntimeState.stepEvent.stepEventNormal,
+    Runtime.RuntimeState.effectiveTextOwner, Runtime.RuntimeState.modalKitTextOwner,
     Runtime.RuntimeState.isFocusPresent]
 
 /-! ## Negative Mutant Witnesses (Refuting Pre-Wave-4 `Runtime.lean` Bugs) -/

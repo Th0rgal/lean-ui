@@ -141,7 +141,8 @@ def pushUndoSnapshot (buf : ComposerBuffer) : ComposerBuffer :=
   let nextUndo := (snap :: buf.undoStack).take (max 1 buf.maxUndoDepth)
   { buf with undoStack := nextUndo, redoStack := [] }
 
-/-- Replace the range around the caret as one undoable edit. Counts are Unicode scalars. -/
+/-- Replace the range around the caret as one undoable edit (`0` `List Char` allocations via `utf8SpliceScalars`).
+    Counts are Unicode scalars. -/
 private def replaceAroundCursor (buf : ComposerBuffer) (delBefore delAfter : Nat)
     (inserted : String) : ComposerBuffer :=
   let cur := clampCursor buf.text buf.cursorOffset
@@ -149,10 +150,9 @@ private def replaceAroundCursor (buf : ComposerBuffer) (delBefore delAfter : Nat
   let stop := min buf.text.length (cur + delAfter)
   if inserted.isEmpty && start == stop then buf
   else
-    let chars := buf.text.toList
     let nextCursor := start + inserted.length
     { buf.pushUndoSnapshot with
-      text := String.ofList (chars.take start ++ inserted.toList ++ chars.drop stop)
+      text := utf8SpliceScalars buf.text start stop inserted
       wheelTop := none
       preferredX := none
       cursorOffset := nextCursor
@@ -325,10 +325,26 @@ def displayToCommittedScalar (buf : ComposerBuffer) (dispPos : Nat) : Nat :=
     else if dispPos ≥ cur + preLen then clampCursor buf.text (dispPos - preLen)
     else cur
 
+/-- Adjust manual `wheelTop` (when active) just enough to keep the caret row `[row.top, row.top + row.height]`
+    visible inside `vpH` (`viewportHSub`, defaulting to `max 1 maxPillLines * pxToSub 18`, `W7-2` cure). -/
+def revealRowInWheelTop (wheelTop : Option SubPx) (maxPillLines : Nat)
+    (rows : List EditorRow) (pos : Nat) (viewportHSub : Option SubPx := none) : Option SubPx :=
+  match wheelTop with
+  | none => none
+  | some top =>
+    match rows[editorRowIndex rows pos]? with
+    | none => some top
+    | some row =>
+      let vpH : SubPx := max 1 (viewportHSub.getD (max 1 maxPillLines * pxToSub 18))
+      if row.top < top then some row.top
+      else if row.top + row.height > top + vpH then some (min row.top ((row.top + row.height) - vpH))
+      else some top
+
 /-- Place or extend (`shiftHeld = true`) the caret/selection at content-relative `(relXSub, relYSub)`
     against laid-out `EditorRow`s (`Bug L6` cure). -/
 def clickAt (buf : ComposerBuffer) (rows : List EditorRow)
-    (relXSub relYSub : Int) (shiftHeld : Bool := false) : ComposerBuffer :=
+    (relXSub relYSub : Int) (shiftHeld : Bool := false)
+    (viewportHSub : Option SubPx := none) : ComposerBuffer :=
   if buf.text.isEmpty && buf.imePreeditText.isEmpty then
     { buf with cursorOffset := 0, selectionAnchor := none, preferredX := none }
   else
@@ -344,41 +360,96 @@ def clickAt (buf : ComposerBuffer) (rows : List EditorRow)
       cursorOffset := pos
       imePreeditOffset := pos
       selectionAnchor := nextAnc
+      wheelTop := revealRowInWheelTop buf.wheelTop buf.maxPillLines rows rawPos viewportHSub
       preferredX := none }
 
-/-- Extend pointer drag selection from the press anchor to `(relXSub, relYSub)`. -/
-def dragTo (buf : ComposerBuffer) (rows : List EditorRow) (relXSub relYSub : Int) : ComposerBuffer :=
+/-- Extend pointer drag selection from the press anchor to `(relXSub, relYSub)`, auto-scrolling
+    any manual `wheelTop` so offscreen dragged selection endpoints become visible (`W7-2` cure). -/
+def dragTo (buf : ComposerBuffer) (rows : List EditorRow) (relXSub relYSub : Int)
+    (viewportHSub : Option SubPx := none) : ComposerBuffer :=
   if buf.text.isEmpty then buf
   else
     let cur := clampCursor buf.text buf.cursorOffset
     let anc := buf.selectionAnchor.map (clampCursor buf.text) |>.getD cur
-    let pos := buf.displayToCommittedScalar (hitTestEditorRows rows relXSub relYSub)
+    let rawPos := hitTestEditorRows rows relXSub relYSub
+    let pos := buf.displayToCommittedScalar rawPos
     { buf with
       cursorOffset := pos
       imePreeditOffset := pos
-      selectionAnchor := if anc == pos then some anc else some anc
+      selectionAnchor := some anc
+      wheelTop := revealRowInWheelTop buf.wheelTop buf.maxPillLines rows rawPos viewportHSub
       preferredX := none }
 
-/-- Select the word (or contiguous whitespace/punctuation span) under `(relXSub, relYSub)`. -/
-def doubleClickAt (buf : ComposerBuffer) (rows : List EditorRow) (relXSub relYSub : Int) :
-    ComposerBuffer := Id.run do
-  if buf.text.isEmpty then return buf
-  let chars := buf.text.toList.toArray
+/-- Classify a UAX #29 grapheme cluster by its initial base scalar `chars[g]` (`0` = line break/OOB,
+    `1` = word, `2` = horizontal whitespace, `3` = punctuation/symbol). -/
+@[inline] def graphemeSpanClass (chars : Array Char) (g : Nat) : Nat :=
+  if h : g < chars.size then
+    let c := chars[g]
+    if c == '\n' || c == '\r' then 0
+    else if LeanUI.isWordChar c then 1
+    else if LeanUI.isHorizSpace c then 2
+    else 3
+  else 0
+
+def stepGraphemeSpanBackAux (chars : Array Char) (cls cur : Nat) : Nat → Nat
+  | 0 => cur
+  | fuel + 1 =>
+    if cur == 0 then 0
+    else
+      let p := prevGraphemePos chars cur
+      if p < cur && graphemeSpanClass chars p == cls then
+        stepGraphemeSpanBackAux chars cls p fuel
+      else cur
+
+def stepGraphemeSpanFwdAux (chars : Array Char) (cls cur : Nat) : Nat → Nat
+  | 0 => cur
+  | fuel + 1 =>
+    if cur ≥ chars.size then chars.size
+    else if graphemeSpanClass chars cur == cls then
+      let nxt := nextGraphemePos chars cur
+      if nxt > cur then stepGraphemeSpanFwdAux chars cls nxt fuel else cur
+    else cur
+
+/-- Compute UAX #29 grapheme-aligned `(selectionAnchor?, cursorOffset)` for a double-click at `rawHit`:
+    collapses cleanly on empty trailing rows after `'\n'` or on `'\n'` itself (`W7-1` cure), and
+    never splits multi-scalar grapheme clusters (`"-\u0301a"`, `"cafe\u0301"`, `"👨‍👩‍👧‍👦"`). -/
+def doubleClickSpan (chars : Array Char) (rawHit : Nat) : Option Nat × Nat :=
   let n := chars.size
-  let hit := min (n - 1) (buf.displayToCommittedScalar (hitTestEditorRows rows relXSub relYSub))
-  let cls := LeanUI.isWordChar chars[hit]!
-  let mut lo := hit
-  while lo > 0 && LeanUI.isWordChar chars[lo - 1]! == cls && chars[lo - 1]! != '\n' do
-    lo := lo - 1
-  let mut hi := hit + 1
-  while hi < n && LeanUI.isWordChar chars[hi]! == cls && chars[hi]! != '\n' do
-    hi := hi + 1
-  return {
-    buf with
-    selectionAnchor := if lo == hi then none else some lo
-    cursorOffset := hi
-    imePreeditOffset := hi
-    preferredX := none }
+  if n == 0 then (none, 0)
+  else
+    let clamped := min n rawHit
+    if clamped == n then
+      if chars[n - 1]! == '\n' || chars[n - 1]! == '\r' then (none, n)
+      else
+        let g := prevGraphemePos chars n
+        let cls := graphemeSpanClass chars g
+        if cls == 0 then (none, n)
+        else
+          let lo := stepGraphemeSpanBackAux chars cls g g
+          let hi := stepGraphemeSpanFwdAux chars cls g (n - g)
+          (if lo == hi then none else some lo, hi)
+    else
+      let g := snapToGraphemeStart chars clamped
+      let cls := graphemeSpanClass chars g
+      if cls == 0 then (none, g)
+      else
+        let lo := stepGraphemeSpanBackAux chars cls g g
+        let hi := stepGraphemeSpanFwdAux chars cls g (n - g)
+        (if lo == hi then none else some lo, hi)
+
+/-- Select the UAX #29 grapheme-aligned word (or contiguous whitespace/punctuation span) under `(relXSub, relYSub)`. -/
+def doubleClickAt (buf : ComposerBuffer) (rows : List EditorRow) (relXSub relYSub : Int) :
+    ComposerBuffer :=
+  if buf.text.isEmpty then buf
+  else
+    let chars := buf.text.toList.toArray
+    let rawHit := buf.displayToCommittedScalar (hitTestEditorRows rows relXSub relYSub)
+    let (anc?, hi) := doubleClickSpan chars rawHit
+    { buf with
+      selectionAnchor := anc?
+      cursorOffset := hi
+      imePreeditOffset := hi
+      preferredX := none }
 
 /-- Select the logical line (`'\n'`-delimited) under `(relXSub, relYSub)` on triple-click. -/
 def tripleClickAt (buf : ComposerBuffer) (rows : List EditorRow) (relXSub relYSub : Int) :
@@ -400,6 +471,58 @@ def tripleClickAt (buf : ComposerBuffer) (rows : List EditorRow) (relXSub relYSu
     cursorOffset := hi
     imePreeditOffset := hi
     preferredX := none }
+
+/-- Scan backward in UTF-8 bytes across at most `nlRem` `'\n'` line breaks, returning `(pStart, backScalars)`
+    where `pStart` lies either at `⟨0⟩` or immediately after `'\n'` (an exact UAX #29 GB4 boundary). -/
+def scanBackNewlinesAux (s : String) (pos : String.Pos.Raw) (nlRem backScalars : Nat) :
+    Nat → String.Pos.Raw × Nat
+  | 0 => (pos, backScalars)
+  | fuel + 1 =>
+    if pos.byteIdx == 0 || nlRem == 0 then (pos, backScalars)
+    else
+      let prev := pos.prev s
+      if prev.get s == '\n' then
+        if nlRem == 1 then (pos, backScalars)
+        else scanBackNewlinesAux s prev (nlRem - 1) (backScalars + 1) fuel
+      else
+        scanBackNewlinesAux s prev nlRem (backScalars + 1) fuel
+
+/-- Scan forward in UTF-8 bytes across at most `nlRem` `'\n'` line breaks (including the terminating
+    `'\n'` so `CR × LF` GB3 pairs stay intact), avoiding full-buffer `List Char` allocation (`W7-5`). -/
+def scanFwdNewlinesAux (s : String) (endBytes : Nat) (pos : String.Pos.Raw) (nlRem : Nat) :
+    Nat → String.Pos.Raw
+  | 0 => pos
+  | fuel + 1 =>
+    if pos.byteIdx ≥ endBytes || nlRem == 0 then pos
+    else
+      let c := pos.get s
+      let nxt := pos.next s
+      if c == '\n' then
+        scanFwdNewlinesAux s endBytes nxt (nlRem - 1) fuel
+      else
+        scanFwdNewlinesAux s endBytes nxt nlRem fuel
+
+/-- Extract a local 2-newline-bounded `(winArr, winStartScalar, localCur)` UTF-8 window around `cur`.
+    Because `'\n'` is an unconditional UAX #29 GB4/GB5 & word-motion boundary, grapheme/word/Home/End
+    queries at `localCur` inside `winArr` match full-buffer `buf.text.toList.toArray` identically. -/
+def localCursorWindow (s : String) (cur : Nat) : Array Char × Nat × Nat :=
+  let endBytes := s.utf8ByteSize
+  let pCur := bytePosOfScalar s cur
+  let (pStart, backScalars) := scanBackNewlinesAux s pCur 2 0 pCur.byteIdx
+  let pEnd := scanFwdNewlinesAux s endBytes pCur 2 (endBytes - pCur.byteIdx)
+  let winStr := String.Pos.Raw.extract s pStart pEnd
+  (winStr.toList.toArray, cur - backScalars, backScalars)
+
+def scanLineStartLocalAux (arr : Array Char) : Nat → Nat
+  | 0 => 0
+  | k + 1 =>
+    if arr[k]! == '\n' then k + 1 else scanLineStartLocalAux arr k
+
+def scanLineEndLocalAux (arr : Array Char) (idx : Nat) : Nat → Nat
+  | 0 => idx
+  | fuel + 1 =>
+    if idx ≥ arr.size || arr[idx]! == '\n' then idx
+    else scanLineEndLocalAux arr (idx + 1) fuel
 
 /-- Edit an active text field using XKB navigation, `Ctrl/Alt` word motion & word deletion,
     `Shift`-selection, and CapsLock-clean modifier masking (`maskKeyMods`). Leave IME
@@ -435,49 +558,9 @@ def editKey? (buf : ComposerBuffer) (key mods : UInt32)
       selectionAnchor := nextAnc
       preferredX := keepGoal
       wheelTop := none }
-  -- Readline / GTK `Ctrl+W` deletes previous grapheme-aligned word (or active selection).
-  let charsArr := buf.text.toList.toArray
-  if ctrlHeld && !altHeld && !logoHeld && !shiftHeld && lower == 0x77 then
-    if buf.hasSelection then return some (buf.deleteSelectionOrAround 0 0)
-    if cur == 0 then return some buf
-    let prev := prevWordGraphemePos charsArr cur
-    let endCur := snapToGraphemeEnd charsArr cur
-    return some (buf.deleteSelectionOrAround (cur - prev) (endCur - cur))
-  if key == 0xff08 then
-    if wordMod && !shiftHeld then
-      if buf.hasSelection then return some (buf.deleteSelectionOrAround 0 0)
-      if cur == 0 then return some buf
-      let prev := prevWordGraphemePos charsArr cur
-      let endCur := snapToGraphemeEnd charsArr cur
-      return some (buf.deleteSelectionOrAround (cur - prev) (endCur - cur))
-    if plainNav then
-      if buf.hasSelection then return some (buf.deleteSelectionOrAround 0 0)
-      if cur == 0 then return some buf
-      let prev := prevGraphemePos charsArr cur
-      let endCur := snapToGraphemeEnd charsArr cur
-      return some (buf.deleteSelectionOrAround (cur - prev) (endCur - cur))
-    return none
-  if key == 0xffff then
-    if wordMod && !shiftHeld then
-      if buf.hasSelection then return some (buf.deleteSelectionOrAround 0 0)
-      if cur == len then return some buf
-      let startCur := snapToGraphemeStart charsArr cur
-      let nxt := nextWordGraphemePos charsArr cur
-      return some (buf.deleteSelectionOrAround (cur - startCur) (nxt - cur))
-    if plainNav then
-      if buf.hasSelection then return some (buf.deleteSelectionOrAround 0 0)
-      if cur == len then return some buf
-      let startCur := snapToGraphemeStart charsArr cur
-      let nxt := nextGraphemePos charsArr cur
-      return some (buf.deleteSelectionOrAround (cur - startCur) (nxt - cur))
-    return none
-  if wordMod && (key == 0xff51 || key == 0xff53) then
-    let pos := if key == 0xff51 then prevWordGraphemePos charsArr cur else nextWordGraphemePos charsArr cur
-    return some (withMoved pos)
   if ctrlHeld && !altHeld && !logoHeld && (key == 0xff50 || key == 0xff57) then
     return some (withMoved (if key == 0xff50 then 0 else len))
-  if !plainNav then return none
-  if (key == 0xff52 || key == 0xff54) && !rows.isEmpty then
+  if plainNav && (key == 0xff52 || key == 0xff54) && !rows.isEmpty then
     if len == 0 then return some (buf.clearSelection)
     let i := editorRowIndex rows cur
     let row := rows[i]!
@@ -491,20 +574,68 @@ def editKey? (buf : ComposerBuffer) (key mods : UInt32)
       (closest (rows[j]!.stops.map Prod.swap) goal).2
     let pos := min len pos
     return some (withMoved pos (some goal))
-  if !shiftHeld then
+  if plainNav && !shiftHeld then
     if let some (lo, hi) := buf.selectionRange? then
       if key == 0xff51 then return some (withMoved lo)
       if key == 0xff53 then return some (withMoved hi)
+  let isCtrlW := ctrlHeld && !altHeld && !logoHeld && !shiftHeld && lower == 0x77
+  let needsWindow :=
+    isCtrlW || key == 0xff08 || key == 0xffff ||
+    (wordMod && (key == 0xff51 || key == 0xff53)) ||
+    (plainNav && (key == 0xff51 || key == 0xff53 || key == 0xff50 || key == 0xff57))
+  if !needsWindow then return none
+  let (winArr, winBase, localCur) := localCursorWindow buf.text cur
+  -- Readline / GTK `Ctrl+W` deletes previous grapheme-aligned word (or active selection).
+  if isCtrlW then
+    if buf.hasSelection then return some (buf.deleteSelectionOrAround 0 0)
+    if cur == 0 then return some buf
+    let prev := winBase + prevWordGraphemePos winArr localCur
+    let endCur := winBase + snapToGraphemeEnd winArr localCur
+    return some (buf.deleteSelectionOrAround (cur - prev) (endCur - cur))
+  if key == 0xff08 then
+    if wordMod && !shiftHeld then
+      if buf.hasSelection then return some (buf.deleteSelectionOrAround 0 0)
+      if cur == 0 then return some buf
+      let prev := winBase + prevWordGraphemePos winArr localCur
+      let endCur := winBase + snapToGraphemeEnd winArr localCur
+      return some (buf.deleteSelectionOrAround (cur - prev) (endCur - cur))
+    if plainNav then
+      if buf.hasSelection then return some (buf.deleteSelectionOrAround 0 0)
+      if cur == 0 then return some buf
+      let prev := winBase + prevGraphemePos winArr localCur
+      let endCur := winBase + snapToGraphemeEnd winArr localCur
+      return some (buf.deleteSelectionOrAround (cur - prev) (endCur - cur))
+    return none
+  if key == 0xffff then
+    if wordMod && !shiftHeld then
+      if buf.hasSelection then return some (buf.deleteSelectionOrAround 0 0)
+      if cur == len then return some buf
+      let startCur := winBase + snapToGraphemeStart winArr localCur
+      let nxt := winBase + nextWordGraphemePos winArr localCur
+      return some (buf.deleteSelectionOrAround (cur - startCur) (nxt - cur))
+    if plainNav then
+      if buf.hasSelection then return some (buf.deleteSelectionOrAround 0 0)
+      if cur == len then return some buf
+      let startCur := winBase + snapToGraphemeStart winArr localCur
+      let nxt := winBase + nextGraphemePos winArr localCur
+      return some (buf.deleteSelectionOrAround (cur - startCur) (nxt - cur))
+    return none
+  if wordMod && (key == 0xff51 || key == 0xff53) then
+    let pos :=
+      if key == 0xff51 then winBase + prevWordGraphemePos winArr localCur
+      else winBase + nextWordGraphemePos winArr localCur
+    return some (withMoved pos)
+  if !plainNav then return none
   let pos ← match key with
-    | 0xff51 => pure (prevGraphemePos charsArr cur)
-    | 0xff53 => pure (nextGraphemePos charsArr cur)
+    | 0xff51 => pure (winBase + prevGraphemePos winArr localCur)
+    | 0xff53 => pure (winBase + nextGraphemePos winArr localCur)
     | 0xff50 =>
-      let lineStart := cur - ((buf.text.toList.take cur).reverse.takeWhile (· != '\n')).length
-      pure (snapToGraphemeEnd charsArr lineStart)
+      let lineStart := scanLineStartLocalAux winArr localCur
+      pure (winBase + snapToGraphemeEnd winArr lineStart)
     | 0xff57 =>
-      let searchFrom := snapToGraphemeStart charsArr cur
-      let rawEnd := searchFrom + ((buf.text.toList.drop searchFrom).takeWhile (· != '\n')).length
-      pure (snapToGraphemeStart charsArr rawEnd)
+      let searchFrom := snapToGraphemeStart winArr localCur
+      let rawEnd := scanLineEndLocalAux winArr searchFrom (winArr.size - searchFrom)
+      pure (winBase + snapToGraphemeStart winArr rawEnd)
     | _ => return none
   return some (withMoved pos)
 
@@ -568,6 +699,35 @@ def insertNewline (buf : ComposerBuffer) : ComposerBuffer :=
 
 end ComposerBuffer
 
+def composerSynthGlyphsAux (arr : Array Char) (charAdv : SubPx) (idx lastBase : Nat) :
+    List Char → List ShapedGlyph
+  | [] => []
+  | c :: cs =>
+    let isBase := isGraphemeBoundaryAt arr idx
+    let base := if isBase then idx else lastBase
+    let g : ShapedGlyph :=
+      { glyphId := c.toNat
+        cluster := base
+        xAdvance := if isBase then charAdv else 0
+        isBreakOpportunity := c == ' '
+        isHardBreak := c == '\n' }
+    g :: composerSynthGlyphsAux arr charAdv (idx + 1) base cs
+
+/-- Tail-recursive pure-ASCII `[0x20..0x7E]` glyph list builder (`0` substring extract, `0` `List Char` /
+    `Array Char` allocation, `0` `isGraphemeBoundaryAt` calls, `W7-5` optimization). -/
+def composerAsciiWordGlyphsAux (s : String) (bStart : Nat) (charAdv : SubPx)
+    (acc : List ShapedGlyph) : Nat → List ShapedGlyph
+  | 0 => acc
+  | k + 1 =>
+    let c := ( ⟨bStart + k⟩ : String.Pos.Raw ).get s
+    let g : ShapedGlyph :=
+      { glyphId := c.toNat
+        cluster := k
+        xAdvance := charAdv
+        isBreakOpportunity := c == ' '
+        isHardBreak := c == '\n' }
+    composerAsciiWordGlyphsAux s bStart charAdv (g :: acc) k
+
 /-- Deterministic fallback `InlineRun` synthesizer for composer text, IME preedit, and chips.
     Groups extended grapheme clusters (`isGraphemeBoundaryAt`) under their base scalar `cluster`
     while keeping one `ShapedGlyph` per `Char` so `shapeKitWidgetTree` reconstructs `txt` intact. -/
@@ -575,36 +735,68 @@ end ComposerBuffer
   let charAdv : SubPx := max (6 * subPerPx) (style.sizeSub / 2)
   let cs := text.toList
   let arr := cs.toArray
-  let glyphs : List ShapedGlyph :=
-    cs.mapIdx fun idx c =>
-      let isBase := isGraphemeBoundaryAt arr idx
-      { glyphId := c.toNat
-        cluster := if isBase then idx else prevGraphemePos arr idx
-        xAdvance := if isBase then charAdv else 0
-        isBreakOpportunity := c == ' '
-        isHardBreak := c == '\n' }
-  { scalarLen := some cs.length, glyphs := glyphs, style := style,
+  let glyphs := composerSynthGlyphsAux arr charAdv 0 0 cs
+  { scalarLen := some arr.size, glyphs := glyphs, style := style,
     allowBreakAfter := true, hardBreakAfter := false, isSynthetic := true }
 
-/-- Keep explicit line breaks and word boundaries through native font shaping without splitting
-    a space from any trailing combining marks (`" \u0301"`, `Quorum Q6-5`). -/
-private def composerTextRuns (style : TextStyle) (text : String) : List InlineRun := Id.run do
-  let arr := text.toList.toArray
-  let n := arr.size
-  let mut out := #[]
-  let mut word := ""
-  for idx in [0 : n] do
-    let ch := arr[idx]!
-    if ch == '\n' then
-      out := out.push { (composerSynthRun style word) with hardBreakAfter := true }
-      word := ""
+@[inline] def emitComposerWordRun (style : TextStyle) (charAdv : SubPx) (s : String)
+    (bStart bEnd : Nat) (asciiPrintable : Bool) (hardBreak : Bool) : InlineRun :=
+  if asciiPrintable then
+    let len := bEnd - bStart
+    { scalarLen := some len
+      glyphs := composerAsciiWordGlyphsAux s bStart charAdv [] len
+      style := style
+      allowBreakAfter := true
+      hardBreakAfter := hardBreak
+      isSynthetic := true }
+  else
+    { (composerSynthRun style (String.Pos.Raw.extract s ⟨bStart⟩ ⟨bEnd⟩)) with
+      hardBreakAfter := hardBreak }
+
+def composerTextRunsUtf8Aux (style : TextStyle) (charAdv : SubPx) (s : String) (endBytes : Nat)
+    (wordStart : Nat) (asciiPrintable : Bool) (pos : String.Pos.Raw) (acc : Array InlineRun) :
+    Nat → List InlineRun
+  | 0 =>
+    if wordStart < endBytes then
+      (acc.push (emitComposerWordRun style charAdv s wordStart endBytes asciiPrintable false)).toList
+    else acc.toList
+  | fuel + 1 =>
+    if pos.byteIdx ≥ endBytes then
+      if wordStart < endBytes then
+        (acc.push (emitComposerWordRun style charAdv s wordStart endBytes asciiPrintable false)).toList
+      else acc.toList
     else
-      word := word.push ch
-      if ch == ' ' && isGraphemeBoundaryAt arr (idx + 1) then
-        out := out.push (composerSynthRun style word)
-        word := ""
-  if !word.isEmpty then out := out.push (composerSynthRun style word)
-  return out.toList
+      let ch := pos.get s
+      let nxt := pos.next s
+      if ch == '\n' then
+        let r := emitComposerWordRun style charAdv s wordStart pos.byteIdx asciiPrintable true
+        composerTextRunsUtf8Aux style charAdv s endBytes nxt.byteIdx true nxt (acc.push r) fuel
+      else if ch == ' ' then
+        let breaksAfterSpace : Bool :=
+          if nxt.byteIdx ≥ endBytes then true
+          else
+            let nextCh := nxt.get s
+            if nextCh.toNat < 0x80 then true
+            else isGraphemeControl nextCh || (!isGraphemeExtend nextCh && !isZWJ nextCh)
+        if breaksAfterSpace then
+          let r := emitComposerWordRun style charAdv s wordStart nxt.byteIdx asciiPrintable false
+          composerTextRunsUtf8Aux style charAdv s endBytes nxt.byteIdx true nxt (acc.push r) fuel
+        else
+          composerTextRunsUtf8Aux style charAdv s endBytes wordStart false nxt acc fuel
+      else
+        let n := ch.toNat
+        let okAscii := asciiPrintable && 0x20 ≤ n && n ≤ 0x7E
+        composerTextRunsUtf8Aux style charAdv s endBytes wordStart okAscii nxt acc fuel
+
+/-- Keep explicit line breaks and word boundaries through native font shaping without splitting
+    a space from any trailing combining marks (`" \u0301"`, `Quorum Q6-5`), scanning UTF-8 directly
+    without materializing a full-buffer `Array Char` (`W7-5` optimization). -/
+def composerTextRuns (style : TextStyle) (text : String) : List InlineRun :=
+  let endBytes := text.utf8ByteSize
+  if endBytes == 0 then []
+  else
+    let charAdv : SubPx := max (6 * subPerPx) (style.sizeSub / 2)
+    composerTextRunsUtf8Aux style charAdv text endBytes 0 true ⟨0⟩ #[] endBytes
 
 /-- Build styled `InlineRun`s for a `ComposerBuffer`, highlighting the active IME preedit span
 with an underline and accent color when `imePreeditLen > 0`. -/
@@ -621,10 +813,10 @@ def buildComposerInlineRuns (theme : Theme) (buf : ComposerBuffer)
       -- Preserve word boundaries when the caret moves inside a soft-wrapped word.
       composerTextRuns (Theme.bodyText theme) buf.text
     else
-      let chars := buf.text.toList
       let cur := ComposerBuffer.clampCursor buf.text buf.cursorOffset
-      let beforeStr := String.ofList (chars.take cur)
-      let afterStr := String.ofList (chars.drop cur)
+      let pCur := ComposerBuffer.bytePosOfScalar buf.text cur
+      let beforeStr := String.Pos.Raw.extract buf.text ⟨0⟩ pCur
+      let afterStr := String.Pos.Raw.extract buf.text pCur ⟨buf.text.utf8ByteSize⟩
       let bodyStyle := Theme.bodyText theme
       let preeditStyle : TextStyle := {
         bodyStyle with

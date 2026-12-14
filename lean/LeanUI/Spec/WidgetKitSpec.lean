@@ -84,6 +84,166 @@ theorem quiet_focus_border :
 
 /-! ## Composer (`LeanUI.Widgets.ComposerBuffer`) -/
 
+private def utf8BytesOfList : List Char → Nat
+  | [] => 0
+  | c :: cs => c.utf8Size + utf8BytesOfList cs
+
+private theorem utf8BytesOfList_append :
+    ∀ (l1 l2 : List Char), utf8BytesOfList (l1 ++ l2) = utf8BytesOfList l1 + utf8BytesOfList l2
+  | [], _ => by simp [utf8BytesOfList]
+  | c :: cs, l2 => by simp [utf8BytesOfList, utf8BytesOfList_append cs l2]; omega
+
+private theorem utf8ByteSize_ofList :
+    ∀ (cs : List Char), (String.ofList cs).utf8ByteSize = utf8BytesOfList cs
+  | [] => rfl
+  | c :: cs => by
+    rw [String.ofList_cons, String.utf8ByteSize_append, String.utf8ByteSize_singleton,
+      utf8ByteSize_ofList cs]
+    rfl
+
+private theorem utf8ByteSize_eq_toList (s : String) :
+    s.utf8ByteSize = utf8BytesOfList s.toList := by
+  conv => lhs; rw [← String.ofList_toList (s := s)]
+  exact utf8ByteSize_ofList s.toList
+
+private theorem pos_ne_of_lt {a b : Nat} (h : a < b) : (⟨a⟩ : String.Pos.Raw) ≠ ⟨b⟩ := by
+  intro heq
+  injection heq with hb
+  omega
+
+private theorem utf8GetAux_at :
+    ∀ (pre : List Char) (c : Char) (suf : List Char) (base : Nat),
+      String.Pos.Raw.utf8GetAux (pre ++ c :: suf) ⟨base⟩ ⟨base + utf8BytesOfList pre⟩ = c
+  | [], c, suf, base => by
+    simp [utf8BytesOfList, String.Pos.Raw.utf8GetAux]
+  | a :: pre, c, suf, base => by
+    have hne : (⟨base⟩ : String.Pos.Raw) ≠ ⟨base + (a.utf8Size + utf8BytesOfList pre)⟩ :=
+      pos_ne_of_lt (by have := Char.utf8Size_pos a; omega)
+    have hadd : (⟨base⟩ : String.Pos.Raw) + a = ⟨base + a.utf8Size⟩ := rfl
+    have hassoc : base + (a.utf8Size + utf8BytesOfList pre) =
+        (base + a.utf8Size) + utf8BytesOfList pre := by omega
+    simp only [List.cons_append, utf8BytesOfList, String.Pos.Raw.utf8GetAux, hne, ↓reduceIte, hadd]
+    rw [hassoc]
+    exact utf8GetAux_at pre c suf (base + a.utf8Size)
+
+private theorem advancePosByScalarsAux_eq (s : String) :
+    ∀ (k : Nat) (pre suf : List Char),
+      s.toList = pre ++ suf →
+      k ≤ suf.length →
+      ComposerBuffer.advancePosByScalarsAux s s.utf8ByteSize ⟨utf8BytesOfList pre⟩ k =
+        ⟨utf8BytesOfList (pre ++ suf.take k)⟩
+  | 0, pre, suf, _, _ => by simp [ComposerBuffer.advancePosByScalarsAux]
+  | k + 1, pre, [], _, hk => by simp at hk
+  | k + 1, pre, c :: suf, hs, hk => by
+    have hsz : s.utf8ByteSize = utf8BytesOfList pre + (c.utf8Size + utf8BytesOfList suf) := by
+      rw [utf8ByteSize_eq_toList, hs, utf8BytesOfList_append]
+      rfl
+    have hlt : utf8BytesOfList pre < s.utf8ByteSize := by
+      have hp := Char.utf8Size_pos c
+      omega
+    have hget : String.Pos.Raw.get s ⟨utf8BytesOfList pre⟩ = c := by
+      unfold String.Pos.Raw.get
+      rw [hs]
+      simpa using utf8GetAux_at pre c suf 0
+    have hnext : (⟨utf8BytesOfList pre⟩ : String.Pos.Raw).next s = ⟨utf8BytesOfList (pre ++ [c])⟩ := by
+      unfold String.Pos.Raw.next
+      rw [hget]
+      have hlen : utf8BytesOfList (pre ++ [c]) = utf8BytesOfList pre + c.utf8Size := by
+        rw [utf8BytesOfList_append]; simp [utf8BytesOfList]
+      show (⟨utf8BytesOfList pre + c.utf8Size⟩ : String.Pos.Raw) = ⟨utf8BytesOfList (pre ++ [c])⟩
+      rw [hlen]
+    simp only [ComposerBuffer.advancePosByScalarsAux, hlt, ↓reduceIte, hnext]
+    have hs' : s.toList = (pre ++ [c]) ++ suf := by simpa [List.append_assoc] using hs
+    have hk' : k ≤ suf.length := by simp at hk; omega
+    rw [advancePosByScalarsAux_eq s k (pre ++ [c]) suf hs' hk']
+    simp [List.append_assoc]
+
+private theorem extract_go2_prefix :
+    ∀ (pre suf : List Char) (base : Nat),
+      String.Pos.Raw.extract.go₂ (pre ++ suf) ⟨base⟩ ⟨base + utf8BytesOfList pre⟩ = pre
+  | [], suf, base => by
+    cases suf with
+    | nil => simp [String.Pos.Raw.extract.go₂]
+    | cons c cs => simp [utf8BytesOfList, String.Pos.Raw.extract.go₂]
+  | a :: pre, suf, base => by
+    have hne : (⟨base⟩ : String.Pos.Raw) ≠ ⟨base + (a.utf8Size + utf8BytesOfList pre)⟩ :=
+      pos_ne_of_lt (by have := Char.utf8Size_pos a; omega)
+    have hadd : (⟨base⟩ : String.Pos.Raw) + a = ⟨base + a.utf8Size⟩ := rfl
+    have hassoc : base + (a.utf8Size + utf8BytesOfList pre) =
+        (base + a.utf8Size) + utf8BytesOfList pre := by omega
+    simp only [List.cons_append, utf8BytesOfList, String.Pos.Raw.extract.go₂, hne, ↓reduceIte, hadd]
+    rw [hassoc, extract_go2_prefix pre suf (base + a.utf8Size)]
+
+private theorem extract_go2_all (cs : List Char) (base : Nat) :
+    String.Pos.Raw.extract.go₂ cs ⟨base⟩ ⟨base + utf8BytesOfList cs⟩ = cs := by
+  simpa using extract_go2_prefix cs [] base
+
+private theorem extract_go1_at :
+    ∀ (pre suf : List Char) (base : Nat),
+      String.Pos.Raw.extract.go₁ (pre ++ suf) ⟨base⟩ ⟨base + utf8BytesOfList pre⟩
+        ⟨base + utf8BytesOfList pre + utf8BytesOfList suf⟩ = suf
+  | [], [], base => by simp [String.Pos.Raw.extract.go₁]
+  | [], c :: suf, base => by
+    simp only [List.nil_append, utf8BytesOfList, Nat.add_zero, String.Pos.Raw.extract.go₁, ↓reduceIte]
+    exact extract_go2_all (c :: suf) base
+  | a :: pre, suf, base => by
+    have hne : (⟨base⟩ : String.Pos.Raw) ≠ ⟨base + a.utf8Size + utf8BytesOfList pre⟩ :=
+      pos_ne_of_lt (by have := Char.utf8Size_pos a; omega)
+    have hadd : (⟨base⟩ : String.Pos.Raw) + a = ⟨base + a.utf8Size⟩ := rfl
+    have ha1 : base + (a.utf8Size + utf8BytesOfList pre) =
+        (base + a.utf8Size) + utf8BytesOfList pre := by omega
+    simp only [List.cons_append, utf8BytesOfList, String.Pos.Raw.extract.go₁, hadd, ha1, hne, ↓reduceIte]
+    exact extract_go1_at pre suf (base + a.utf8Size)
+
+private theorem utf8SpliceScalars_at_cursor (t : String) (c : Nat) (s : String) (hc : c ≤ t.length) :
+    ComposerBuffer.utf8SpliceScalars t c c s =
+      String.ofList (t.toList.take c ++ s.toList ++ t.toList.drop c) := by
+  have hcl : c ≤ t.toList.length := by simpa [String.length_toList] using hc
+  have hsplit : t.toList = t.toList.take c ++ t.toList.drop c := (List.take_append_drop c t.toList).symm
+  have hp : ComposerBuffer.bytePosOfScalar t c = ⟨utf8BytesOfList (t.toList.take c)⟩ := by
+    unfold ComposerBuffer.bytePosOfScalar
+    simpa [utf8BytesOfList] using advancePosByScalarsAux_eq t c [] t.toList (by simp) hcl
+  have hsz : t.utf8ByteSize = utf8BytesOfList (t.toList.take c) + utf8BytesOfList (t.toList.drop c) := by
+    rw [utf8ByteSize_eq_toList, ← utf8BytesOfList_append, ← hsplit]
+  unfold ComposerBuffer.utf8SpliceScalars
+  simp only [Nat.le_refl, ↓reduceIte, hp]
+  rw [String.ext_iff]
+  simp only [String.toList_append, String.toList_ofList, List.append_assoc]
+  have hleft : (String.Pos.Raw.extract t ⟨0⟩ ⟨utf8BytesOfList (t.toList.take c)⟩).toList =
+      t.toList.take c := by
+    unfold String.Pos.Raw.extract
+    cases htk : t.toList.take c with
+    | nil => rfl
+    | cons a as =>
+      have hpos : ¬ (0 ≥ utf8BytesOfList (a :: as)) := by
+        have := Char.utf8Size_pos a; simp [utf8BytesOfList]; omega
+      simp only [hpos, ↓reduceIte, String.toList_ofList]
+      have ht : t.toList = (a :: as) ++ t.toList.drop c := by rw [← htk]; exact hsplit
+      change String.Pos.Raw.extract.go₁ t.toList ⟨0⟩ ⟨0⟩ ⟨utf8BytesOfList (a :: as)⟩ = a :: as
+      rw [ht]
+      simp only [List.cons_append, String.Pos.Raw.extract.go₁, ↓reduceIte]
+      simpa using extract_go2_prefix (a :: as) (t.toList.drop c) 0
+  have hright : (String.Pos.Raw.extract t ⟨utf8BytesOfList (t.toList.take c)⟩ ⟨t.utf8ByteSize⟩).toList =
+      t.toList.drop c := by
+    unfold String.Pos.Raw.extract
+    rw [hsz]
+    cases hdp : t.toList.drop c with
+    | nil =>
+      have hge : utf8BytesOfList (t.toList.take c) ≥
+          utf8BytesOfList (t.toList.take c) + utf8BytesOfList [] := by simp [utf8BytesOfList]
+      simp only [hge, ↓reduceIte]; rfl
+    | cons a as =>
+      have hlt : ¬ (utf8BytesOfList (t.toList.take c) ≥
+          utf8BytesOfList (t.toList.take c) + utf8BytesOfList (a :: as)) := by
+        have := Char.utf8Size_pos a; simp [utf8BytesOfList]; omega
+      simp only [hlt, ↓reduceIte, String.toList_ofList]
+      have ht : t.toList = t.toList.take c ++ (a :: as) := by rw [← hdp]; exact hsplit
+      have h0 : (0 : String.Pos.Raw) = ⟨0⟩ := rfl
+      rw [h0]
+      conv => lhs; arg 1; rw [ht]
+      simpa using extract_go1_at (t.toList.take c) (a :: as) 0
+  rw [hleft, hright]
+
 /-- Observable effect of a non-empty commit through the real (private) splice. -/
 theorem insertText_nonempty (buf : ComposerBuffer) (s : String) (hs : s ≠ "") :
     let c := ComposerBuffer.clampCursor buf.text buf.cursorOffset
@@ -95,16 +255,17 @@ theorem insertText_nonempty (buf : ComposerBuffer) (s : String) (hs : s ≠ "") 
         imePreeditLen := 0, imePreeditText := "" } := by
   intro c
   have he : s.isEmpty = false := by simpa [String.isEmpty_iff] using hs
+  have hcle : c ≤ buf.text.length := by simp only [c, ComposerBuffer.clampCursor]; omega
+  have hc : min buf.text.length c = c := Nat.min_eq_right hcle
   change (if s.isEmpty then buf else
     (if s.isEmpty && (c - 0 == min buf.text.length (c + 0)) then buf else
       { buf.pushUndoSnapshot with
-        text := String.ofList (buf.text.toList.take (c - 0) ++ s.toList ++
-          buf.text.toList.drop (min buf.text.length (c + 0)))
+        text := ComposerBuffer.utf8SpliceScalars buf.text (c - 0) (min buf.text.length (c + 0)) s
         wheelTop := none, preferredX := none
         cursorOffset := c - 0 + s.length, imePreeditOffset := c - 0 + s.length
         imePreeditLen := 0, imePreeditText := "" })) = _
-  have hc : min buf.text.length c = c := by simp only [c, ComposerBuffer.clampCursor]; omega
-  simp [he, hc]
+  simp only [he, Nat.sub_zero, Nat.add_zero, hc, Bool.false_and, Bool.false_eq_true, ↓reduceIte]
+  rw [utf8SpliceScalars_at_cursor buf.text c s hcle]
 
 theorem setPreedit_empty_obs (b : ComposerBuffer) :
     (b.setPreedit "").cursorOffset = b.cursorOffset ∧ (b.setPreedit "").text = b.text ∧

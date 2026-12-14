@@ -9,6 +9,7 @@ import LeanUI.Runtime
 import LeanUI.Widgets.Composer
 import LeanUI.Kit.SidebarTree
 import LeanUI.Kit.CommandPalette
+import LeanUI.Kit.ContextMenu
 import LeanUI.Kit.Shaper
 /-!
 # LeanUI.SelfTest — headless `Prim.image` and DMA-BUF import self-test (`lean-ui-selftest`)
@@ -520,6 +521,81 @@ def imageTextureSelfTest : IO Unit := do
   else
     IO.println "lean-ui self-test: image texture: no Vulkan device, GPU readback skipped"
 
+def wave7KitComposerCacheSelfTest : IO Unit := do
+  -- W7-0: Opening CommandPalette (`paletteCardHitId = 910000`) auto-focuses 910000 & delivers `.text`
+  -- even without `externalTextFocus` (and even after Tab moves focus onto row `910100`).
+  let pal0 := ({} : Kit.CommandPalette.PaletteState).openFresh
+  let palTrap : List (List EntityId) :=
+    [[Kit.CommandPalette.paletteCardHitId, Kit.CommandPalette.paletteRowHitBase]]
+  let onPal : Runtime.RuntimeState Kit.CommandPalette.PaletteState →
+      Kit.CommandPalette.PaletteState → Event → Kit.CommandPalette.PaletteState × Damage :=
+    fun _ st ev =>
+      match ev with
+      | .text s => (st.insertText s, some ⟨0, 0, 100, 100⟩)
+      | _ => (st, none)
+  let rtPal0 : Runtime.RuntimeState Kit.CommandPalette.PaletteState := {
+    app := pal0
+    focus := { owner := some 1, traps := [] }
+    focusableOrder := [1, Kit.CommandPalette.paletteCardHitId, Kit.CommandPalette.paletteRowHitBase] }
+  let rtPal1 := Runtime.applyEventBatch rtPal0 #[.text "f", .key 0xff09 0 .pressed, .text "x"]
+    onPal (focusTraps := fun _ => palTrap)
+  unless rtPal1.app.query == "fx" do
+    throw (IO.userError s!"Wave 7 W7-0 CommandPalette dropped printable text: query={reprStr rtPal1.app.query}")
+  -- W7-1: `ComposerBuffer.doubleClickSpan` collapses on empty trailing line after `"hello\n"` & preserves graphemes.
+  let dcTrail := Widgets.ComposerBuffer.doubleClickSpan "hello\n".toList.toArray 6
+  let dcAccent := Widgets.ComposerBuffer.doubleClickSpan "cafe\u0301 world".toList.toArray 3
+  let dcPunctComb := Widgets.ComposerBuffer.doubleClickSpan "-\u0301a".toList.toArray 2
+  unless dcTrail == (none, 6) && dcAccent == (some 0, 5) && dcPunctComb == (some 2, 3) do
+    throw (IO.userError s!"Wave 7 W7-1 doubleClickSpan mismatch: trail={reprStr dcTrail} accent={reprStr dcAccent} pc={reprStr dcPunctComb}")
+  -- W7-2: `ComposerBuffer.dragTo` scrolls manual `wheelTop` (`90px`) when dragging above (`60px`) or below (`110px`).
+  let lines15 := String.intercalate "\n" ((List.range 15).map fun i => s!"line {i}")
+  let rows15 : List EditorRow := (List.range 15).map fun i =>
+    let start := i * 7
+    { start := start, stops := [(start, 0), (start + 6, pxToSub 42)], top := i * pxToSub 20, height := pxToSub 20 }
+  let bufScrolled : Widgets.ComposerBuffer := {
+    text := lines15, cursorOffset := 40, selectionAnchor := some 40,
+    maxPillLines := 5, wheelTop := some (pxToSub 90) }
+  let dragAbove := bufScrolled.dragTo rows15 0 (pxToSub 72)
+  let dragBelow := bufScrolled.dragTo rows15 0 (pxToSub 198)
+  unless dragAbove.wheelTop == some (pxToSub 60) && dragBelow.wheelTop == some (pxToSub 110) do
+    throw (IO.userError s!"Wave 7 W7-2 dragTo wheelTop failed: above={reprStr dragAbove.wheelTop} below={reprStr dragBelow.wheelTop}")
+  -- W7-3a: `InlineRenameState.clickAtPx` lands on UAX #29 grapheme boundaries & proportional stops.
+  let irAcc := (Kit.SidebarTree.InlineRenameState.start "r" "cafe\u0301").clickAtPx 34
+  let irFam0 := (Kit.SidebarTree.InlineRenameState.start "r" "👨‍👩‍👧‍👦").clickAtPx 13
+  let irFam7 := (Kit.SidebarTree.InlineRenameState.start "r" "👨‍👩‍👧‍👦").clickAtPx 48
+  let irProp34 := (Kit.SidebarTree.InlineRenameState.start "r" "iiiiiiWWWW").clickAtPx 34
+  let irProp48 := (Kit.SidebarTree.InlineRenameState.start "r" "iiiiiiWWWW").clickAtPx 48
+  unless irAcc.cursor == 5 && irFam0.cursor == 0 && irFam7.cursor == 7 &&
+      irProp34.cursor == 7 && irProp48.cursor == 8 do
+    throw (IO.userError s!"Wave 7 W7-3a rename clickAtPx mismatch: {(irAcc.cursor, irFam0.cursor, irFam7.cursor, irProp34.cursor, irProp48.cursor)}")
+  -- W7-3b: Tall `ContextMenu` clamps inside 820x540 (`bottom <= 536`) & preserves Down anchor after pointer-leave.
+  let items25 := ((List.range 25).map fun i => Kit.ContextMenu.MenuItem.action s!"a{i}" s!"Item {i}").toArray
+  let cmTall : Kit.ContextMenu.ContextMenuState := { x := 700, y := 400, items := items25 }
+  let rTall := Kit.ContextMenu.primaryRect cmTall 820 540
+  let cmSub : Kit.ContextMenu.ContextMenuState := {
+    x := 100, y := 100
+    items := #[Kit.ContextMenu.MenuItem.action "a" "A",
+               Kit.ContextMenu.MenuItem.folderSubmenu "p" "P" #[Kit.ContextMenu.MenuItem.action "c" "C"],
+               Kit.ContextMenu.MenuItem.action "b" "B"]
+    hovered := none, subOpen := some 1, inSub := false }
+  let (cmDown, _) := Kit.ContextMenu.onKey cmSub 0xff54
+  unless rTall.y >= 4 && rTall.bottom <= 536 && cmDown.bind (·.hovered) == some 2 do
+    throw (IO.userError s!"Wave 7 W7-3b ContextMenu clamp/key failed: rect={reprStr rTall} hov={reprStr (cmDown.bind (·.hovered))}")
+  -- W7-4: `Layout.hashLayoutNode` / `layoutWithCache` distinguishes box height changes & 1-run text changes.
+  let parentStyle := BoxStyle.row 0 |>.withAlign .start
+  let boxA : LayoutNode := .box none parentStyle [.box none (BoxStyle.row 0 |>.withFixedSize (pxToSub 100) (pxToSub 20)) []]
+  let boxB : LayoutNode := .box none parentStyle [.box none (BoxStyle.row 0 |>.withFixedSize (pxToSub 100) (pxToSub 90)) []]
+  let (_, cBox1) := layoutWithCache {} 192 none 0 (pxToSub 800) (pxToSub 600) boxA
+  let (resBoxB, cBox2) := layoutWithCache cBox1 192 none 0 (pxToSub 800) (pxToSub 600) boxB
+  let txtA : LayoutNode := .box none parentStyle [.text none (BoxStyle.row 0) (pxToSub 20) [Widgets.composerSynthRun {} "Hi"]]
+  let txtB : LayoutNode := .box none parentStyle [.text none (BoxStyle.row 0) (pxToSub 20) [Widgets.composerSynthRun {} "Longer label text"]]
+  let (_, cTxt1) := layoutWithCache {} 192 none 0 (pxToSub 800) (pxToSub 600) txtA
+  let (resTxtB, cTxt2) := layoutWithCache cTxt1 192 none 0 (pxToSub 800) (pxToSub 600) txtB
+  unless cBox2.hits == 0 && resBoxB.children.head!.rectSub.h == Int.ofNat (pxToSub 90) &&
+      cTxt2.hits == 0 && resTxtB.children.head!.rectSub.w > Int.ofNat (pxToSub 50) do
+    throw (IO.userError "Wave 7 W7-4 LayoutCache returned stale geometry on changed box height or text run")
+  IO.println "lean-ui self-test: Wave 7 modal palette text, doubleClick, drag scroll, rename stops, menu clamp & layout cache"
+
 end LeanUI.SelfTest
 
 def main : IO UInt32 := do
@@ -537,6 +613,7 @@ def main : IO UInt32 := do
     LeanUI.SelfTest.runtimeLifecycleSelfTest
     LeanUI.SelfTest.wordMotionAndSelectionSelfTest
     LeanUI.SelfTest.wave6ReliabilityAndShadowSelfTest
+    LeanUI.SelfTest.wave7KitComposerCacheSelfTest
     LeanUI.SelfTest.indexedLruSelfTest
     LeanUI.jsonSelfTest
     LeanUI.WebView.selfTest

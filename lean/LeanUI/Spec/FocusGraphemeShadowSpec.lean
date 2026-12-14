@@ -67,39 +67,126 @@ theorem setTraps_preserves_admitted_and_evicts_excluded (oldTraps traps' : List 
     simp [FocusState.setTraps, FocusState.admits] at h ⊢
     simp [h]
 
+private theorem request_traps (s : FocusState) (id : EntityId) :
+    (s.request id).traps = s.traps := by
+  unfold FocusState.request
+  by_cases ha : s.admits id = true <;> simp [ha]
+
+private theorem request_confined (s : FocusState) (id : EntityId)
+    (hc : FocusState.Confined s) :
+    FocusState.Confined (s.request id) := by
+  intro x hx
+  have hadm_eq : (s.request id).admits x = s.admits x := by
+    unfold FocusState.admits
+    rw [request_traps s id]
+  rw [hadm_eq]
+  unfold FocusState.request at hx
+  by_cases ha : s.admits id = true
+  · simp [ha] at hx
+    subst hx
+    exact ha
+  · simp [ha] at hx
+    exact hc x hx
+
+private theorem filter_owner_confined (s : FocusState) (p : EntityId → Bool)
+    (hc : FocusState.Confined s) :
+    FocusState.Confined { s with owner := s.owner.filter p } := by
+  intro x hx
+  dsimp at hx ⊢
+  cases ho : s.owner with
+  | none => simp [ho] at hx
+  | some id =>
+    rw [ho] at hx
+    by_cases hp : p id = true
+    · simp [Option.filter, hp] at hx
+      subst hx
+      simpa [FocusState.admits] using hc id ho
+    · simp [Option.filter, hp] at hx
+
 theorem applyFocusTraps_confined {σ : Type} (rt : Runtime.RuntimeState σ)
     (traps' : List (List EntityId)) :
     FocusState.Confined (rt.applyFocusTraps traps').focus := by
   unfold Runtime.RuntimeState.applyFocusTraps
-  dsimp only
-  generalize hc :
-    (traps' != rt.focus.traps || (rt.focus.setTraps traps').owner != rt.focus.owner ||
-      (if traps' != rt.focus.traps then none
-       else rt.activeScrollbarDrag.filter (fun d => (rt.focus.setTraps traps').admits d.regionId)) != rt.activeScrollbarDrag ||
-      (if traps' != rt.focus.traps then none
-       else rt.pressedEntity.filter (rt.focus.setTraps traps').admits) != rt.pressedEntity) = cond
-  cases cond with
-  | true => exact setTraps_confined rt.focus traps'
-  | false =>
-    have hnot : (traps' != rt.focus.traps) = false ∧
-        ((rt.focus.setTraps traps').owner != rt.focus.owner) = false := by
-      revert hc
-      cases (traps' != rt.focus.traps) <;>
-        cases ((rt.focus.setTraps traps').owner != rt.focus.owner) <;> simp
-    have htraps : traps' = rt.focus.traps := by
-      simpa [bne_eq_false_iff_eq] using hnot.1
-    have hown : (rt.focus.setTraps traps').owner = rt.focus.owner := by
-      simpa [bne_eq_false_iff_eq] using hnot.2
-    have heq : rt.focus.setTraps traps' = rt.focus := by
-      cases hf : rt.focus
-      dsimp [FocusState.setTraps] at hown ⊢
-      rw [hf] at htraps hown
-      dsimp at htraps hown
-      rw [htraps] at hown
-      rw [htraps, hown]
-    simp only [Bool.false_eq_true, ↓reduceIte]
-    rw [← heq]
-    exact setTraps_confined rt.focus traps'
+  let keepKitModal (id : EntityId) : Bool :=
+    !isKitModalTextInputEntity id ||
+      match traps' with
+      | inner :: _ => inner.contains id
+      | [] => false
+  let raw0 := rt.focus.setTraps traps'
+  let rawFocus : FocusState := { raw0 with owner := raw0.owner.filter keepKitModal }
+  let autoModalInput : Option EntityId :=
+    if traps' != rt.focus.traps && rawFocus.owner.isNone then
+      match traps' with
+      | inner :: _ => inner.find? Runtime.isTextInputEntity
+      | [] => none
+    else none
+  let focus' := match autoModalInput with
+    | some tid => rawFocus.request tid
+    | none => rawFocus
+  let pending' := match autoModalInput with
+    | some tid => some tid
+    | none => rt.pendingFocusTarget.filter (fun id => focus'.admits id && keepKitModal id)
+  let vis' := if autoModalInput.isSome then false else rt.focusVisible
+  let drag' := if traps' != rt.focus.traps then none
+    else rt.activeScrollbarDrag.filter (fun d => focus'.admits d.regionId)
+  let pressed' := if traps' != rt.focus.traps then none
+    else rt.pressedEntity.filter focus'.admits
+  change FocusState.Confined
+    (if traps' != rt.focus.traps || focus'.owner != rt.focus.owner ||
+        pending' != rt.pendingFocusTarget ||
+        drag' != rt.activeScrollbarDrag || pressed' != rt.pressedEntity then
+      { rt with
+        focus := focus'
+        focusVisible := vis'
+        pendingFocusTarget := pending'
+        activeScrollbarDrag := drag'
+        pressedEntity := pressed'
+        damage := Damage.add rt.damage rt.viewportDeviceRect }
+    else rt).focus
+  have hraw0 : FocusState.Confined raw0 := setTraps_confined rt.focus traps'
+  have hraw : FocusState.Confined rawFocus := filter_owner_confined raw0 keepKitModal hraw0
+  have hfoc : FocusState.Confined focus' := by
+    dsimp only [focus']
+    cases autoModalInput with
+    | none => exact hraw
+    | some tid => exact request_confined rawFocus tid hraw
+  have htraps_eq : focus'.traps = traps' := by
+    dsimp only [focus']
+    cases autoModalInput with
+    | none => simp [rawFocus, raw0, FocusState.setTraps]
+    | some tid =>
+      rw [request_traps rawFocus tid]
+      simp [rawFocus, raw0, FocusState.setTraps]
+  by_cases hcond : (traps' != rt.focus.traps || focus'.owner != rt.focus.owner ||
+      pending' != rt.pendingFocusTarget ||
+      drag' != rt.activeScrollbarDrag || pressed' != rt.pressedEntity) = true
+  · simp [hcond, hfoc]
+  · simp only [hcond, Bool.false_eq_true, ↓reduceIte]
+    have hcondF : (traps' != rt.focus.traps || focus'.owner != rt.focus.owner) = false := by
+      have hcF := Bool.eq_false_iff.mpr hcond
+      revert hcF
+      cases (traps' != rt.focus.traps) <;> cases (focus'.owner != rt.focus.owner) <;> simp
+    have h1 : traps' = rt.focus.traps := by
+      have : (traps' != rt.focus.traps) = false := by
+        revert hcondF
+        cases (traps' != rt.focus.traps) <;> simp
+      simpa [bne_eq_false_iff_eq] using this
+    have h2 : focus'.owner = rt.focus.owner := by
+      have : (focus'.owner != rt.focus.owner) = false := by
+        revert hcondF
+        cases (traps' != rt.focus.traps) <;> cases (focus'.owner != rt.focus.owner) <;> simp
+      simpa [bne_eq_false_iff_eq] using this
+    have hfeq : rt.focus = focus' := by
+      cases hf1 : rt.focus with
+      | mk o1 t1 =>
+        cases hf2 : focus' with
+        | mk o2 t2 =>
+          rw [hf1] at h1 h2
+          rw [hf2] at h2 htraps_eq
+          dsimp at h1 h2 htraps_eq
+          rw [← h2, htraps_eq, h1]
+    rw [hfeq]
+    exact hfoc
 
 theorem isFocusPresent_iff {σ : Type} (rt : Runtime.RuntimeState σ) (id : EntityId) :
     rt.isFocusPresent id = true ↔
@@ -174,7 +261,7 @@ theorem ctrlTab_preserves_focus_and_ctrlSpace_blocks_activate {σ : Type}
     | none => rfl
     | some id =>
       by_cases hp : rt.isFocusPresent id = true
-      · by_cases hi : Runtime.isTextInputEntity id = true
+      · by_cases hi : (Runtime.isTextInputEntity id || rt.modalKitTextOwner.isSome) = true
         · simp [hp, hi]
         · simp [hp, hi]
       · have hpf : rt.isFocusPresent id = false := Bool.eq_false_iff.mpr hp
@@ -182,12 +269,16 @@ theorem ctrlTab_preserves_focus_and_ctrlSpace_blocks_activate {σ : Type}
   · unfold Runtime.RuntimeState.stepEvent Runtime.RuntimeState.stepEvent.stepEventNormal
     dsimp only
     simp only [maskKeyMods, hkey, hpre]
-    cases rt.focus.owner with
-    | none => rfl
+    cases hown : rt.focus.owner with
+    | none =>
+      simp [Runtime.RuntimeState.effectiveTextOwner, hown]
     | some id =>
-      by_cases hp : rt.isFocusPresent id = true <;>
-        by_cases hi : Runtime.isTextInputEntity id = true <;>
-        simp [hp, hi]
+      by_cases hp : rt.isFocusPresent id = true
+      · by_cases hi : (Runtime.isTextInputEntity id || rt.modalKitTextOwner.isSome) = true
+        · simp [hp, hi, Runtime.RuntimeState.effectiveTextOwner, hown]
+        · simp [hp, hi, Runtime.RuntimeState.effectiveTextOwner, hown]
+      · have hpf : rt.isFocusPresent id = false := Bool.eq_false_iff.mpr hp
+        simp [hpf, Runtime.RuntimeState.effectiveTextOwner, hown]
 
 /-- Actual `stepEvent` reducer dispatch blocks `Enter` (`0xff0d`) activation when `focusableOrder = []`
     and `pendingFocusTarget = none`, as well as background scrollbar capture and `applyEventBatch`

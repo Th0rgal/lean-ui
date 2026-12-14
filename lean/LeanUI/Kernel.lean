@@ -468,7 +468,11 @@ def kineticBrakeThresholdMilliPxPerMs : Nat := 200
   (0x0610 ≤ n && n ≤ 0x061A) || (0x064B ≤ n && n ≤ 0x065F) || n == 0x0670 ||
   (0x06D6 ≤ n && n ≤ 0x06DC) || (0x06DF ≤ n && n ≤ 0x06E4) || n == 0x06E7 || n == 0x06E8 ||
   (0x06EA ≤ n && n ≤ 0x06ED) || n == 0x0711 || (0x0730 ≤ n && n ≤ 0x074A) ||
-  (0x0900 ≤ n && n ≤ 0x0903) || (0x093A ≤ n && n ≤ 0x093C) || (0x093E ≤ n && n ≤ 0x094F) ||
+  (0x07A6 ≤ n && n ≤ 0x07B0) || (0x07EB ≤ n && n ≤ 0x07F3) || n == 0x07FD ||
+  (0x0816 ≤ n && n ≤ 0x0819) || (0x081B ≤ n && n ≤ 0x0823) || (0x0825 ≤ n && n ≤ 0x0827) ||
+  (0x0829 ≤ n && n ≤ 0x082D) || (0x0859 ≤ n && n ≤ 0x085B) || (0x0897 ≤ n && n ≤ 0x089F) ||
+  (0x08CA ≤ n && n ≤ 0x08E1) || (0x08E3 ≤ n && n ≤ 0x0903) ||
+  (0x093A ≤ n && n ≤ 0x093C) || (0x093E ≤ n && n ≤ 0x094F) ||
   (0x0951 ≤ n && n ≤ 0x0957) || (0x0962 ≤ n && n ≤ 0x0963) ||
   (0x0981 ≤ n && n ≤ 0x0983) || n == 0x09BC || (0x09BE ≤ n && n ≤ 0x09C4) ||
   (0x09C7 ≤ n && n ≤ 0x09C8) || (0x09CB ≤ n && n ≤ 0x09CE) || n == 0x09D7 || (0x09E2 ≤ n && n ≤ 0x09E3) ||
@@ -595,6 +599,7 @@ def isGraphemeBoundaryAt (chars : Array Char) (idx : Nat) : Bool :=
     let prev := chars[idx - 1]!
     let curr := chars[idx]!
     if prev == '\r' && curr == '\n' then false
+    else if prev.toNat < 0x80 && curr.toNat < 0x80 then true
     else if isGraphemeControl prev || isGraphemeControl curr then true
     else if isHangulPairJoined prev curr then false
     else if isGraphemeExtend curr || isZWJ curr then false
