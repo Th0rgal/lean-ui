@@ -292,16 +292,21 @@ int main(int argc, char **argv) {
     lean_ui_wvh_send(h, ORB_WV_RESIZE, frac, sizeof frac, NULL, 0);
     for (double end = now_s() + 0.3; now_s() < end;) lean_ui_wvh_pump(h, 20, on_msg, NULL), take_any(h);
     r = lean_ui_wvh_eval(h,
+        /* The previous drag selected this same text. Start outside drag-and-drop state
+         * and require a new selection, not the one left over from scale 2. */
+        "window.getSelection().removeAllRanges();"
+        "addEventListener('mouseup', () => post('frac-up'), {once:true});"
         "window.__md2=''; addEventListener('mousedown', e => window.__md2 = Math.round(e.clientX)+','+Math.round(e.clientY), {once:true});"
         "window.devicePixelRatio + ',' + window.innerWidth + 'x' + window.innerHeight", 5000, &ok, on_msg, NULL);
     printf("     scale 1.6 metrics: buf=%ux%u dpr/inner=%s\n", fw, fh, r ? r : "(null)");
     free(r);
     /* Device (20, 77) at scale 1.6 -> logical (12.5, 48.1), inside #t (left=10, top=40). */
+    inbox[0] = '\0';
     input(h, ORB_WV_IN_MOVE, 20, 77, 0);
     input(h, ORB_WV_IN_BUTTON, 20, 77, 0x110 | 0x10000);
     input(h, ORB_WV_IN_MOVE, 160, 77, 0);
     input(h, ORB_WV_IN_BUTTON, 160, 77, 0x110);
-    for (double end = now_s() + 0.25; now_s() < end;) lean_ui_wvh_pump(h, 20, on_msg, NULL), take_any(h);
+    check(wait_msg(h, "frac-up\n", 5), "scale 1.6 drag reaches mouseup before right-click");
     r = lean_ui_wvh_eval(h, "window.__md2 + '|' + window.getSelection().toString()", 2000, &ok, on_msg, NULL);
     printf("     scale 1.6 click+select: %s\n", r ? r : "(null)");
     check(r && strstr(r, "12,48|") != NULL && strstr(r, "HELLO") != NULL,
@@ -331,8 +336,11 @@ int main(int argc, char **argv) {
         "display:inline-flex;align-items:center;color:#86aee4\">Goal</span></div>').join(''); 'ok'",
         5000, &ok, on_msg, NULL);
     free(r);
-    for (double end = now_s() + 0.35; now_s() < end;) lean_ui_wvh_pump(h, 20, on_msg, NULL), take_any(h);
-    check(fw == 322 && fh == 380, "scale 1.6 odd buffer size 322x380 matches 1:1 without truncation");
+    /* Resize can deliver the new dimensions before the chips are painted. Sync on
+     * the fixture's background, independently of the borders under test. */
+    const uint8_t chip_bg[3] = {33, 33, 33};
+    check(wait_frame(h, 322, 380, 0, 0, chip_bg, 10),
+          "scale 1.6 odd buffer size 322x380 matches 1:1 without truncation");
     if (rgba && !opaque_frames && fw == 322 && fh == 380) {
         int chips = 0, border_ok = 0, in_seg = 0, top_b = 0, prev_b = 0, prev2_b = 0;
         for (uint32_t y = 0; y < fh; y++) {
