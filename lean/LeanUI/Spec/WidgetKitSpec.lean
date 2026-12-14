@@ -84,27 +84,43 @@ theorem quiet_focus_border :
 
 /-! ## Composer (`LeanUI.Widgets.ComposerBuffer`) -/
 
-/-- Observable effect of a non-empty commit through the real (private) splice. -/
+/-- The selected range is determined by the two clamped endpoints, independently
+of drag direction. With no anchor this reduces to insertion at the caret. -/
 theorem insertText_nonempty (buf : ComposerBuffer) (s : String) (hs : s ≠ "") :
     let c := ComposerBuffer.clampCursor buf.text buf.cursorOffset
+    let a := ComposerBuffer.clampCursor buf.text (buf.selectionAnchor.getD buf.cursorOffset)
     buf.insertText s =
       { buf.pushUndoSnapshot with
-        text := String.ofList (buf.text.toList.take c ++ s.toList ++ buf.text.toList.drop c)
+        selectionAnchor := none
+        text := String.ofList (buf.text.toList.take (min a c) ++ s.toList ++ buf.text.toList.drop (max a c))
         wheelTop := none, preferredX := none
-        cursorOffset := c + s.length, imePreeditOffset := c + s.length
+        cursorOffset := min a c + s.length, imePreeditOffset := min a c + s.length
         imePreeditLen := 0, imePreeditText := "" } := by
-  intro c
+  intro c a
   have he : s.isEmpty = false := by simpa [String.isEmpty_iff] using hs
+  let r := buf.selectionRange?.getD (c, c)
   change (if s.isEmpty then buf else
-    (if s.isEmpty && (c - 0 == min buf.text.length (c + 0)) then buf else
+    (if s.isEmpty && (r.1 - 0 == min buf.text.length (r.2 + 0)) then buf else
       { buf.pushUndoSnapshot with
-        text := String.ofList (buf.text.toList.take (c - 0) ++ s.toList ++
-          buf.text.toList.drop (min buf.text.length (c + 0)))
+        selectionAnchor := none
+        text := String.ofList (buf.text.toList.take (r.1 - 0) ++ s.toList ++
+          buf.text.toList.drop (min buf.text.length (r.2 + 0)))
         wheelTop := none, preferredX := none
-        cursorOffset := c - 0 + s.length, imePreeditOffset := c - 0 + s.length
+        cursorOffset := r.1 - 0 + s.length, imePreeditOffset := r.1 - 0 + s.length
         imePreeditLen := 0, imePreeditText := "" })) = _
-  have hc : min buf.text.length c = c := by simp only [c, ComposerBuffer.clampCursor]; omega
-  simp [he, hc]
+  have hr : r = (min a c, max a c) := by
+    unfold r a c ComposerBuffer.selectionRange?
+    cases buf.selectionAnchor with
+    | none => simp
+    | some anchor =>
+      simp only [Option.getD_some]
+      split
+      · next h => simp [beq_iff_eq.mp h]
+      · rfl
+  have hb : min buf.text.length (max a c) = max a c := by
+    simp only [a, c, ComposerBuffer.clampCursor]
+    omega
+  simp [he, hr, hb]
 
 theorem setPreedit_empty_obs (b : ComposerBuffer) :
     (b.setPreedit "").cursorOffset = b.cursorOffset ∧ (b.setPreedit "").text = b.text ∧

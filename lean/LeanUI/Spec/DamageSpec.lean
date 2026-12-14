@@ -1,6 +1,15 @@
 import LeanUI.Kernel
 /-!
 # DamageSpec — dirty-rect union soundness and zero-redraw quiescence
+
+## Hover damage — Human Spec Card
+- Target: `Th0rgal/lean-ui`, base `921ead6`; covers `Kernel.lean` and `Runtime.lean`.
+- Proved: `hover_damage_quiescent` preserves pending damage for the same owner;
+  `hover_damage_covers_changed` covers any point in either changed owner's device rect.
+- Positive trace: moving from the tile at `(0,0)` to the tile at `(4,0)` repaints both.
+- Mutant-refuted: `hover_damage_refutes_mutants` rejects redrawing on repeated hover
+  and repainting only the new tile on transition.
+- Outside scope: app-supplied damage, hit-test inputs, and compositor presentation.
 -/
 namespace LeanUI.Spec
 
@@ -45,6 +54,34 @@ theorem damage_add_mono (d : Damage) (r : Rect) (px py : Int)
     · rw [show Damage.add (some a) r = some (a.union r) by simp [Damage.add, hr]]
       exact union_contains a r px py (Or.inl h)
     · rw [show Damage.add (some a) r = some a by simp [Damage.add, hr]]; exact h
+
+/-- Motion within an unchanged hover target neither adds nor discards pending damage. -/
+theorem hover_damage_quiescent (d : Damage) (rectFor : EntityId → Rect)
+    (previous hit : Option EntityId) (same : previous = hit) :
+    d.addHoverTransition rectFor previous hit = d := by
+  simp [Damage.addHoverTransition, same]
+
+/-- On a transition (including enter and leave), every point of either owner is damaged. -/
+theorem hover_damage_covers_changed (d : Damage) (rectFor : EntityId → Rect)
+    (previous hit : Option EntityId) (px py : Int) (changed : previous ≠ hit)
+    (inside : previous.any (fun id => (rectFor id).contains px py) = true ∨
+      hit.any (fun id => (rectFor id).contains px py) = true) :
+    (d.addHoverTransition rectFor previous hit).covers px py = true := by
+  rw [Damage.addHoverTransition, ite_eq_right changed]
+  cases previous <;> cases hit <;> simp [Option.any] at inside ⊢
+  · exact damage_add_sound _ _ _ _ inside
+  · exact damage_add_sound _ _ _ _ inside
+  · exact inside.elim (fun old => damage_add_mono _ _ _ _ (damage_add_sound _ _ _ _ old))
+      (damage_add_sound _ _ _ _)
+
+theorem hover_damage_refutes_mutants :
+    let rectFor := fun (id : EntityId) => (⟨(id : Int) * 4, 0, 2, 2⟩ : Rect)
+    let clean : Damage := none
+    needsRedraw (clean.addHoverTransition rectFor (some 0) (some 0)) = false ∧
+      needsRedraw (clean.add (rectFor 0)) = true ∧
+      (clean.addHoverTransition rectFor (some 0) (some 1)).covers 0 0 = true ∧
+      (clean.add (rectFor 1)).covers 0 0 = false := by
+  decide
 
 /-- Empty rects are a no-op (explicit frame). -/
 theorem damage_add_empty (d : Damage) (r : Rect) (h : r.isEmpty = true) : d.add r = d := by

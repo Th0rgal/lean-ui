@@ -1,0 +1,1 @@
+{"wave":"wave1-wave2","base_commit":"921ead66e6585a2b51ea11f0aeac31ca8cc47acb","wpe_assertions":70,"spec_files":16,"spec_count":300,"wisiwis_pass":"10/10","min_ssim":0.999982,"bench":{"runs":20,"work_units":400,"error_count":0,"cold_ms":2.54,"rss_mib":22.38,"p50_ms":1.08,"p99_ms":1.24}}

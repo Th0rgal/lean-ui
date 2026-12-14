@@ -111,6 +111,7 @@ def shapeKitTextRun (ac : Text.GlyphAtlasCache) (face : Text.FontHandle) (scale1
       }
       penDev64 := penDev64 + sg.xAdvance64
     let run : InlineRun := {
+      scalarLen := some text.length
       glyphs := glyphs.toList
       style := style
       allowBreakAfter := true
@@ -118,7 +119,18 @@ def shapeKitTextRun (ac : Text.GlyphAtlasCache) (face : Text.FontHandle) (scale1
     }
     return (curAc, [run])
   else
-    return (ac, [{ unshapedRun style text with isSynthetic := false }])
+    return (ac, [{ unshapedRun style text with scalarLen := some text.length, isSynthetic := false }])
+
+/-- Build an `O(|s|)` UTF-8 byte-offset -> Unicode scalar-index lookup table of size `s.utf8ByteSize + 1`. -/
+def buildUtf8ByteToScalar (s : String) : Array Nat := Id.run do
+  let mut arr : Array Nat := Array.mkEmpty (s.utf8ByteSize + 1)
+  let mut idx : Nat := 0
+  for ch in s.toList do
+    for _ in [0 : ch.utf8Size] do
+      arr := arr.push idx
+    idx := idx + 1
+  arr := arr.push idx
+  return arr
 
 /-- Recursively shape every synthetic `.text` run and rasterize every `[0..160]` `.vectorIcon` in `node`. -/
 partial def shapeKitWidgetTree (fonts : KitFontBank) (ac : Text.GlyphAtlasCache)
@@ -146,15 +158,29 @@ partial def shapeKitWidgetTree (fonts : KitFontBank) (ac : Text.GlyphAtlasCache)
             let feats := KitFontBank.featuresFor r.style
             let (ac', rs) ← shapeKitTextRun curAc face scale120 r.style feats txt
             curAc := ac'
+            -- Convert HarfBuzz word-local UTF-8 byte clusters into Unicode scalar offsets
+            -- and shift by `r.editorStart` when part of an editable text field (Bug L5 / ClusterCaretSpec).
+            let byteToScalar := if face.facePtr != 0 then buildUtf8ByteToScalar txt else #[]
+            let baseStart := r.editorStart.getD 0
             for sr in rs do
+              let mappedGlyphs :=
+                if face.facePtr != 0 && !byteToScalar.isEmpty then
+                  sr.glyphs.map fun g =>
+                    let localScalar := byteToScalar[min g.cluster (byteToScalar.size - 1)]!
+                    { g with cluster := baseStart + localScalar }
+                else
+                  sr.glyphs.map fun g => { g with cluster := baseStart + g.cluster }
               shapedRuns := shapedRuns.push { sr with
                 editorStart := r.editorStart
+                scalarLen := some txt.length
+                glyphs := mappedGlyphs
                 allowBreakAfter := r.allowBreakAfter
                 hardBreakAfter := r.hardBreakAfter }
           else
             shapedRuns := shapedRuns.push r
-        -- Single-line ellipsis (`"…"`) clipping for fixed-width clipped labels
-        if style.clip && style.maxWidth > 0 then
+        -- Single-line ellipsis (`"…"`) clipping for non-editable fixed-width clipped labels only
+        -- (editable `caret.isSome` widgets scroll/clip without corrupting editor cluster indices).
+        if style.clip && style.maxWidth > 0 && caret.isNone then
           let total := shapedRuns.foldl (fun n r => n + r.glyphs.foldl (fun m g => m + g.xAdvance) 0) 0
           if total > style.maxWidth && !shapedRuns.isEmpty then
             let r0 := shapedRuns[0]!
