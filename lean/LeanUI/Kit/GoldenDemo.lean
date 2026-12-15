@@ -280,9 +280,168 @@ def renderAllKitGoldens (outDir : System.FilePath) : IO Unit := do
   finally
     fonts.close
 
+/-- Interactive live Wayland window state for `leanui-kit-goldens --live`. -/
+structure LiveKitState where
+  mode : ThemeMode := .dark
+  layout : ShellLayoutState := { sidebarVisible := true, sidebarWidthPx := 220 }
+  sidebarRows : Array SidebarRow := sampleSidebarRows
+  sidebarSelection : SelectionState String :=
+    (({} : SelectionState String).plainClick "item:arashiyama").shiftClick
+      (sampleSidebarRows.map (·.id)).toList "item:fushimi"
+  palette : PaletteState := {}
+  inlineRename : Option InlineRenameState := none
+
+private def liveKitFocusTraps (st : LiveKitState) : List (List EntityId) :=
+  if st.palette.isOpen then
+    let filtered := st.palette.filterItems samplePaletteItems
+    let rowIds := (List.range filtered.size).map fun i => paletteRowHitBase + i
+    [[paletteCardHitId] ++ rowIds]
+  else if st.inlineRename.isSome then
+    [[inlineRenameHitId]]
+  else
+    []
+
+private def stepLiveKitEvent (rt : Runtime.RuntimeState LiveKitState) (st : LiveKitState)
+    (ev : Event) : LiveKitState × Damage :=
+  let fullDmg : Damage := some rt.viewportDeviceRect
+  if st.palette.isOpen then
+    let filtered := st.palette.filterItems samplePaletteItems
+    match ev with
+    | .text utf8 =>
+      let next := st.palette.insertText utf8
+      if next == st.palette then (st, none) else ({ st with palette := next }, fullDmg)
+    | .preedit utf8 _ _ =>
+      let next := st.palette.setPreedit utf8
+      if next == st.palette then (st, none) else ({ st with palette := next }, fullDmg)
+    | .imeBatch _ _ commit preedit _ _ =>
+      let next := (st.palette.insertText commit).setPreedit preedit
+      if next == st.palette then (st, none) else ({ st with palette := next }, fullDmg)
+    | .scroll _ _ _ dy =>
+      let next := st.palette.onScroll filtered.size dy
+      if next == st.palette then (st, none) else ({ st with palette := next }, fullDmg)
+    | .key sym mods kst =>
+      if kst == .pressed || kst == .repeated then
+        let (pal', _, consumed) := st.palette.onKey filtered sym mods (kst == .repeated)
+        if consumed && pal' != st.palette then ({ st with palette := pal' }, fullDmg) else (st, none)
+      else (st, none)
+    | _ => (st, none)
+  else if let some ir := st.inlineRename then
+    match ev with
+    | .text utf8 =>
+      let next := ir.insertText utf8
+      if next == ir then (st, none) else ({ st with inlineRename := some next }, fullDmg)
+    | .preedit utf8 _ _ =>
+      let next := ir.setPreedit utf8
+      if next == ir then (st, none) else ({ st with inlineRename := some next }, fullDmg)
+    | .imeBatch _ _ commit preedit _ _ =>
+      let next := (ir.insertText commit).setPreedit preedit
+      if next == ir then (st, none) else ({ st with inlineRename := some next }, fullDmg)
+    | .key sym mods kst =>
+      if kst == .pressed || kst == .repeated then
+        match ir.onKey sym mods with
+        | .editing next =>
+          if next == ir then (st, none) else ({ st with inlineRename := some next }, fullDmg)
+        | .commit rowId newTitle =>
+          let rows' := st.sidebarRows.map fun r => if r.id == rowId then { r with title := newTitle } else r
+          ({ st with sidebarRows := rows', inlineRename := none }, fullDmg)
+        | .cancel =>
+          ({ st with inlineRename := none }, fullDmg)
+      else (st, none)
+    | _ => (st, none)
+  else
+    match ev with
+    | .key sym mods kst =>
+      if kst == .pressed || kst == .repeated then
+        let (pal', _, consumed) := st.palette.onKey samplePaletteItems sym mods (kst == .repeated)
+        if consumed then ({ st with palette := pal' }, fullDmg)
+        else if sym == 0xffbf && kst == .pressed then
+          ({ st with inlineRename := some (InlineRenameState.start "item:arashiyama" "Arashiyama Dawn") }, fullDmg)
+        else (st, none)
+      else (st, none)
+    | .activate id =>
+      if id == topbarSearchHitId then ({ st with palette := st.palette.openFresh }, fullDmg)
+      else (st, none)
+    | _ => (st, none)
+
+/-- Open a live Wayland `xdg_toplevel` window (`app_id = "org.leanui.kitdemo"`) exercising
+`AppShell`, `CommandPalette` (`Ctrl+K`), `InlineRenameState` (`F2`), and `VirtualMasonryGrid`. -/
+def runLiveKitWindow (isDark : Bool := true) (width : Nat := 1280) (height : Nat := 800) : IO UInt32 := do
+  let fonts ← KitFontBank.openDefault
+  let bank := buildPhotoBank
+  let imgStore := bank.toImageStore
+  let gridOrder := (sampleMediaTiles.map (·.id)).toList
+  let gridSel := ((({} : SelectionState String).plainClick "ph:1").shiftClick gridOrder "ph:2").toggleClick "ph:5"
+  let masonryCfg : MasonryConfig := { targetColWidthPx := 225, gapPx := 12, padPx := 16, cornerRadiusPx := 6 }
+  let topbarCfg : SidebarTopbarConfig := {
+    showToggle := true, showBackForward := true, canBack := true, canForward := false,
+    showSearch := true, showNew := true, newIcon := "plus"
+  }
+  let initSt : LiveKitState := { mode := if isDark then .dark else .light }
+  let cfg : Runtime.RuntimeConfig := {
+    title := "LeanUI Kit Demo"
+    width := width
+    height := height
+    darkTheme := isDark
+    headless := false
+  }
+  let rt0 ← Runtime.openWindowRuntime cfg "org.leanui.kitdemo" initSt
+  try
+    let viewFn (rt : Runtime.RuntimeState LiveKitState) : IO (Runtime.FrameView × List Runtime.ScrollRegion) := do
+      let st := rt.app
+      let sc := max 1 rt.wayland.scale120
+      let (devW, devH) := rt.wayland.deviceBufferSize
+      let logW := max 1 ((devW * 120) / sc)
+      let logH := max 1 ((devH * 120) / sc)
+      let sbW := st.layout.effectiveSidebarWidthPx
+      let stageW := max 1 (logW - min logW sbW)
+      let opTheme := resolveTheme .operational st.mode (frosted := true)
+      let (computedTiles, _, _) := layoutMasonry masonryCfg stageW sampleMediaTiles
+      let masonryPrims := emitMasonryGridPrims sc opTheme masonryCfg
+        (sbW : Int) 35 stageW (logH - min logH 35) 0 sampleMediaTiles computedTiles gridSel (some "ph:3") bank.thumbs
+      let filtered := st.palette.filterItems samplePaletteItems
+      let spec : AppShellFrameSpec := {
+        theme := opTheme
+        layout := st.layout
+        topbar := topbarCfg
+        sidebarRows := st.sidebarRows
+        sidebarSelection := st.sidebarSelection
+        inlineRename := st.inlineRename
+        hoveredHitId := rt.hoveredEntity
+        stageWidget := some (buildOperationalStage opTheme stageW logH)
+        stageCustomPrims := masonryPrims
+        palette := st.palette
+        paletteItems := filtered
+        focus := rt.focus
+      }
+      let fv ← composeAppShellScene (toTreeShaper fonts) rt.atlas devW devH sc spec
+      return (fv, [])
+    let focusChg (prev next : LiveKitState) (_ : Event) : Option Nat :=
+      if !prev.palette.isOpen && next.palette.isOpen then some paletteCardHitId
+      else if prev.inlineRename.isNone && next.inlineRename.isSome then some inlineRenameHitId
+      else none
+    let clearPre (st : LiveKitState) : LiveKitState × Bool :=
+      if !st.palette.preedit.isEmpty then ({ st with palette := { st.palette with preedit := "" } }, true)
+      else match st.inlineRename with
+        | some ir =>
+          if !ir.preedit.isEmpty then ({ st with inlineRename := some { ir with preedit := "" } }, true)
+          else (st, false)
+        | none => (st, false)
+    let rtEnd ← Runtime.runWindow rt0 stepLiveKitEvent viewFn
+      (focusChange := focusChg)
+      (focusTraps := liveKitFocusTraps)
+      (clearPreedit := clearPre)
+      (images := fun _ => imgStore)
+    Runtime.shutdownRuntime rtEnd
+    return 0
+  finally
+    fonts.close
+
 end LeanUI.Kit.GoldenDemo
 
 def main (args : List String) : IO UInt32 := do
+  if args.contains "--live" then
+    let isDark := !(args.contains "--light")
+    return (← LeanUI.Kit.GoldenDemo.runLiveKitWindow isDark)
   let outDir : System.FilePath :=
     match args with
     | "--headless-golden" :: dir :: _ => dir

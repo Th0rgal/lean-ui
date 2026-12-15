@@ -166,6 +166,59 @@ def onKey (st : PaletteState) (filtered : Array PaletteItem) (sym mods : UInt32)
 
 end PaletteState
 
+/-- Proportional `SubPx` (`1/64` px) advance estimate per base scalar for `IBM Plex Sans 14px`
+query tail-windowing inside `CommandPalette` (`W8-3`). -/
+@[inline] def estimatePaletteCharSub (c : Char) : SubPx :=
+  if c == 'i' || c == 'l' || c == 'I' || c == '1' || c == '!' || c == '.' ||
+      c == ',' || c == ':' || c == ';' || c == '|' || c == '\'' || c == '`' || c == ' ' then
+    256
+  else if c == 'j' || c == 'f' || c == 't' || c == 'r' || c == '(' || c == ')' ||
+      c == '[' || c == ']' || c == '{' || c == '}' || c == '-' then
+    352
+  else if c == 'W' || c == 'M' then
+    864
+  else if c == 'w' || c == 'm' || c == '@' || c == '%' then
+    736
+  else if c.toNat ≥ 0x1100 then
+    1152
+  else
+    512
+
+/-- Step backward across UAX #29 grapheme clusters from the end of `chars` while `used + adv ≤ budgetSub`
+(admitting at least one cluster when `cur > 0` and `budgetSub > 0`). -/
+def paletteTailBackAux (chars : Array Char) (cur used budgetSub : SubPx) (admitted : Bool) :
+    Nat → Nat
+  | 0 => cur
+  | fuel + 1 =>
+    if cur == 0 then 0
+    else
+      let prev := prevGraphemePos chars cur
+      if prev ≥ cur then cur
+      else
+        let adv := estimatePaletteCharSub chars[prev]!
+        if used + adv ≤ budgetSub || (!admitted && budgetSub > 0) then
+          paletteTailBackAux chars prev (used + adv) budgetSub true fuel
+        else
+          cur
+
+/-- Compute the UAX #29 grapheme-aligned tail start scalar `(tailStart, hasLeadingEllipsis)` so the
+trailing query + CJK-safe preedit + `2px` caret (`+4px` slack) remain strictly inside `queryWSub` (`W8-3`). -/
+def paletteVisibleTailStart (chars : Array Char) (queryWSub : SubPx) (preeditLen : Nat := 0) :
+    Nat × Bool :=
+  let n := chars.size
+  if n == 0 then (0, false)
+  else
+    let caretAndPre : SubPx := pxToSub 6 + preeditLen * pxToSub 16
+    let rawBudget : SubPx := if queryWSub > caretAndPre then queryWSub - caretAndPre else pxToSub 12
+    let fullBudget : SubPx := max (pxToSub 12) ((rawBudget * 15) / 16)
+    let s0 := paletteTailBackAux chars n 0 fullBudget false n
+    if s0 == 0 then (0, false)
+    else
+      let ellW : SubPx := pxToSub 12
+      let scrolledBudget : SubPx := if fullBudget > ellW then fullBudget - ellW else fullBudget / 2
+      let s1 := paletteTailBackAux chars n 0 scrolledBudget false n
+      (s1, s1 > 0)
+
 /-- Build the `560px` Command Palette full-viewport scrim + modal card `WidgetNode`. -/
 def buildCommandPaletteWidget (theme : LeanUI.Theme) (vpWidthPx vpHeightPx : Nat)
     (st : PaletteState) (filtered : Array PaletteItem) : WidgetNode :=
@@ -195,18 +248,29 @@ def buildCommandPaletteWidget (theme : LeanUI.Theme) (vpWidthPx vpHeightPx : Nat
       (BoxStyle.row 0 |>.withFixedSize (pxToSub 2) (pxToSub 16))
       pal.accent (CornerRadii.uniform (pxToSub 1)) BorderStyle.none []
   let preeditStyle : TextStyle := { queryStyle with color := pal.accent, underline := true }
+  let ellStyle : TextStyle := { queryStyle with color := pal.textMuted }
   let queryContent : List WidgetNode :=
     if st.query.isEmpty && st.preedit.isEmpty then
       [caret, measuredLabel (pxToSub 20) [unshapedRun queryStyle st.placeholder]]
     else if st.selectedAll && st.preedit.isEmpty then
+      let pillInnerW := if queryW > pxToSub 8 then queryW - pxToSub 8 else queryW
       [WidgetNode.rrect
         (BoxStyle.row 0 |>.withAlign .center |>.withPadding (Edges.xy (pxToSub 3) 0))
         pal.accentMuted (CornerRadii.uniform (pxToSub 3)) BorderStyle.none
-        [measuredLabel (pxToSub 20) [unshapedRun queryStyle st.query]]]
+        [WidgetNode.text
+          { (BoxStyle.row 0 |>.withFixedSize pillInnerW (pxToSub 20)) with clip := true }
+          (pxToSub 20) [unshapedRun queryStyle st.query]]]
     else
-      let baseRuns := if st.query.isEmpty || st.selectedAll then [] else [unshapedRun queryStyle st.query]
+      let qList := st.query.toList
+      let qChars := qList.toArray
+      let (tailStart, hasEll) :=
+        if st.selectedAll || qChars.isEmpty then (0, false)
+        else paletteVisibleTailStart qChars queryW st.preedit.length
+      let visibleQuery := String.ofList (qList.drop tailStart)
+      let ellRuns := if hasEll then [unshapedRun ellStyle "…"] else []
+      let baseRuns := if visibleQuery.isEmpty || st.selectedAll then [] else [unshapedRun queryStyle visibleQuery]
       let preRuns := if st.preedit.isEmpty then [] else [unshapedRun preeditStyle st.preedit]
-      [measuredLabel (pxToSub 20) (baseRuns ++ preRuns), caret]
+      [measuredLabel (pxToSub 20) (ellRuns ++ baseRuns ++ preRuns), caret]
 
   let queryBox : WidgetNode :=
     WidgetNode.box

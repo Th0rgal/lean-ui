@@ -244,46 +244,58 @@ private theorem utf8SpliceScalars_at_cursor (t : String) (c : Nat) (s : String) 
       simpa using extract_go1_at (t.toList.take c) (a :: as) 0
   rw [hleft, hright]
 
-/-- Observable effect of a non-empty commit through the real (private) splice. -/
-theorem insertText_nonempty (buf : ComposerBuffer) (s : String) (hs : s ≠ "") :
+/-- Observable effect of an `insertText` commit through the real (private) normalized splice:
+when `normalizeComposerInput s = ""`, `insertText` is a clean no-op (`buf`), and when non-empty
+it splices `norm` at the clamped caret and pushes an undo snapshot (`W8-4a`). -/
+theorem insertText_nonempty (buf : ComposerBuffer) (s : String)
+    (hnorm : ComposerBuffer.normalizeComposerInput s ≠ "") :
     let c := ComposerBuffer.clampCursor buf.text buf.cursorOffset
+    let norm := ComposerBuffer.normalizeComposerInput s
     buf.insertText s =
       { buf.pushUndoSnapshot with
-        text := String.ofList (buf.text.toList.take c ++ s.toList ++ buf.text.toList.drop c)
+        text := String.ofList (buf.text.toList.take c ++ norm.toList ++ buf.text.toList.drop c)
         wheelTop := none, preferredX := none
-        cursorOffset := c + s.length, imePreeditOffset := c + s.length
+        cursorOffset := c + norm.length, imePreeditOffset := c + norm.length
         imePreeditLen := 0, imePreeditText := "" } := by
-  intro c
+  intro c norm
+  have hs : s ≠ "" := by
+    intro h0
+    subst h0
+    exact hnorm rfl
   have he : s.isEmpty = false := by simpa [String.isEmpty_iff] using hs
+  have hneNorm : norm.isEmpty = false := by simpa [norm, String.isEmpty_iff] using hnorm
   have hcle : c ≤ buf.text.length := by simp only [c, ComposerBuffer.clampCursor]; omega
   have hc : min buf.text.length c = c := Nat.min_eq_right hcle
   change (if s.isEmpty then buf else
-    (if s.isEmpty && (c - 0 == min buf.text.length (c + 0)) then buf else
+    (if norm.isEmpty && (c - 0 == min buf.text.length (c + 0)) then buf else
       { buf.pushUndoSnapshot with
-        text := ComposerBuffer.utf8SpliceScalars buf.text (c - 0) (min buf.text.length (c + 0)) s
+        text := ComposerBuffer.utf8SpliceScalars buf.text (c - 0) (min buf.text.length (c + 0)) norm
         wheelTop := none, preferredX := none
-        cursorOffset := c - 0 + s.length, imePreeditOffset := c - 0 + s.length
+        cursorOffset := c - 0 + norm.length, imePreeditOffset := c - 0 + norm.length
         imePreeditLen := 0, imePreeditText := "" })) = _
-  simp only [he, Nat.sub_zero, Nat.add_zero, hc, Bool.false_and, Bool.false_eq_true, ↓reduceIte]
-  rw [utf8SpliceScalars_at_cursor buf.text c s hcle]
+  simp only [he, hneNorm, Nat.sub_zero, Nat.add_zero, hc, Bool.false_and, Bool.false_eq_true, ↓reduceIte]
+  rw [utf8SpliceScalars_at_cursor buf.text c norm hcle]
 
 theorem setPreedit_empty_obs (b : ComposerBuffer) :
     (b.setPreedit "").cursorOffset = b.cursorOffset ∧ (b.setPreedit "").text = b.text ∧
       (b.setPreedit "").undoStack = b.undoStack ∧ (b.setPreedit "").imePreeditText = "" ∨
     (b.setPreedit "").cursorOffset = b.cursorOffset ∧ (b.setPreedit "").text = b.text ∧
       (b.setPreedit "").undoStack = b.undoStack ∧ b.setPreedit "" = b := by
+  have he : ComposerBuffer.normalizeComposerInput "" = "" := rfl
   unfold ComposerBuffer.setPreedit
   dsimp only
+  rw [he]
   split
   · exact Or.inr ⟨rfl, rfl, rfl, rfl⟩
   · split
     · exact Or.inr ⟨rfl, rfl, rfl, rfl⟩
     · exact Or.inl ⟨rfl, rfl, rfl, rfl⟩
 
-theorem ime_cursor_in_range (buf : ComposerBuffer) (commit : String) (hc : commit ≠ "") :
+theorem ime_cursor_in_range (buf : ComposerBuffer) (commit : String) :
     let next := buf.applyImeBatch 0 0 commit ""
+    buf.cursorOffset ≤ buf.text.length →
     next.cursorOffset ≤ next.text.length := by
-  intro next
+  intro next hcur
   have hnext : next = (buf.insertText commit).setPreedit "" := by
     simp [next, ComposerBuffer.applyImeBatch]
   have hobs : next.cursorOffset = (buf.insertText commit).cursorOffset ∧
@@ -292,26 +304,46 @@ theorem ime_cursor_in_range (buf : ComposerBuffer) (commit : String) (hc : commi
     rcases setPreedit_empty_obs (buf.insertText commit) with h | h
     · exact ⟨h.1, h.2.1⟩
     · exact ⟨h.1, h.2.1⟩
-  rw [hobs.1, hobs.2, insertText_nonempty buf commit hc]
-  simp only [String.length_ofList, List.length_append, List.length_take, List.length_drop,
-    String.length_toList, ComposerBuffer.clampCursor]
-  omega
+  rw [hobs.1, hobs.2]
+  by_cases hn : ComposerBuffer.normalizeComposerInput commit = ""
+  · have hnoop : buf.insertText commit = buf := by
+      let c := ComposerBuffer.clampCursor buf.text buf.cursorOffset
+      let norm := ComposerBuffer.normalizeComposerInput commit
+      have hcle : c ≤ buf.text.length := by simp only [c, ComposerBuffer.clampCursor]; omega
+      have hc : min buf.text.length c = c := Nat.min_eq_right hcle
+      have hneNorm : norm.isEmpty = true := by simp [norm, hn]
+      change (if commit.isEmpty then buf else
+        (if norm.isEmpty && (c - 0 == min buf.text.length (c + 0)) then buf else _)) = buf
+      by_cases he : commit.isEmpty = true
+      · simp [he]
+      · simp [he, hneNorm, hc]
+    rw [hnoop]
+    exact hcur
+  · rw [insertText_nonempty buf commit hn]
+    simp only [String.length_ofList, List.length_append, List.length_take, List.length_drop,
+      String.length_toList, ComposerBuffer.clampCursor]
+    omega
 
-theorem ime_preedit_recorded (buf : ComposerBuffer) (preedit : String) (hne : preedit ≠ "") :
-    (buf.applyImeBatch 0 0 "" preedit).imePreeditText = preedit := by
+theorem ime_preedit_recorded (buf : ComposerBuffer) (preedit : String)
+    (hne : ComposerBuffer.normalizeComposerInput preedit ≠ "") :
+    (buf.applyImeBatch 0 0 "" preedit).imePreeditText =
+      ComposerBuffer.normalizeComposerInput preedit := by
   have hi : buf.insertText "" = buf := by simp [ComposerBuffer.insertText]
-  have hne' : preedit.isEmpty = false := by simpa [String.isEmpty_iff] using hne
+  let norm := ComposerBuffer.normalizeComposerInput preedit
+  have hne' : norm.isEmpty = false := by simpa [norm, String.isEmpty_iff] using hne
   have hb : buf.applyImeBatch 0 0 "" preedit = buf.setPreedit preedit := by
     simp [ComposerBuffer.applyImeBatch, hi]
   rw [hb]
   unfold ComposerBuffer.setPreedit
   dsimp only
+  change (if norm.isEmpty && buf.imePreeditText.isEmpty then buf else _).imePreeditText = norm
   rw [ite_eq_right_iff.mpr (fun h => absurd h (by simp [hne']))]
   split
   · next h => simp only [Bool.and_eq_true, beq_iff_eq] at h; exact h.1
   · rfl
 
-theorem undo_restores_insert (buf : ComposerBuffer) (commit : String) (hc : commit ≠ "") :
+theorem undo_restores_insert (buf : ComposerBuffer) (commit : String)
+    (hc : ComposerBuffer.normalizeComposerInput commit ≠ "") :
     let edited := buf.applyImeBatch 0 0 commit ""
     edited.undo.text = buf.text ∧
       edited.undo.cursorOffset = ComposerBuffer.clampCursor buf.text buf.cursorOffset ∧

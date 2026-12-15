@@ -1005,7 +1005,26 @@ def stepWireEvent (c : WaylandClient) (ev : WlWireEvent) (nowMs : Nat := 0) : IO
       let _ ← marshalRequest ev.proxy 3 0 4 0 0 #[.uint serial]
   else if ev.tag == tagSeat && ev.opcode == 0 then
     if let some (WlWireArg.uint caps) := ev.arg? 0 then
-      if caps &&& 1 != 0 && st.window.pointer == 0 then
+      let wasComposing := st.xkbComposing || st.fallbackDeadSym.isSome
+      let plan := planSeatCapabilities caps (st.window.pointer != 0) (st.window.keyboard != 0)
+        st.enterSerial.isSome wasComposing
+      if plan.releasePointer then
+        if !st.headless then
+          if st.window.cursorDevice != 0 then
+            discard <| marshalRequest st.window.cursorDevice 0 0 1 1 0 #[]
+          if st.window.pointerHold != 0 then
+            discard <| marshalRequest st.window.pointerHold 0 0 st.window.pointerGesturesVersion 1 0 #[]
+          if st.window.seatVersion ≥ 3 then
+            discard <| marshalRequest st.window.pointer 1 0 st.window.seatVersion 1 0 #[]
+          else if st.window.fnProxyDestroy != 0 then
+            discard <| nativeCall st.window.fnProxyDestroy st.window.pointer.toUInt64
+        st := { st with
+          window := { st.window with pointer := 0, cursorDevice := 0, pointerHold := 0 }
+          enterSerial := none, pressSerial := none, appliedCursor := none
+          pendingAxisDx := 0, pendingAxisDy := 0, pendingAxisMs := none
+          pendingAxisStop := false, pendingAxisSource := none }
+        if plan.emitPointerLeave then out := out.push .pointerLeave
+      if plan.acquirePointer && !st.headless && ev.proxy != 0 then
         let p ← marshalRequest ev.proxy 0 st.ifaces.wlPointer st.window.seatVersion 0 tagPointer #[.newId]
         let cursorDevice ← if st.window.cursorManager != 0 then
           marshalRequest st.window.cursorManager 1 st.ifaces.wpCursorShapeDevice 1 0 0 #[.newId, .obj p]
@@ -1014,7 +1033,21 @@ def stepWireEvent (c : WaylandClient) (ev : WlWireEvent) (nowMs : Nat := 0) : IO
           marshalRequest st.window.pointerGestures 3 st.ifaces.zwpPointerGestureHold st.window.pointerGesturesVersion 0 tagPointerHold #[.newId, .obj p]
         else pure 0
         st := { st with window := { st.window with pointer := p, cursorDevice, pointerHold } }
-      if caps &&& 2 != 0 && st.window.keyboard == 0 then
+      if plan.releaseKeyboard then
+        if !st.headless then
+          if st.window.seatVersion ≥ 3 then
+            discard <| marshalRequest st.window.keyboard 0 0 st.window.seatVersion 1 0 #[]
+          else if st.window.fnProxyDestroy != 0 then
+            discard <| nativeCall st.window.fnProxyDestroy st.window.keyboard.toUInt64
+        if st.xkbState != 0 then
+          FFI.xkbFree st.xkbState
+        st := { st with
+          window := { st.window with keyboard := 0 }
+          xkbState := 0, pressedKeysyms := [], suppressedKeys := []
+          xkbComposing := false, fallbackDeadSym := none, repeatKey := none }
+        if plan.emitClearPreedit then out := out.push (.preedit "" 0 0)
+        if plan.emitResetModifiers then out := out.push (.modifiers 0)
+      if plan.acquireKeyboard && !st.headless && ev.proxy != 0 then
         let k ← marshalRequest ev.proxy 1 st.ifaces.wlKeyboard st.window.seatVersion 0 tagKeyboard #[.newId]
         st := { st with window := { st.window with keyboard := k } }
   else if ev.tag == tagXdgToplevel then

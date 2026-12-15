@@ -141,18 +141,56 @@ def pushUndoSnapshot (buf : ComposerBuffer) : ComposerBuffer :=
   let nextUndo := (snap :: buf.undoStack).take (max 1 buf.maxUndoDepth)
   { buf with undoStack := nextUndo, redoStack := [] }
 
-/-- Replace the range around the caret as one undoable edit (`0` `List Char` allocations via `utf8SpliceScalars`).
-    Counts are Unicode scalars. -/
+/-- Check in one zero-allocation UTF-8 `String.Pos.Raw` scan whether `s` contains any `\r`, `\t`,
+C0 control (`< 0x20` except `\n`), or `DEL` (`0x7F`) requiring clipboard/input normalization (`W8-4`). -/
+def hasUnnormalizedInputAux (s : String) (endBytes : Nat) (pos : String.Pos.Raw) : Nat → Bool
+  | 0 => false
+  | fuel + 1 =>
+    if pos.byteIdx < endBytes then
+      let c := pos.get s
+      let n := c.toNat
+      if (n < 0x20 && c != '\n') || n == 0x7F then true
+      else hasUnnormalizedInputAux s endBytes (pos.next s) fuel
+    else false
+
+/-- Structural character-list normalizer (`\r\n -> \n`, standalone `\r -> \n`, `\t -> 4 spaces`,
+and strip non-`\n` C0 / `0x7F` DEL controls) via direct `List.rec` structural recursion. -/
+def normalizeComposerChars : List Char → List Char
+  | [] => []
+  | c :: rest =>
+    let tailNorm := normalizeComposerChars rest
+    if c == '\r' then
+      match rest with
+      | [] => ['\n']
+      | d :: _ => if d == '\n' then tailNorm else '\n' :: tailNorm
+    else if c == '\t' then
+      ' ' :: ' ' :: ' ' :: ' ' :: tailNorm
+    else
+      let n := c.toNat
+      if (n < 0x20 && c != '\n') || n == 0x7F then tailNorm
+      else c :: tailNorm
+
+/-- Normalize pasted / committed / preedit `ComposerBuffer` text (`W8-4` & `W8-4a` cure):
+returns `s` unchanged with `0` heap allocation when `s` is already clean (`\n` + printable UTF-8),
+otherwise maps `\r\n -> \n`, standalone `\r -> \n`, `\t -> "    "`, and strips non-`\n` C0 / `0x7F`. -/
+def normalizeComposerInput (s : String) : String :=
+  let endBytes := s.utf8ByteSize
+  if !hasUnnormalizedInputAux s endBytes ⟨0⟩ endBytes then s
+  else String.ofList (normalizeComposerChars s.toList)
+
+/-- Replace the range around the caret as one undoable edit (`0` `List Char` allocations via `utf8SpliceScalars`),
+    normalizing `inserted` via `normalizeComposerInput` so every insertion path stays CRLF/C0-clean (`W8-4a`). -/
 private def replaceAroundCursor (buf : ComposerBuffer) (delBefore delAfter : Nat)
     (inserted : String) : ComposerBuffer :=
+  let norm := normalizeComposerInput inserted
   let cur := clampCursor buf.text buf.cursorOffset
   let start := cur - delBefore
   let stop := min buf.text.length (cur + delAfter)
-  if inserted.isEmpty && start == stop then buf
+  if norm.isEmpty && start == stop then buf
   else
-    let nextCursor := start + inserted.length
+    let nextCursor := start + norm.length
     { buf.pushUndoSnapshot with
-      text := utf8SpliceScalars buf.text start stop inserted
+      text := utf8SpliceScalars buf.text start stop norm
       wheelTop := none
       preferredX := none
       cursorOffset := nextCursor
@@ -160,7 +198,7 @@ private def replaceAroundCursor (buf : ComposerBuffer) (delBefore delAfter : Nat
       imePreeditLen := 0
       imePreeditText := "" }
 
-/-- Insert committed UTF-8 text at the caret. -/
+/-- Insert committed UTF-8 text at the caret (normalized via `normalizeComposerInput`, `W8-4a`). -/
 def insertText (buf : ComposerBuffer) (inserted : String) : ComposerBuffer :=
   if inserted.isEmpty then buf else buf.replaceAroundCursor 0 0 inserted
 
@@ -168,17 +206,19 @@ def insertText (buf : ComposerBuffer) (inserted : String) : ComposerBuffer :=
 def deleteAroundCursor (buf : ComposerBuffer) (delBefore delAfter : Nat) : ComposerBuffer :=
   buf.replaceAroundCursor delBefore delAfter ""
 
-/-- Set or clear the active IME preedit composition string at `cursorOffset`. -/
+/-- Set or clear the active IME preedit composition string at `cursorOffset`
+    (normalized via `normalizeComposerInput` so raw `\r`/C0 preedit never desyncs display lines, `W8-4a`). -/
 def setPreedit (buf : ComposerBuffer) (preedit : String) : ComposerBuffer :=
+  let norm := normalizeComposerInput preedit
   let cur := clampCursor buf.text buf.cursorOffset
-  if preedit.isEmpty && buf.imePreeditText.isEmpty then buf
-  else if buf.imePreeditText == preedit && buf.imePreeditOffset == cur then buf else
+  if norm.isEmpty && buf.imePreeditText.isEmpty then buf
+  else if buf.imePreeditText == norm && buf.imePreeditOffset == cur then buf else
   { buf with
     wheelTop := none
     preferredX := none
     imePreeditOffset := cur
-    imePreeditLen := preedit.length
-    imePreeditText := preedit }
+    imePreeditLen := norm.length
+    imePreeditText := norm }
 
 /-- Number of complete Unicode scalars covered by a Wayland UTF-8 byte count. -/
 private def coveredChars (bytes : Nat) (chars : List Char) : Nat := Id.run do
@@ -240,16 +280,18 @@ def redo (buf : ComposerBuffer) : ComposerBuffer :=
       imePreeditLen := 0
       imePreeditText := "" }
 
-/-- Insert text, replacing the active selection as one undoable edit if a selection is active. -/
+/-- Insert text, normalizing `\r\n` / `\r` / `\t` / C0-DEL controls (`normalizeComposerInput`) and
+replacing the active selection as one undoable edit if a selection is active (`W8-4`). -/
 def insertTextReplacingSelection (buf : ComposerBuffer) (inserted : String) : ComposerBuffer :=
+  let norm := normalizeComposerInput inserted
   match buf.selectionRange? with
   | none =>
-    if inserted.isEmpty then buf.clearSelection
+    if norm.isEmpty then buf.clearSelection
     else
       let cur := clampCursor buf.text buf.cursorOffset
-      let nextCur := cur + inserted.length
+      let nextCur := cur + norm.length
       { buf.pushUndoSnapshot with
-        text := utf8SpliceScalars buf.text cur cur inserted
+        text := utf8SpliceScalars buf.text cur cur norm
         selectionAnchor := none
         wheelTop := none
         preferredX := none
@@ -258,9 +300,9 @@ def insertTextReplacingSelection (buf : ComposerBuffer) (inserted : String) : Co
         imePreeditLen := 0
         imePreeditText := "" }
   | some (lo, hi) =>
-    let nextCur := lo + inserted.length
+    let nextCur := lo + norm.length
     { buf.pushUndoSnapshot with
-      text := utf8SpliceScalars buf.text lo hi inserted
+      text := utf8SpliceScalars buf.text lo hi norm
       selectionAnchor := none
       wheelTop := none
       preferredX := none
@@ -451,13 +493,15 @@ def doubleClickAt (buf : ComposerBuffer) (rows : List EditorRow) (relXSub relYSu
       imePreeditOffset := hi
       preferredX := none }
 
-/-- Select the logical line (`'\n'`-delimited) under `(relXSub, relYSub)` on triple-click. -/
-def tripleClickAt (buf : ComposerBuffer) (rows : List EditorRow) (relXSub relYSub : Int) :
-    ComposerBuffer := Id.run do
+/-- Select the logical line (`'\n'`-delimited) under `(relXSub, relYSub)` on triple-click,
+revealing the target row inside any active manual `wheelTop` (`W8-4`). -/
+def tripleClickAt (buf : ComposerBuffer) (rows : List EditorRow) (relXSub relYSub : Int)
+    (viewportHSub : Option SubPx := none) : ComposerBuffer := Id.run do
   if buf.text.isEmpty then return buf
   let chars := buf.text.toList.toArray
   let n := chars.size
-  let hit := min n (buf.displayToCommittedScalar (hitTestEditorRows rows relXSub relYSub))
+  let rawDisp := hitTestEditorRows rows relXSub relYSub
+  let hit := min n (buf.displayToCommittedScalar rawDisp)
   let mut lo := min hit n
   while lo > 0 && chars[lo - 1]! != '\n' do
     lo := lo - 1
@@ -470,6 +514,7 @@ def tripleClickAt (buf : ComposerBuffer) (rows : List EditorRow) (relXSub relYSu
     selectionAnchor := if lo == hi then none else some lo
     cursorOffset := hi
     imePreeditOffset := hi
+    wheelTop := revealRowInWheelTop buf.wheelTop buf.maxPillLines rows rawDisp viewportHSub
     preferredX := none }
 
 /-- Scan backward in UTF-8 bytes across at most `nlRem` `'\n'` line breaks, returning `(pStart, backScalars)`
@@ -546,7 +591,8 @@ def editKey? (buf : ComposerBuffer) (key mods : UInt32)
   if primaryHeld && shiftHeld && lower == 0x7a then return some buf.redo
   let cur := clampCursor buf.text buf.cursorOffset
   let len := buf.text.length
-  let withMoved (pos : Nat) (keepGoal : Option SubPx := none) : ComposerBuffer :=
+  let withMoved (pos : Nat) (keepGoal : Option SubPx := none)
+      (nextWheel : Option SubPx := none) : ComposerBuffer :=
     let nextAnc :=
       if shiftHeld then
         let a := buf.selectionAnchor.map (clampCursor buf.text) |>.getD cur
@@ -557,7 +603,7 @@ def editKey? (buf : ComposerBuffer) (key mods : UInt32)
       imePreeditOffset := pos
       selectionAnchor := nextAnc
       preferredX := keepGoal
-      wheelTop := none }
+      wheelTop := nextWheel }
   if ctrlHeld && !altHeld && !logoHeld && (key == 0xff50 || key == 0xff57) then
     return some (withMoved (if key == 0xff50 then 0 else len))
   if plainNav && (key == 0xff52 || key == 0xff54) && !rows.isEmpty then
@@ -570,21 +616,47 @@ def editKey? (buf : ComposerBuffer) (key mods : UInt32)
         (points.headD (0, 0))
     let goal := buf.preferredX.getD (closest row.stops cur).2
     let j := if key == 0xff52 then i - 1 else min (i + 1) (rows.length - 1)
-    let pos := if i == j then (if key == 0xff52 then 0 else len) else
+    let rawPos := if i == j then (if key == 0xff52 then 0 else len) else
       (closest (rows[j]!.stops.map Prod.swap) goal).2
-    let pos := min len pos
-    return some (withMoved pos (some goal))
+    let commPos := buf.displayToCommittedScalar rawPos
+    let (uArr, uBase, uLoc) := localCursorWindow buf.text commPos
+    let snappedPos := min len (uBase + snapToGraphemeStart uArr uLoc)
+    let keepGoal := if i == j then none else some goal
+    let nextWheel := revealRowInWheelTop buf.wheelTop buf.maxPillLines rows rawPos
+    return some (withMoved snappedPos keepGoal nextWheel)
   if plainNav && !shiftHeld then
     if let some (lo, hi) := buf.selectionRange? then
       if key == 0xff51 then return some (withMoved lo)
       if key == 0xff53 then return some (withMoved hi)
   let isCtrlW := ctrlHeld && !altHeld && !logoHeld && !shiftHeld && lower == 0x77
+  let isLineKillBack :=
+    (primaryHeld && !shiftHeld && lower == 0x75) ||
+    (logoHeld && !ctrlHeld && !altHeld && !shiftHeld && key == 0xff08)
+  let isLogoLineNav := logoHeld && !ctrlHeld && !altHeld && (key == 0xff51 || key == 0xff53)
   let needsWindow :=
-    isCtrlW || key == 0xff08 || key == 0xffff ||
+    isCtrlW || isLineKillBack || isLogoLineNav || key == 0xff08 || key == 0xffff ||
     (wordMod && (key == 0xff51 || key == 0xff53)) ||
     (plainNav && (key == 0xff51 || key == 0xff53 || key == 0xff50 || key == 0xff57))
   if !needsWindow then return none
   let (winArr, winBase, localCur) := localCursorWindow buf.text cur
+  -- `Ctrl/Super+U` or `Super+Backspace` deletes from caret back to logical line start (`W8-4`).
+  if isLineKillBack then
+    if buf.hasSelection then return some (buf.deleteSelectionOrAround 0 0)
+    if cur == 0 then return some buf
+    let lineStart := winBase + snapToGraphemeEnd winArr (scanLineStartLocalAux winArr localCur)
+    if cur ≤ lineStart then return some buf
+    let endCur := winBase + snapToGraphemeEnd winArr localCur
+    return some (buf.deleteSelectionOrAround (cur - lineStart) (endCur - cur))
+  -- `Super+Left` / `Super+Right` (`m2air` logical line Home/End, with `Shift` selection support).
+  if isLogoLineNav then
+    let pos :=
+      if key == 0xff51 then
+        winBase + snapToGraphemeEnd winArr (scanLineStartLocalAux winArr localCur)
+      else
+        let searchFrom := snapToGraphemeStart winArr localCur
+        let rawEnd := scanLineEndLocalAux winArr searchFrom (winArr.size - searchFrom)
+        winBase + snapToGraphemeStart winArr rawEnd
+    return some (withMoved pos)
   -- Readline / GTK `Ctrl+W` deletes previous grapheme-aligned word (or active selection).
   if isCtrlW then
     if buf.hasSelection then return some (buf.deleteSelectionOrAround 0 0)

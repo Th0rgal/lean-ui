@@ -672,4 +672,37 @@ def ligatureInnerStopsAux (chars : Array Char) (idx : Nat) : Nat → List Nat
   if hi ≤ s0 + 1 then []
   else ligatureInnerStopsAux chars (s0 + 1) (hi - (s0 + 1))
 
+/-! ## Wayland `wl_seat.capabilities` pointer & keyboard hotplug decision kernel (`W8-5`) -/
+
+/-- Pure action plan for a Wayland `wl_seat.capabilities` hotplug event (`W8-5`). -/
+structure SeatCapabilityPlan where
+  acquirePointer : Bool := false
+  releasePointer : Bool := false
+  emitPointerLeave : Bool := false
+  acquireKeyboard : Bool := false
+  releaseKeyboard : Bool := false
+  emitClearPreedit : Bool := false
+  emitResetModifiers : Bool := false
+  deriving DecidableEq, Repr, Inhabited
+
+/-- Compute the exact `wl_seat.capabilities` (`WL_SEAT_CAPABILITY_POINTER = 1`,
+`WL_SEAT_CAPABILITY_KEYBOARD = 2`) hotplug action plan from bound proxy presence
+(`hasPointer`, `hasKeyboard`), hover state (`hasPointerEnter`), and compose preedit state
+(`wasComposing`). Releasing stale proxies when capability bits drop to `0` ensures subsequent
+device reconnects (`caps` bit restored to `1`) re-acquire fresh `wl_pointer` / `wl_keyboard`
+objects instead of remaining permanently deaf on dead proxies (`W8-5`). -/
+@[inline] def planSeatCapabilities (caps : UInt32)
+    (hasPointer hasKeyboard hasPointerEnter wasComposing : Bool) : SeatCapabilityPlan :=
+  let wantPtr := (caps &&& 1) != 0
+  let wantKbd := (caps &&& 2) != 0
+  let relPtr := !wantPtr && hasPointer
+  let relKbd := !wantKbd && hasKeyboard
+  { acquirePointer := wantPtr && !hasPointer
+    releasePointer := relPtr
+    emitPointerLeave := relPtr && hasPointerEnter
+    acquireKeyboard := wantKbd && !hasKeyboard
+    releaseKeyboard := relKbd
+    emitClearPreedit := relKbd && wasComposing
+    emitResetModifiers := relKbd }
+
 end LeanUI

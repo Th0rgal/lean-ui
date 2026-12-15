@@ -132,14 +132,16 @@ def decodeRasterizedGlyph (b : ByteArray) : RasterizedGlyph :=
 instance : Hashable GlyphKey where
   hash := hashGlyphKey
 
-/-- HarfBuzz shaped-run identity: font, device size (`size64` stored in `sizeSub`), and UTF-8 text. -/
+/-- HarfBuzz shaped-run identity: font, device size (`size64` stored in `sizeSub`), UTF-8 text,
+and OpenType feature string (e.g. `"tnum,calt,liga"`, `"tnum,-liga,-calt"`, `"-liga,-calt"`). -/
 structure ShapedRunKey where
   fontId : UInt32
   sizeSub : Nat
   text : String
+  features : String := ""
   deriving DecidableEq, Repr, Inhabited
 
-/-- FNV-1a over the key bytes, finished with one SplitMix64 mix. -/
+/-- FNV-1a over the key bytes (including OpenType `features`), finished with one SplitMix64 mix. -/
 def hashShapedRunKey (k : ShapedRunKey) : UInt64 := Id.run do
   let prime : UInt64 := 0x100000001b3
   let mut h : UInt64 := 0xcbf29ce484222325
@@ -154,6 +156,10 @@ def hashShapedRunKey (k : ShapedRunKey) : UInt64 := Id.run do
   let utf8 := k.text.toUTF8
   for i in [0:utf8.size] do
     h := (h ^^^ (utf8.get! i).toUInt64) * prime
+  h := (h ^^^ 0xFF) * prime
+  let featUtf8 := k.features.toUTF8
+  for i in [0:featUtf8.size] do
+    h := (h ^^^ (featUtf8.get! i).toUInt64) * prime
   let mut z := h + 0x9e3779b97f4a7c15
   z := (z ^^^ (z >>> 30)) * 0xbf58476d1ce4e5b9
   z := (z ^^^ (z >>> 27)) * 0x94d049bb133111eb
@@ -342,13 +348,16 @@ def maxShapeCacheBytes : Nat := 128
 /-- Maximum retained atlas-resolved short-label runs per `GlyphAtlasCache`. -/
 def maxResolvedRuns : Nat := 512
 
-/-- O(1) lookup key for `GlyphAtlasCache.resolvedMap` (color/underline applied on hit). -/
+/-- O(1) lookup key for `GlyphAtlasCache.resolvedMap` (color/underline applied on hit).
+Includes both `fontId` and `face` so font close/reopen pointer reuse never collides (`W8-1a`). -/
 structure ResolvedRunKey where
+  fontId : Nat := 0
   face : USize
   scale : Nat
   sizeSub : SubPx
   text : String
-  deriving BEq, Hashable, Inhabited
+  features : String := ""
+  deriving DecidableEq, BEq, Hashable, Repr, Inhabited
 
 /-- Short label with atlas-resolved glyph positions, scoped to the owning atlas. -/
 structure ResolvedRun where
@@ -590,14 +599,20 @@ def insertShapedRun (ac : GlyphAtlasCache) (key : ShapedRunKey) (shaped : Array 
 
 /-- Shape text through `GlyphAtlasCache.shapedRuns` (`LeanUI.IndexedLru`, `cap := 1024`).
 Lookup hits promote only when `entry.1 == key`, so a hash collision cannot return another run.
-Non-empty HarfBuzz feature strings and texts longer than `maxShapeCacheBytes` bypass the LRU
-(the key has no feature field; growing replies must not evict reusable labels). -/
+OpenType `features` (including `Lilex` `"tnum,calt,liga"` and `"tnum,-liga,-calt"`) are part of
+`ShapedRunKey`; only texts longer than `maxShapeCacheBytes` bypass the LRU so growing replies
+do not evict reusable UI labels (`W8-1`). -/
 def shapeTextCached (ac : GlyphAtlasCache) (f : FontHandle) (size64 : UInt32) (text : String)
     (features : String := "") : IO (GlyphAtlasCache × Array ShapedGlyph) := do
   if text.isEmpty then return (ac, #[])
-  if features != "" || text.utf8ByteSize > maxShapeCacheBytes then
+  if text.utf8ByteSize > maxShapeCacheBytes then
     return (ac, ← shapeText f size64 text features)
-  let key : ShapedRunKey := { fontId := f.fontId.toUInt32, sizeSub := size64.toNat, text := text }
+  let key : ShapedRunKey := {
+    fontId := f.fontId.toUInt32
+    sizeSub := size64.toNat
+    text := text
+    features := features
+  }
   let h := hashShapedRunKey key
   match ac.shapedRuns.lookup id h with
   | some entry =>

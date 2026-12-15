@@ -596,6 +596,90 @@ def wave7KitComposerCacheSelfTest : IO Unit := do
     throw (IO.userError "Wave 7 W7-4 LayoutCache returned stale geometry on changed box height or text run")
   IO.println "lean-ui self-test: Wave 7 modal palette text, doubleClick, drag scroll, rename stops, menu clamp & layout cache"
 
+/-- Wave 8 (`W8-1..W8-4`) executable regression tests for OpenType feature/resolvedMap caching,
+multi-run ellipsis clipping, horizontal caret windowing, and clipboard CRLF/vertical-nav reliability. -/
+def wave8ShaperPasteNavSelfTest : IO Unit := do
+  -- W8-1: OpenType `features` participate in `ShapedRunKey` (`shapedRuns` LRU) & `ResolvedRunKey` (`resolvedMap`),
+  -- and `resolvedMap` hits re-apply `style` (`color`/`underline`) without stale style bleed.
+  let fonts ← Kit.Shaper.KitFontBank.openDefault
+  try
+    let monoStyleA : TextStyle := {
+      role := .monoCode, monospace := true, tabularNums := true, ligatures := true,
+      sizeSub := pxToSub 12, lineHeightSub := pxToSub 18, color := 0xCCCCCCFF, underline := false }
+    let monoStyleB : TextStyle := { monoStyleA with color := 0xFF3366FF, underline := true }
+    let face := fonts.faceFor monoStyleA
+    let hKeyA := Text.hashShapedRunKey
+      { fontId := face.fontId.toUInt32, sizeSub := 1152, text := "-> 42", features := "tnum,calt,liga" }
+    let hKeyB := Text.hashShapedRunKey
+      { fontId := face.fontId.toUInt32, sizeSub := 1152, text := "-> 42", features := "tnum,-liga,-calt" }
+    let (ac1, rs1) ← Kit.Shaper.shapeKitTextRun {} face 192 monoStyleA "tnum,calt,liga" "-> 42"
+    let (ac2, rs2) ← Kit.Shaper.shapeKitTextRun ac1 face 192 monoStyleB "tnum,calt,liga" "-> 42"
+    let (ac3, rs3) ← Kit.Shaper.shapeKitTextRun ac2 face 192 monoStyleA "tnum,-liga,-calt" "-> 42"
+    unless hKeyA != hKeyB &&
+        ac1.resolvedMap.size == 1 &&
+        ac2.resolvedMap.size == 1 &&
+        ac2.shapeHits > ac1.shapeHits &&
+        rs2.head?.map (·.style.color) == some 0xFF3366FF &&
+        rs2.head?.map (·.style.underline) == some true &&
+        rs2.head?.map (·.glyphs) == rs1.head?.map (·.glyphs) &&
+        ac3.resolvedMap.size == 2 &&
+        ac3.shapeMisses > ac2.shapeMisses &&
+        !rs3.isEmpty do
+      throw (IO.userError s!"Wave 8 W8-1 shaper feature/resolvedMap check failed: rmap=({ac1.resolvedMap.size},{ac2.resolvedMap.size},{ac3.resolvedMap.size}) hits=({ac1.shapeHits},{ac2.shapeHits}) misses=({ac1.shapeMisses},{ac2.shapeMisses},{ac3.shapeMisses})")
+  finally
+    fonts.close
+  -- W8-2: Multi-run `clipInlineRunsEllipsis` retains full prefix runs before truncating overflowing run #2.
+  let mkG (adv cid : Nat) : ShapedGlyph := { glyphId := cid, cluster := cid, xAdvance := adv }
+  let rPref : InlineRun := { glyphs := [mkG 20 1, mkG 20 2], style := { weight := 600 } }
+  let rVal : InlineRun := { glyphs := [mkG 25 3, mkG 25 4, mkG 25 5, mkG 25 6], style := {} }
+  let rEll : InlineRun := { glyphs := [mkG 10 99], style := {} }
+  let clipped := Kit.Shaper.clipInlineRunsEllipsis 100 #[rPref, rVal] [rEll]
+  let clippedW := clipped.foldl (fun n r => n + r.glyphs.foldl (fun m g => m + g.xAdvance) 0) 0
+  unless clipped.size == 3 && clippedW == 100 && clipped[0]!.glyphs.length == 2 && clipped[1]!.glyphs.length == 2 do
+    throw (IO.userError s!"Wave 8 W8-2 multi-run clipInlineRunsEllipsis failed: size={clipped.size} w={clippedW}")
+  -- W8-3: Long-input horizontal windowing in `CommandPalette` and `InlineRenameState` keeps caret visible & grapheme-aligned.
+  let longZwj := "prefix-" ++ String.intercalate "" (List.replicate 30 "👨‍👩‍👧‍👦")
+  let zArr := longZwj.toList.toArray
+  let (palStart, palEll) := Kit.CommandPalette.paletteVisibleTailStart zArr (pxToSub 452) 0
+  let (renStart, renEnd, renEll) :=
+    Kit.SidebarTree.InlineRenameState.renameVisibleWindow zArr zArr.size (pxToSub 148) 0 7
+  unless palEll && isGraphemeBoundaryAt zArr palStart &&
+      renEll && renEnd == zArr.size && isGraphemeBoundaryAt zArr renStart do
+    throw (IO.userError s!"Wave 8 W8-3 windowing failed: pal=({palStart},{palEll}) ren=({renStart},{renEnd},{renEll})")
+  -- W8-4: Clipboard `\r\n`/`\r`/`\t`/control paste normalization & `Up`/`Down`/`Ctrl+U` navigation.
+  let pasted := ({} : Widgets.ComposerBuffer).insertTextReplacingSelection "a\r\nb\rc\td\u007F"
+  unless pasted.text == "a\nb\nc    d" && pasted.lineCount == 3 do
+    throw (IO.userError s!"Wave 8 W8-4a paste normalization failed: text={reprStr pasted.text} lines={pasted.lineCount}")
+  let rowsG : List EditorRow := [
+    { start := 0, stops := [(0, 0), (3, pxToSub 21), (4, pxToSub 28), (5, pxToSub 35)], top := 0, height := pxToSub 18 },
+    { start := 6, stops := [(6, 0), (10, pxToSub 28), (11, pxToSub 35)], top := pxToSub 18, height := pxToSub 18 }
+  ]
+  let upG := (({ text := "cafe\u0301\nworld", cursorOffset := 10, wheelTop := some (pxToSub 18) } : Widgets.ComposerBuffer).editKey?
+    0xff52 0 rowsG).getD {}
+  let ctrlUBuf := (({ text := "first\nsecond world", cursorOffset := 13 } : Widgets.ComposerBuffer).editKey?
+    0x75 2).getD {}
+  unless upG.cursorOffset == 3 && upG.wheelTop == some 0 && ctrlUBuf.text == "first\nworld" && ctrlUBuf.cursorOffset == 6 do
+    throw (IO.userError s!"Wave 8 W8-4b vertical/line nav failed: upCur={upG.cursorOffset} wheel={reprStr upG.wheelTop} ctrlU={reprStr ctrlUBuf.text}")
+  -- W8-5: Wayland `wl_seat.capabilities` hotplug releases dead pointer/keyboard proxies & resets hover/compose/modifiers.
+  let wlHot0 : Wayland.WaylandClient := {
+    headless := true
+    window := { pointer := 77, keyboard := 88, cursorDevice := 11, pointerHold := 22 }
+    enterSerial := some 5
+    xkbComposing := true
+    pressedKeysyms := [(30, 0x61)]
+    repeatKey := some { key := 30, keysym := 0x61, mods := 0, utf8 := "a", nextMs := 200 }
+  }
+  let seatDropEv : Wayland.WlWireEvent := {
+    tag := Wayland.tagSeat, proxy := 0, opcode := 0, args := #[.uint 0]
+  }
+  let (wlHot1, hotEvs) ← Wayland.stepWireEvent wlHot0 seatDropEv 100
+  let replugPlan := planSeatCapabilities 3 (wlHot1.window.pointer != 0) (wlHot1.window.keyboard != 0) false false
+  unless wlHot1.window.pointer == 0 && wlHot1.window.keyboard == 0 &&
+      wlHot1.enterSerial.isNone && !wlHot1.xkbComposing && wlHot1.repeatKey.isNone &&
+      hotEvs.size == 3 && replugPlan.acquirePointer && replugPlan.acquireKeyboard do
+    throw (IO.userError s!"Wave 8 W8-5 seat hotplug failed: ptr={wlHot1.window.pointer} kbd={wlHot1.window.keyboard} evs={hotEvs.size}")
+  IO.println "lean-ui self-test: Wave 8 OpenType feature/resolvedMap cache, multi-run ellipsis, input windowing, CRLF/nav & seat hotplug"
+
 end LeanUI.SelfTest
 
 def main : IO UInt32 := do
@@ -614,6 +698,7 @@ def main : IO UInt32 := do
     LeanUI.SelfTest.wordMotionAndSelectionSelfTest
     LeanUI.SelfTest.wave6ReliabilityAndShadowSelfTest
     LeanUI.SelfTest.wave7KitComposerCacheSelfTest
+    LeanUI.SelfTest.wave8ShaperPasteNavSelfTest
     LeanUI.SelfTest.indexedLruSelfTest
     LeanUI.jsonSelfTest
     LeanUI.WebView.selfTest

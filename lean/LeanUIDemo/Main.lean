@@ -46,6 +46,7 @@ structure DesktopCliConfig where
   gpuReadbackDir : Option System.FilePath := none
   screenOpt : Option ScreenId := none
   benchIterations : Option Nat := none
+  liveWindow : Bool := false
   deriving Repr, Inhabited
 
 /-- Parse `OrbDesktop` CLI arguments. -/
@@ -53,6 +54,8 @@ def parseDesktopArgs (args : List String) : DesktopCliConfig :=
   let rec loop (rem : List String) (cfg : DesktopCliConfig) : DesktopCliConfig :=
     match rem with
     | [] => cfg
+    | "--live" :: rest =>
+      loop rest { cfg with liveWindow := true, runtimeCfg := { cfg.runtimeCfg with headless := false } }
     | "--headless-golden-all" :: dir :: rest =>
       loop rest { cfg with headlessGoldenAllDir := some dir }
     | "--gpu-readback" :: dir :: rest =>
@@ -476,6 +479,17 @@ def main (args : List String) : IO UInt32 := do
     let scr := dcfg.screenOpt.getD .missionTranscript
     let ok ← renderSingleGoldenToFile rcfg.width rcfg.height scr rcfg.darkTheme rcfg.scale120 outPath
     return (if ok then 0 else 1)
+  if dcfg.liveWindow then
+    let scr := dcfg.screenOpt.getD .missionTranscript
+    let initSt := DesktopState.forScreen scr rcfg.darkTheme rcfg.scale120
+    let rt0Raw ← Runtime.openWindowRuntime { rcfg with headless := false, headlessGolden := none } "org.leanui.orbdesktop" initSt
+    let rt0 := { rt0Raw with focus := initSt.initialFocusState }
+    let rtEnd ← Runtime.runWindow rt0
+      (fun _ st ev => stepDesktopEvent st ev)
+      (fun rt => do return (← renderDesktopFrame rt, []))
+      (focusTraps := fun st => st.initialFocusState.traps)
+    Runtime.shutdownRuntime rtEnd
+    return 0
   -- Default interactive / headless 2-frame verification pass
   let scr := dcfg.screenOpt.getD .missionTranscript
   let initSt := DesktopState.forScreen scr rcfg.darkTheme rcfg.scale120

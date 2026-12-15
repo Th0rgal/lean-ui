@@ -257,7 +257,9 @@ theorem nextWordPos_strict_ascent_and_bounded (chars : Array Char) (rawCur : Nat
 
 theorem insertNewline_clears_selection (buf : ComposerBuffer) :
     buf.insertNewline.selectionAnchor = none ∧ buf.insertNewline.hasSelection = false := by
+  have hnorm : ComposerBuffer.normalizeComposerInput "\n" = "\n" := rfl
   unfold ComposerBuffer.insertNewline ComposerBuffer.insertTextReplacingSelection
+  rw [hnorm]
   cases buf.selectionRange? with
   | none =>
     simp [ComposerBuffer.hasSelection, ComposerBuffer.selectionRange?]
@@ -276,21 +278,30 @@ theorem insertNewline_replaces_active_selection (buf : ComposerBuffer) (lo hi : 
   rw [hsel]
   exact ⟨rfl, rfl, rfl⟩
 
-/-- Non-empty `0/0` IME commit over an active selection replaces `[lo, hi)` and clears `selectionAnchor`. -/
+/-- Non-empty `0/0` IME commit over an active selection normalizes `commit` (`normalizeComposerInput`),
+    replaces `[lo, hi)`, and clears `selectionAnchor`. -/
 theorem applyImeBatchReplacingSelection_replaces_selection (buf : ComposerBuffer) (lo hi : Nat)
     (commit : String) (hsel : buf.selectionRange? = some (lo, hi)) (hcom : commit.isEmpty = false) :
     let res := buf.applyImeBatchReplacingSelection 0 0 commit ""
-    res.text = ComposerBuffer.utf8SpliceScalars buf.text lo hi commit ∧
-    res.cursorOffset = lo + commit.length ∧
+    let norm := ComposerBuffer.normalizeComposerInput commit
+    res.text = ComposerBuffer.utf8SpliceScalars buf.text lo hi norm ∧
+    res.cursorOffset = lo + norm.length ∧
     res.selectionAnchor = none := by
   have hhas : buf.hasSelection = true := by simp [ComposerBuffer.hasSelection, hsel]
+  have hnorm0 : ComposerBuffer.normalizeComposerInput "" = "" := rfl
   unfold ComposerBuffer.applyImeBatchReplacingSelection
   simp only [beq_self_eq_true, hhas, Bool.and_self, ↓reduceIte, hcom, Bool.not_false]
   unfold ComposerBuffer.insertTextReplacingSelection
   rw [hsel]
   dsimp only
   unfold ComposerBuffer.setPreedit
-  simp
+  dsimp only
+  rw [hnorm0]
+  split
+  · exact ⟨rfl, rfl, rfl⟩
+  · split
+    · exact ⟨rfl, rfl, rfl⟩
+    · exact ⟨rfl, rfl, rfl⟩
 
 theorem undo_redo_clear_selection (buf : ComposerBuffer) :
     (buf.undoStack ≠ [] → buf.undo.selectionAnchor = none) ∧

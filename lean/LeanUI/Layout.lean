@@ -52,6 +52,68 @@ namespace InlineRun
 
 end InlineRun
 
+/-- Structural glyph advance sum (`SubPx` / `Nat`). -/
+def glyphsAdvanceSub : List ShapedGlyph → Nat
+  | [] => 0
+  | g :: gs => (g.xAdvance : Nat) + glyphsAdvanceSub gs
+
+/-- Structural `InlineRun` list advance sum (`SubPx` / `Nat`). -/
+def inlineRunsAdvanceSub : List InlineRun → Nat
+  | [] => 0
+  | r :: rs => glyphsAdvanceSub r.glyphs + inlineRunsAdvanceSub rs
+
+/-- Accumulate glyphs from one overflowing run while `used + g.xAdvance + dotW ≤ maxW` (`W8-2`). -/
+def clipGlyphsToEllipsisBudgetAux (dotW maxW used : Nat) (acc : List ShapedGlyph) :
+    List ShapedGlyph → Nat × List ShapedGlyph
+  | [] => (used, acc.reverse)
+  | g :: gs =>
+    if used + (g.xAdvance : Nat) + dotW > maxW then (used, acc.reverse)
+    else clipGlyphsToEllipsisBudgetAux dotW maxW (used + (g.xAdvance : Nat)) (g :: acc) gs
+
+/-- Walk all `InlineRun`s for single-line ellipsis truncation, keeping full prefix runs that fit
+and truncating only the first overflowing run (never pushing a degenerate 0-glyph content run, `W8-2`). -/
+def clipRunsToEllipsisBudgetAux (dotW maxW used : Nat) (acc : List InlineRun) :
+    List InlineRun → List InlineRun
+  | [] => acc.reverse
+  | r :: rs =>
+    let runW := glyphsAdvanceSub r.glyphs
+    if used + runW + dotW ≤ maxW then
+      clipRunsToEllipsisBudgetAux dotW maxW (used + runW) (r :: acc) rs
+    else
+      let (_, kept) := clipGlyphsToEllipsisBudgetAux dotW maxW used [] r.glyphs
+      if !kept.isEmpty then
+        acc.reverse ++ [{ r with glyphs := kept, allowBreakAfter := false, hardBreakAfter := false }]
+      else
+        match acc with
+        | [] => []
+        | prev :: rest =>
+          rest.reverse ++ [{ prev with allowBreakAfter := false, hardBreakAfter := false }]
+
+/-- Select the `TextStyle` of the run where ellipsis truncation occurs (`W8-2c` quorum hardening),
+so `"…"` inherits the face/weight/color of the actually truncated run rather than the final run. -/
+def ellipsisStyleForRunsAux (maxW used : Nat) (fallback : TextStyle) (runs : List InlineRun) : TextStyle :=
+  match runs with
+  | [] => fallback
+  | r :: rs =>
+    let runW := glyphsAdvanceSub r.glyphs
+    if used + runW > maxW then r.style
+    else ellipsisStyleForRunsAux maxW (used + runW) r.style rs
+
+/-- Pure multi-run single-line ellipsis clipper (`W8-2` cure):
+returns `runs` unchanged when `total ≤ maxWidth` or `runs.isEmpty`, returns `[]` when `dotW > maxWidth`
+on an overflowing label, and otherwise retains every full prefix run that fits alongside `dots`
+with total advance `≤ maxWidth` (`ShaperPasteNavSpec.clipInlineRunsEllipsisList_width_le_maxWidth`). -/
+def clipInlineRunsEllipsisList (maxWidth : Nat) (runs dots : List InlineRun) : List InlineRun :=
+  let total := inlineRunsAdvanceSub runs
+  if total ≤ maxWidth || runs.isEmpty then runs
+  else
+    let dotW := inlineRunsAdvanceSub dots
+    if dotW > maxWidth then []
+    else
+      let prefixRuns := clipRunsToEllipsisBudgetAux dotW maxWidth 0 [] runs
+      let cleanDots := dots.map fun d => { d with allowBreakAfter := false, hardBreakAfter := false }
+      prefixRuns ++ cleanDots
+
 /-- Positioned glyph within a broken line (relative to the text block top-left in `SubPx`). -/
 structure PositionedGlyph where
   glyph : ShapedGlyph

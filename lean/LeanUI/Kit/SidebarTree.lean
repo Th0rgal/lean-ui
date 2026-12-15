@@ -233,13 +233,100 @@ def clickAtStops (ir : InlineRenameState) (relXSub : Int) (stops : List (Nat × 
       nearestRenameGraphemeStopAux targetSub s0 x0 d0 rest
   { ir with cursor := snapToGraphemeStart chars rawIdx, selectAll := false }
 
+/-- Default effective inner width (`SubPx`) of `buildInlineRenameField` for the canonical `220px`
+`AppShell` sidebar at depth `0` (`innerW = 220 - 12 = 208`, `editorW = 208 - (10 + 8 + 16 + 8) = 166`,
+minus `12px` field padding = `154px`, `W8-3a` quorum alignment). -/
+def defaultRenameInnerWSub : SubPx := pxToSub 154
+
+/-- Exact inner field width (`SubPx`) used by `buildInlineRenameField` for an outer `availW`
+(`availW - 12px` when `availW > 12px`, else `24px`), shared between rendering and `clickAtPx` (`W8-3a`). -/
+@[inline] def renameFieldInnerWSub (availW : SubPx) : SubPx :=
+  if availW > pxToSub 12 then availW - pxToSub 12 else pxToSub 24
+
+/-- Exact `editorW` (`availW`) allocated by `buildKitSidebarRow` for an in-place rename field at `depth`
+inside `sidebarWidthPx` (`leadSize` defaults to `16px` icon/disclosure slot, `W8-3a`). -/
+def sidebarRowRenameAvailWSub (sidebarWidthPx : Nat := 220) (depth : Nat := 0)
+    (leadSizePx : Nat := 16) : SubPx :=
+  let innerW := pxToSub (if sidebarWidthPx > 12 then sidebarWidthPx - 12 else 12)
+  let padLeft := pxToSub 10 + depth * pxToSub 16
+  let padRight := pxToSub 8
+  let used := padLeft + padRight + pxToSub leadSizePx + pxToSub 8
+  if innerW > used + pxToSub 32 then innerW - used else pxToSub 48
+
+/-- Shared ellipsis advance (`SubPx`) reserved by `renameVisibleWindow` and anchored by `clickAtPx` (`W8-3b`). -/
+@[inline] def renameEllipsisAdvanceSub (avgCharPx : Nat := 7) : SubPx :=
+  estimateRenameCharSub '…' avgCharPx
+
+/-- Step backward across UAX #29 grapheme clusters from `cur` until adding the next cluster's
+proportional advance would exceed `budgetSub` (always admitting at least one cluster when `cur > 0`
+and `budgetSub > 0` falls short of a single wide glyph, unless `budgetSub == 0`). -/
+def renameWindowBackAux (chars : Array Char) (avgCharPx : Nat) (cur used budgetSub : SubPx)
+    (admitted : Bool) : Nat → Nat × SubPx
+  | 0 => (cur, used)
+  | fuel + 1 =>
+    if cur == 0 then (0, used)
+    else
+      let prev := prevGraphemePos chars cur
+      if prev ≥ cur then (cur, used)
+      else
+        let adv := estimateRenameCharSub chars[prev]! avgCharPx
+        if used + adv ≤ budgetSub || (!admitted && budgetSub > 0) then
+          renameWindowBackAux chars avgCharPx prev (used + adv) budgetSub true fuel
+        else
+          (cur, used)
+
+/-- Step forward across UAX #29 grapheme clusters from `cur` while `used + adv ≤ budgetSub`. -/
+def renameWindowFwdAux (chars : Array Char) (avgCharPx : Nat) (cur used budgetSub : SubPx) :
+    Nat → Nat
+  | 0 => min cur chars.size
+  | fuel + 1 =>
+    if cur ≥ chars.size then chars.size
+    else
+      let nxt := nextGraphemePos chars cur
+      if nxt ≤ cur then chars.size
+      else
+        let adv := estimateRenameCharSub chars[cur]! avgCharPx
+        if used + adv ≤ budgetSub then
+          renameWindowFwdAux chars avgCharPx nxt (used + adv) budgetSub fuel
+        else
+          cur
+
+/-- Compute the UAX #29 grapheme-aligned visible scalar window `(winStart, winEnd, hasLeadingEllipsis)`
+around `cursor` inside `innerWSub` (`W8-3` cure & `W8-3b/c` CJK-safe preedit reserve). -/
+def renameVisibleWindow (chars : Array Char) (cursor : Nat) (innerWSub : SubPx)
+    (preeditLen : Nat := 0) (avgCharPx : Nat := 7) : Nat × Nat × Bool :=
+  let n := chars.size
+  let cur := snapToGraphemeStart chars (min cursor n)
+  if n == 0 then (0, 0, false)
+  else
+    let caretReserve : SubPx := pxToSub 4 + preeditLen * pxToSub 15
+    let rawBudget : SubPx := if innerWSub > caretReserve then innerWSub - caretReserve else pxToSub 8
+    let fullBudget : SubPx := max (pxToSub 8) ((rawBudget * 15) / 16)
+    -- First check whether `[0, cur)` fits without a leading `"…"` indicator.
+    let (s0, used0) := renameWindowBackAux chars avgCharPx cur 0 fullBudget false cur
+    if s0 == 0 then
+      let end0 := renameWindowFwdAux chars avgCharPx cur used0 fullBudget (n - cur)
+      (0, end0, false)
+    else
+      let ellW : SubPx := renameEllipsisAdvanceSub avgCharPx
+      let scrolledBudget : SubPx := if fullBudget > ellW then fullBudget - ellW else fullBudget / 2
+      let (s1, used1) := renameWindowBackAux chars avgCharPx cur 0 scrolledBudget false cur
+      let end1 := renameWindowFwdAux chars avgCharPx cur used1 scrolledBudget (n - cur)
+      (s1, end1, s1 > 0)
+
 /-- Position the `InlineRenameState` caret by clicking at field-relative pixel `relXPx`
-    (`Bug L6` & Wave 7 `W7-3` cure: UAX #29 grapheme-cluster-aligned proportional `SubPx` stops). -/
-def clickAtPx (ir : InlineRenameState) (relXPx : Int) (avgCharPx : Nat := 7) : InlineRenameState :=
+    (`Bug L6`, Wave 7 `W7-3` & Wave 8 `W8-3` cure: UAX #29 grapheme-cluster-aligned proportional `SubPx`
+    stops anchored at the active `renameVisibleWindow` offset with matched `renameEllipsisAdvanceSub`). -/
+def clickAtPx (ir : InlineRenameState) (relXPx : Int) (avgCharPx : Nat := 7)
+    (innerWSub : SubPx := defaultRenameInnerWSub) : InlineRenameState :=
   let chars := ir.text.toList.toArray
   if chars.isEmpty then { ir with cursor := 0, selectAll := false }
   else
-    let stops := renameGraphemeStopsAux chars avgCharPx 0 0 chars.size
+    let (winStart, _, hasEll) :=
+      if ir.selectAll && ir.preedit.isEmpty then (0, chars.size, false)
+      else renameVisibleWindow chars ir.cursor innerWSub ir.preedit.length avgCharPx
+    let baseX : SubPx := if hasEll then renameEllipsisAdvanceSub avgCharPx else 0
+    let stops := renameGraphemeStopsAux chars avgCharPx winStart baseX (chars.size - winStart)
     let relSub : Int := (relXPx - 6) * Int.ofNat subPerPx
     clickAtStops ir relSub stops
 
@@ -381,27 +468,36 @@ def buildSidebarTopbar (theme : LeanUI.Theme) (sidebarWidthPx : Nat) (cfg : Side
     [WidgetNode.box (BoxStyle.row (pxToSub 2) |>.withAlign .center) leftBtns,
      WidgetNode.box (BoxStyle.row (pxToSub 2) |>.withAlign .center) rightBtns]
 
-/-- Build the in-place `InlineRenameState` editor `WidgetNode` inside a `30px` sidebar row. -/
+/-- Build the in-place `InlineRenameState` editor `WidgetNode` inside a `30px` sidebar row.
+Uses `InlineRenameState.renameVisibleWindow` so long (`>22`-char) filenames scroll horizontally
+around the active UAX #29 grapheme caret instead of clipping the caret off the right edge (`W8-3`). -/
 def buildInlineRenameField (theme : LeanUI.Theme) (availW : SubPx) (ir : InlineRenameState) : WidgetNode :=
   let pal := theme.palette
   let txtStyle := { (uiText theme pal.textStrong) with lineHeightSub := pxToSub 18 }
+  let ellStyle := { txtStyle with color := pal.textMuted }
   let preStyle := { txtStyle with color := pal.accent, underline := true }
   let caret : WidgetNode :=
     WidgetNode.rrect
       (BoxStyle.row 0 |>.withFixedSize (pxToSub 2) (pxToSub 15))
       pal.accent (CornerRadii.uniform (pxToSub 1)) BorderStyle.none []
-  let innerW := if availW > pxToSub 12 then availW - pxToSub 12 else pxToSub 24
+  let innerW := InlineRenameState.renameFieldInnerWSub availW
   let content : List WidgetNode :=
     if ir.selectAll && !ir.text.isEmpty && ir.preedit.isEmpty then
       [WidgetNode.rrect
         (BoxStyle.row 0 |>.withAlign .center |>.withPadding (Edges.xy (pxToSub 2) 0))
         pal.accentMuted (CornerRadii.uniform (pxToSub 3)) BorderStyle.none
-        [measuredLabel (pxToSub 18) [unshapedRun txtStyle ir.text]]]
+        [WidgetNode.text
+          { (BoxStyle.row 0 |>.withFixedSize (if innerW > pxToSub 4 then innerW - pxToSub 4 else innerW) (pxToSub 18)) with clip := true }
+          (pxToSub 18) [unshapedRun txtStyle ir.text]]]
     else
       let cs := ir.text.toList
-      let cur := min ir.cursor cs.length
-      let beforeStr := String.ofList (cs.take cur)
-      let afterStr := String.ofList (cs.drop cur)
+      let chars := cs.toArray
+      let cur := snapToGraphemeStart chars (min ir.cursor chars.size)
+      let (winStart, winEnd, hasEll) :=
+        InlineRenameState.renameVisibleWindow chars cur innerW ir.preedit.length 7
+      let beforeStr := String.ofList ((cs.drop winStart).take (cur - winStart))
+      let afterStr := String.ofList ((cs.drop cur).take (winEnd - cur))
+      (if hasEll then [measuredLabel (pxToSub 18) [unshapedRun ellStyle "…"]] else []) ++
       (if beforeStr.isEmpty then [] else [measuredLabel (pxToSub 18) [unshapedRun txtStyle beforeStr]]) ++
       (if ir.preedit.isEmpty then [] else [measuredLabel (pxToSub 18) [unshapedRun preStyle ir.preedit]]) ++
       [caret] ++
