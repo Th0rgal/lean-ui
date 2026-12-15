@@ -1,7 +1,11 @@
+<p align="center">
+  <img src="logo.svg" width="128" alt="lean-ui" />
+</p>
+
 <h1 align="center">lean-ui</h1>
 
 <p align="center">
-  <strong>GPU-accelerated native desktop UI framework in 100% Lean 4 (Wayland, Vulkan 1.3 SDF, HarfBuzz/FreeType).</strong>
+  <strong>Experimental GPU-accelerated desktop UI framework in pure Lean 4 (Wayland, Vulkan 1.3, HarfBuzz/FreeType).</strong>
 </p>
 
 <p align="center">
@@ -12,9 +16,40 @@
   <b>lean-ui</b>
 </p>
 
-`lean-ui` is a GPUI-inspired desktop UI engine written in Lean 4 (`v4.36.0`) with zero Rust, zero C++, and zero GTK or Electron dependencies. Application state, formal UI contracts, Flexbox layout, dirty-subtree damage culling, text shaping, and Vulkan 1.3 rendering all run in the same Lean 4 process through thin C11 leaf shims (`<= 220` LOC each).
+`lean-ui` lets you build native desktop applications in 100% Lean 4 (`v4.36.0`). The goal is not high-assurance security theater: it is **raw desktop performance** (talking directly to your Wayland compositor and GPU instead of wrapping a browser) and **eliminating recurring UI bugs** by proving theorems on the exact code that lays out, scrolls, focuses, and redraws your windows.
 
-## Native GPU Rendering vs. WebView Shells (Tauri / Electron)
+> [!NOTE]
+> `lean-ui` is highly experimental and fast-moving. It is not recommended as a stable general-purpose toolkit yet, though it already drives several daily-driver desktop applications.
+
+## Use Cases
+
+`lean-ui` was built to replace heavy Electron, Tauri, and GTK/WebKit wrappers across a personal Linux desktop stack:
+
+- **Agent orchestration ([`Th0rgal/orb`](https://github.com/Th0rgal/orb))**: Low-latency streaming transcripts, command palettes (`Cmd+K`), diffs, and native chrome paired with an optional embedded web canvas.
+- **Photo library & camera tethering ([`Th0rgal/folio-photos`](https://github.com/Th0rgal/folio-photos), [`Th0rgal/fuji-bridge`](https://github.com/Th0rgal/fuji-bridge))**: Pure-GPU virtualized masonry grids (`VirtualMasonryGrid`), 2-tier LRU thumbnail banks, and 1D/2D multi-selection with zero browser overhead.
+- **Notes & messaging ([`Th0rgal/scribe`](https://github.com/Th0rgal/scribe) and personal communication apps)**: Variable-height virtualized timelines, multi-line text editors with full IME preedit and undo (`Composer`), and Markdown / LaTeX / voice workflows.
+
+## How & Why It Works
+
+### 1. Why it is fast
+
+Standard cross-platform desktop frameworks (`Electron`, `Tauri`) put a full HTML/CSS/JS DOM between your state and the screen: every scroll, hover, or streaming token crosses a serialized IPC bridge and triggers browser style, layout, and compositor passes.
+
+`lean-ui` cuts that entire layer out:
+- **Direct Wayland + Vulkan 1.3**: Lean talks straight to `libwayland-client` and `Vulkan 1.3` (`~14 MiB` steady RSS, `~5.4 ms` cold frame). Rounded rects, `1px` hairline borders, shadows, clips, DMA-BUF textures, and shelf-packed `HarfBuzz`/`FreeType` glyph atlases coalesce into minimal draw batches (`coalesceDrawOps`) rendered in a single instanced 2D SDF pass ([`shaders/scene_sdf.glsl`](shaders/scene_sdf.glsl)).
+- **Contiguous arena layout & zero idle work**: Flexbox runs over a flat `FlexArena` in fixed-point `1/64` px subpixel arithmetic (`Sub`). A hierarchical `DamageTree` culls clean subtrees and gates the Wayland frame callback on `needsRedraw`: when nothing changes on screen, `0` frames are scheduled (`0.0%` unfocused idle CPU).
+
+### 2. Why you can prove theorems against UI bugs
+
+An imperative, mutable DOM laid out in IEEE-754 floats is nearly impossible to reason about formally. `lean-ui` structures the UI engine so that formal proofs become straightforward and cheap:
+- **Pure functions over exact integers**: Layout (`FlexArena`), fractional HiDPI scaling (`scale120` + `1/64` px `Sub`), hit-testing, focus transitions (`FocusState`), text caret placement, multi-selection, and damage propagation are **pure total Lean 4 functions over exact integers**, running in the same memory space as the rest of the application.
+- **Proving the code that actually runs**: Because there is no JS or Rust rewrite boundary, the 16 specification shards in [`lean/LeanUI/Spec/`](lean/LeanUI/Spec/) (`303/303` tight specs, `0 sorryAx`, `0 native_decide`, paired with buggy-mutant refutations in `MutantSuite` and `MutantSuiteV2`) prove invariants directly on the shipped UI functions:
+  - **No idle redraw loops** (`allClean_no_redraw`): a clean tree guarantees `needsRedraw = false`, ruling out background redraw spin by construction.
+  - **No missed dirty pixels** (`cullSubtreeDamage_covers_px`): outward device-pixel rounding covers every mutated pixel across fractional HiDPI scales (`1.0x`, `1.5x`, `1.6x`, `2.0x`).
+  - **No scroll jumps on live streams** (`VirtualList`, `FenwickHeightSpec`, `ScrollReachabilitySpec`): prepending or streaming variable-height items keeps the viewport anchor fixed pixel-for-pixel.
+  - **No focus escapes or caret drift** (`FocusSpec`, `ClusterCaretSpec`, `SelectionSpec`): modal traps confine keyboard focus, and UTF-8 bytes, Unicode scalars, and `HarfBuzz` multi-char ligatures (`->`, `<=`) map accurately to visual caret and click positions.
+
+## Architectural Choices
 
 ```text
 WebView shell (Tauri / Electron):  App state ──(JSON IPC)──► JS / DOM / CSS ──► Browser compositor ──► Window
@@ -22,32 +57,10 @@ lean-ui (Pure Native):             Lean 4 state + layout + proofs ──► Vulk
 lean-ui (Hybrid WebView pane):     Lean 4 + Vulkan window ◄──(zero-copy DMA-BUF texture)── WPE WebKit host
 ```
 
-| Approach | Who Owns the Window & Pixels | State & IPC Boundary | WebView Cost |
-| :--- | :--- | :--- | :--- |
-| **Electron / Tauri** | A browser WebView renders the whole window via HTML/CSS/DOM. | UI lives in JS/TS and talks to native backend code over serialized JSON IPC. | Always loaded for every window, even for static chrome or lists. |
-| **`lean-ui` (Pure Native)** | Lean 4 talks directly to Wayland, HarfBuzz/FreeType, and Vulkan 1.3 (`~14 MiB` RSS, `~5.4 ms` cold frame, `0` idle redraws). | **None.** Reducers, layout, scroll, focus, and formal proofs share one Lean 4 memory space. | **Zero.** WebKit is neither linked nor spawned. |
-| **`lean-ui` + `LeanUI.WebView` (Hybrid)** | Lean 4 + Vulkan still own the window, native chrome, and overlays; WebKit is just a scene texture (`Prim.image`). | Native chrome stays pure Lean 4; an isolated WPE WebKit host exports zero-copy Linux DMA-BUF frames over `SOCK_SEQPACKET`. | **Pay-per-pane.** Loaded out-of-process only when a view creates a `WebView`. |
-
-In Tauri or Electron, **the browser is the application shell** and calls out to native code. `lean-ui` inverts this:
-- **Native by default**: Sidebars, virtualized timelines, editors, diffs, command palettes (`Cmd+K`), and modals render directly on the GPU via `lean-ui`'s instanced Vulkan 2D SDF pipeline and HarfBuzz glyph atlas. Because there is no JS/DOM layer in between, the Lean 4 kernel proves invariants (no layout jumps on scroll, modal focus confinement, caret-to-glyph fidelity, dirty-rect coverage) on the actual UI code.
-- **Zero-copy WebView when a pane needs the web**: When an application wants an embedded web canvas or live preview (`Orb`, `Scribe`), `LeanUI.WebView` spawns an optional, zero-GTK WPE WebKit process ([`webview-host/`](webview-host/)) and imports its premultiplied DMA-BUFs directly into Vulkan without CPU pixel copies. Native `LeanUI` modals and palettes composite cleanly on top of the web surface, with stage partitioning, fractional HiDPI coordinates, and cross-pane pointer grabs verified in Lean ([`StagePartitionSpec.lean`](lean/LeanUI/Spec/StagePartitionSpec.lean), [`PointerInputSpec.lean`](lean/LeanUI/Spec/PointerInputSpec.lean)).
-
-## Capabilities
-
-- **GPU SDF Scene, Layout & Text Engine**: Subpixel `1/64` px and fractional `scale120` geometry, flat-arena Flexbox (`FlexArena`), hierarchical dirty-subtree culling (`DamageTree`, `0` redraws when quiescent), `HarfBuzz` + `FreeType 2` shaping into a shelf-packed R8/BGRA8 glyph and color-emoji atlas, and instanced `Vulkan 1.3` 2D SDF rendering ([`shaders/scene_sdf.glsl`](shaders/scene_sdf.glsl), [`shaders/blur_box.comp.glsl`](shaders/blur_box.comp.glsl)) with draw-batch coalescing and Linux DMA-BUF texture import.
-- **`LeanUI.Widgets` & `LeanUI.Kit`**: Reusable pure-Lean widgets (`VirtualList` with `FenwickHeightIndex` variable-height subpixel scroll, `RichText`, `CodeBlock`, `DiffViewer`, `MermaidSvg`, `Overlays`, `SidebarTree`, `Composer` with IME preedit and undo) plus an opinionated desktop shell kit (`AppShell`, `Toolbar`, `CommandPalette`, `ContextMenu`, 1D/2D `Selection`, `Media` masonry grid, vector `Icons`, and dark/light theme tokens).
-- **Deterministic Headless Parity**: Built-in CPU reference rasterizer and RFC 1950/1951 PNG encoder checked against Vulkan (`lavapipe`) offscreen readback across 36 reference screens (`min SSIM = 0.999895`), plus a deterministic RGBA8 software fallback for `LeanUI.WebView` in headless CI.
-
-## Modular Lake Targets ([`lean/lakefile.lean`](lean/lakefile.lean))
-
-| Target | Default | Purpose |
-| :--- | :---: | :--- |
-| `LeanUI` | **Yes** (`@[default_target]`) | Pure Lean core geometry (`1/64` logical subpixel & `scale120`), `Kernel`, `V2Defs` (`FlexArena`, `DamageTree`, `LruCache`), `Style`, `Layout`, `Scene`, `Swapchain`, `Widgets.*`, `WebView.Session`, and `LeanUI.Kit`. |
-| `LeanUIRuntime` | Opt-in | Native Wayland, XKB/IME, HarfBuzz/FreeType, Vulkan 1.3 SDF, DMA-BUF, and `WebView` runtime linked against `liblean_ui_c.a`. |
-| `LeanUISpec` | Opt-in | 16 plain Lean 4 specification shards (`303/303` tight specs, `0 sorryAx`, `0 native_decide`) and two-sided mutant suites. |
-| `LeanUIDemo` | Opt-in | Isolated reference desktop shell (`orb-desktop-demo` headless golden generator and benchmark runner). |
-| `lean-ui-selftest` | Opt-in | Headless CPU-vs-Vulkan readback, `Prim.image`, `WebView` fallback, and `memfd` DMA-BUF import self-test. |
-| `leanui-tokens` / `leanui-kit-goldens` | Opt-in | Deterministic `tokens.json` exporter and Dark/Light PNG golden suite for `LeanUI.Kit`. |
+1. **Pure Lean 4 + `<= 220` LOC C11 leaf shims (zero Rust, zero C++, zero GTK)**: All state machines, binary Wayland wire marshaling, Vulkan pipeline orchestration, widgets (`LeanUI.Widgets`), and app chrome (`LeanUI.Kit`) are written in Lean 4. C11 is restricted to 7 small leaf shims in [`c/`](c/) (`54` `@[extern]` bindings pinned in [`lean/turbo-lean.toml`](lean/turbo-lean.toml)) for `dlopen` trampolines, font shaping calls, and OS file descriptors.
+2. **Inverted WebView (`LeanUI.WebView`, opt-in zero-copy GPU texture)**: In Tauri or Electron, the browser owns the window. `lean-ui` inverts this: Lean 4 + Vulkan always own the window, and pure-native apps never link or spawn WebKit (`0` browser cost). When one pane genuinely needs HTML/JS (live previews or web canvases), an isolated out-of-process, zero-GTK WPE WebKit host ([`webview-host/`](webview-host/)) exports Linux DMA-BUF frames zero-copy over `SOCK_SEQPACKET` into a Vulkan `Prim.image` quad underneath native `LeanUI` sidebars and `Cmd+K` overlays (with pane split and pointer grab verified in [`StagePartitionSpec.lean`](lean/LeanUI/Spec/StagePartitionSpec.lean) and [`PointerInputSpec.lean`](lean/LeanUI/Spec/PointerInputSpec.lean)).
+3. **CPU reference rasterizer & explicit trust boundary**: The Lean kernel proves the pure layout, damage, focus, text, selection, and input state machines; the C11 shims, system Wayland/Vulkan/HarfBuzz/FreeType drivers, and optional WPE host sit in the trusted computing base. Actual GPU shader output is checked empirically against a built-in CPU reference rasterizer across 36 golden screens (`min SSIM = 0.999895` on `lavapipe`).
+4. **Decoupled Lake targets ([`lean/lakefile.lean`](lean/lakefile.lean))**: Pure UI logic, widgets, and `LeanUI.Kit` (`LeanUI`, default target) build independently from native Wayland/Vulkan FFI (`LeanUIRuntime`), proof shards (`LeanUISpec`), and the headless golden/benchmark runner (`LeanUIDemo`).
 
 ## Quick Start
 
@@ -75,25 +88,12 @@ lean/.lake/build/bin/orb-desktop-demo --headless-golden-all /tmp/goldens
 
 | Path | Contents |
 | :--- | :--- |
-| [`lean/LeanUI/`](lean/LeanUI/) | Core types (`Defs.lean`, `V2Defs.lean`), layout/hit-test/damage kernels (`Kernel.lean`), Wayland wire client, text atlas, `WebView` client, and Vulkan/CPU renderers |
-| [`lean/LeanUI/Widgets/`](lean/LeanUI/Widgets/) | Shared pure-Lean widgets (`VirtualList`, `FenwickHeightIndex`, `RichText`, `CodeBlock`, `DiffViewer`, `MermaidSvg`, `Overlays`, `Composer`, `SidebarTree`) |
-| [`lean/LeanUI/Kit/`](lean/LeanUI/Kit/) | Desktop application shell, theme presets, vector icons, multi-selection, menus, command palette, and media grid |
-| [`lean/LeanUI/Spec/`](lean/LeanUI/Spec/) | 16 kernel-checked specification shards and mutant refutation witnesses |
+| [`lean/LeanUI/`](lean/LeanUI/) | Core geometry (`Defs.lean`, `V2Defs.lean`), layout/damage kernels (`Kernel.lean`), Wayland client, text atlas, `WebView` client, and Vulkan/CPU renderers |
+| [`lean/LeanUI/Widgets/`](lean/LeanUI/Widgets/) & [`Kit/`](lean/LeanUI/Kit/) | Reusable pure-Lean widgets (`VirtualList`, `RichText`, `CodeBlock`, `DiffViewer`, `Composer`, ...) and opinionated `AppShell` / theme kit |
+| [`lean/LeanUI/Spec/`](lean/LeanUI/Spec/) | 16 kernel-checked specification shards and two-sided mutant refutation witnesses |
 | [`c/`](c/) & [`shaders/`](shaders/) | 7 C11 leaf shims (`<= 220` LOC each, `-Wall -Wextra -Werror`) and GLSL → SPIR-V shaders |
 | [`webview-host/`](webview-host/) & [`nix/`](nix/) | Optional out-of-process WPE WebKit DMA-BUF host and Nix packages (`lean-ui`, `leanui-webview-host`) |
 | [`AGENTS.md`](AGENTS.md) & [`docs/ROADMAP_V2.md`](docs/ROADMAP_V2.md) | Architectural charter, Human Spec Cards, and benchmark / golden parity receipts |
-
-## What Is Proved / What Is Trusted
-
-- **Proved in the Lean 4 kernel ([`lean/LeanUI/Spec/`](lean/LeanUI/Spec/), `303/303` tight, `0 sorryAx`, `0 native_decide`)**:
-  - Flexbox space distribution, min/max clamping redistribution, and outward device-pixel damage rounding (`LayoutSpec`, `EngineV2Spec`).
-  - Pointwise dirty-rect and subtree damage coverage, stable-node scene diffing, and zero-redraw idle quiescence (`DamageSpec`, `SceneDamageSpec`, `EngineV2Spec`).
-  - Single focus ownership, modal focus-trap confinement, and quiet `1px` focus borders (`FocusSpec`, `WidgetKitSpec`).
-  - Shelf-packed glyph atlas non-overlap and bounded LRU cache soundness under per-trace `CollisionFreeOn` (`AtlasSpec`, `EngineV2Spec`).
-  - UTF-8 byte to Unicode scalar and subdivided HarfBuzz ligature caret mapping (`ClusterCaretSpec`), Fenwick variable-height scroll reachability (`FenwickHeightSpec`, `ScrollReachabilitySpec`), shipped `ComposerBuffer` IME/undo invariants (`WidgetKitSpec`), polymorphic 1D/2D multi-selection (`SelectionSpec`), swapchain state transitions (`SwapchainSpec`), and native-sidebar/WebView stage partitioning plus pointer grab/click invariants (`StagePartitionSpec`, `PointerInputSpec`).
-  - Two-sided negative witnesses refuting plausible buggy mutants (`MutantSuite`, `MutantSuiteV2`).
-- **Trusted computing base (outside kernel proofs)**:
-  - The Lean 4 kernel/compiler, the 7 C11 leaf shims in [`c/`](c/) (`54` `@[extern]` bindings pinned in [`lean/turbo-lean.toml`](lean/turbo-lean.toml)), system Wayland/Vulkan/HarfBuzz/FreeType libraries, and the optional [`webview-host/`](webview-host/) WPE process when used. GPU pixel fidelity against the CPU reference is validated empirically via `lean-ui-selftest` and [`scripts/diff_goldens.py`](scripts/diff_goldens.py) (`SSIM >= 0.985`), not proved in-kernel.
 
 ## The Verity Lean Stack
 
