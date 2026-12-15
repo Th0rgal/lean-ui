@@ -705,4 +705,31 @@ objects instead of remaining permanently deaf on dead proxies (`W8-5`). -/
     emitClearPreedit := relKbd && wasComposing
     emitResetModifiers := relKbd }
 
+/-! ## Wayland `wl_keyboard.enter` held-keys decoder & evdev fallback keysym map (`W9-2`) -/
+
+/-- Map common Linux evdev modifier keycodes to XKB keysyms when XKB state is unavailable (`W9-2`). -/
+@[inline] def fallbackEvdevKeysym (key : UInt32) : UInt32 :=
+  if key == 42 then 0xffe1 else if key == 54 then 0xffe2
+  else if key == 29 then 0xffe3 else if key == 97 then 0xffe4
+  else if key == 56 then 0xffe9 else if key == 100 then 0xffea
+  else if key == 125 then 0xffeb else if key == 126 then 0xffec
+  else key
+
+/-- Structural decoder for Wayland `wl_keyboard.enter`'s `wl_array` of little-endian `uint32_t` keycodes (`W9-2`). -/
+def decodeEnterKeycodesAux (bytes : ByteArray) (off rem : Nat) : List UInt32 :=
+  match rem with
+  | 0 => []
+  | rem' + 1 =>
+    if off + 4 ≤ bytes.size then
+      let b0 := (bytes.get! off).toUInt32
+      let b1 := (bytes.get! (off + 1)).toUInt32 <<< 8
+      let b2 := (bytes.get! (off + 2)).toUInt32 <<< 16
+      let b3 := (bytes.get! (off + 3)).toUInt32 <<< 24
+      (b0 ||| b1 ||| b2 ||| b3) :: decodeEnterKeycodesAux bytes (off + 4) rem'
+    else []
+
+/-- Decode all complete 4-byte little-endian evdev keycodes from a `wl_keyboard.enter` `keys` array (`W9-2`). -/
+@[inline] def decodeEnterKeycodes (bytes : ByteArray) : List UInt32 :=
+  decodeEnterKeycodesAux bytes 0 (bytes.size / 4)
+
 end LeanUI

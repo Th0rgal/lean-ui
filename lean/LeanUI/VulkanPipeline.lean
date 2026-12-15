@@ -60,7 +60,7 @@ inductive RenderOp where
   | layerPop (slot : Nat) (clip : Rect) (compInstIdx : Nat)
   | backdropBlur (sigma : Nat)
   | shadow (mx my mw mh sigma : Nat) (maskInstIdx : Nat) (compInstIdx : Nat) (scissor : Rect)
-  deriving Repr
+  deriving DecidableEq, Repr
 
 /-- Pure lowered frame ready for GPU SSBO staging and command recording. -/
 structure LoweredFrame where
@@ -74,7 +74,7 @@ structure LoweredFrame where
   /-- `drawBatch` ops remaining after scissor-union and disjoint-reorder coalescing. -/
   coalescedBatchCount : Nat := 0
 
-@[inline] private def intersectRectLocal (a b : Rect) : Rect :=
+@[inline] def intersectRectLocal (a b : Rect) : Rect :=
   let x0 := max a.x b.x
   let y0 := min (max a.y b.y) (max a.bottom b.bottom)
   let x1 := max x0 (min a.right b.right)
@@ -91,19 +91,29 @@ so a widened scissor stays inside the active clip. -/
 @[inline] def widenScissor (sc1 sc2 activeClip : Rect) : Rect :=
   intersectRectLocal (sc1.union sc2) activeClip
 
+/-- Tail-recursive range scanner over `[idx, idx + rem)`: returns `(scanned, inClip, clipped)`
+where `clipped = true` iff some offset `< rem` is out of bounds or fails `rectInside _ sc`,
+and `inClip` folds `rectInside _ clip` across the scanned prefix (`W9-4`). -/
+def scanUnclippedAux (insts : Array GpuPrimRecord) (sc clip : Rect)
+    (idx rem scanned : Nat) (inClip : Bool) : Nat × Bool × Bool :=
+  match rem with
+  | 0 => (scanned, inClip, false)
+  | rem' + 1 =>
+    if h : idx < insts.size then
+      let dst := insts[idx].dst
+      if !rectInside dst sc then
+        (scanned, inClip, true)
+      else
+        scanUnclippedAux insts sc clip (idx + 1) rem' (scanned + 1) (inClip && rectInside dst clip)
+    else
+      (scanned, inClip, true)
+
 /-- A draw is unclipped by its own scissor when every instance `dst` lies strictly inside it.
 `roundedClipIdx` still applies any rounded clip in the shader, so a wider axis-aligned scissor
 cannot leak a rounded corner. -/
 def batchUnclipped (insts : Array GpuPrimRecord) (first count : Nat) (sc : Rect) : Bool :=
-  Id.run do
-    let mut i := 0
-    while i < count do
-      let idx := first + i
-      if idx >= insts.size then return false
-      let dst := insts[idx]!.dst
-      if !rectInside dst sc then return false
-      i := i + 1
-    return count > 0
+  let (_, _, clipped) := scanUnclippedAux insts sc sc first count 0 true
+  !clipped && count > 0
 
 /-- One `DrawPrim` per instanced draw, so `LeanUI.V2.coalesceBatches` sees the pre-merge splits.
 `pipeline` is the SDF pipeline (always 0 here); `clip` is the dynamic scissor. -/
@@ -142,9 +152,15 @@ private def tryMergeDraws (insts : Array GpuPrimRecord) (activeClip : Rect)
       else none
   | _, _ => none
 
-/-- Coalesce compatible adjacent instanced SDF draws. Non-draw ops are barriers: a merge never
-crosses a layer, blur, or shadow, and never reorders past an intervening batch. -/
-def coalesceDrawOps (insts : Array GpuPrimRecord) (ops : Array RenderOp)
+/-- Single-pass check returning `(allInSc, allInSc && allInClip)` over `[first, first + count)` (`W9-4`). -/
+def batchUnclippedBoth (insts : Array GpuPrimRecord) (first count : Nat) (sc clip : Rect) :
+    Bool × Bool :=
+  let (_, inClip, clipped) := scanUnclippedAux insts sc clip first count 0 true
+  let ok := !clipped && count > 0
+  (ok, ok && inClip)
+
+/-- Reference quadratic `O(B * N)` draw-batch coalescer retained for differential spec & selftest parity (`W9-4`). -/
+def coalesceDrawOpsQuadraticRef (insts : Array GpuPrimRecord) (ops : Array RenderOp)
     (activeClip : Rect := ⟨0, 0, 0, 0⟩) : Array RenderOp := Id.run do
   let clip := if activeClip.isEmpty then
       insts.foldl (fun a r => if a.isEmpty then r.dst else a.union r.dst) (⟨0, 0, 0, 0⟩ : Rect)
@@ -160,6 +176,78 @@ def coalesceDrawOps (insts : Array GpuPrimRecord) (ops : Array RenderOp)
         | none => acc := acc.push op
       | none => acc := acc.push op
     | other => acc := acc.push other
+  return acc
+
+/-- Coalesce compatible adjacent instanced SDF draws in single-pass `O(N)` time (`W9-4`).
+Non-draw ops are barriers: a merge never crosses a layer, blur, or shadow, and never reorders past
+an intervening batch. By `rectInside_widenScissor_iff_inside_clip`, once two unclipped batches merge
+under `widenScissor sc1 sc2 clip`, the merged batch is unclipped iff every constituent `dst` also lies
+inside `clip`, so no `GpuPrimRecord` is ever re-scanned across chained scissor unions. -/
+def coalesceDrawOps (insts : Array GpuPrimRecord) (ops : Array RenderOp)
+    (activeClip : Rect := ⟨0, 0, 0, 0⟩) : Array RenderOp := Id.run do
+  let clip := if activeClip.isEmpty then
+      insts.foldl (fun a r => if a.isEmpty then r.dst else a.union r.dst) (⟨0, 0, 0, 0⟩ : Rect)
+    else activeClip
+  let mut acc : Array RenderOp := #[]
+  -- Lazy prefix scan state for `acc.back?` when it is `.drawBatch f1 c1 sc1`:
+  -- `[f1, f1 + topScanned)` are confirmed inside `sc1` (`topInClip` tracks `rectInside _ clip`),
+  -- and `topClipped` records that some instance in `[f1, f1 + c1)` failed `rectInside _ sc1`.
+  let mut topScanned : Nat := 0
+  let mut topInClip : Bool := true
+  let mut topClipped : Bool := false
+  for op in ops do
+    match op with
+    | .drawBatch f2 c2 sc2 =>
+      match acc.back? with
+      | some (.drawBatch f1 c1 sc1) =>
+        if f1 + c1 != f2 then
+          acc := acc.push op
+          topScanned := 0
+          topInClip := true
+          topClipped := false
+        else if sc1 == sc2 then
+          acc := acc.pop.push (.drawBatch f1 (c1 + c2) sc1)
+        else
+          let (scanned1, inClip1, clipped1) :=
+            if topClipped || topScanned >= c1 then (topScanned, topInClip, topClipped)
+            else scanUnclippedAux insts sc1 clip (f1 + topScanned) (c1 - topScanned) topScanned topInClip
+          topScanned := scanned1
+          topInClip := inClip1
+          topClipped := clipped1
+          let d1Ok := !topClipped && c1 > 0
+          if !d1Ok then
+            acc := acc.push op
+            topScanned := 0
+            topInClip := true
+            topClipped := false
+          else
+            let (d2Ok, d2InClip) := batchUnclippedBoth insts f2 c2 sc2 clip
+            if d2Ok then
+              let scNew := widenScissor sc1 sc2 clip
+              acc := acc.pop.push (.drawBatch f1 (c1 + c2) scNew)
+              if topInClip && d2InClip then
+                topScanned := c1 + c2
+                topInClip := true
+                topClipped := false
+              else
+                topScanned := 0
+                topInClip := false
+                topClipped := true
+            else
+              acc := acc.push op
+              topScanned := 0
+              topInClip := true
+              topClipped := c2 > 0
+      | _ =>
+        acc := acc.push op
+        topScanned := 0
+        topInClip := true
+        topClipped := false
+    | other =>
+      acc := acc.push other
+      topScanned := 0
+      topInClip := true
+      topClipped := false
   return acc
 
 /-- Purely lower a `Scene` into `GpuPrimRecord`s, `RoundedClipNode`s, and ordered `RenderOp`s. -/

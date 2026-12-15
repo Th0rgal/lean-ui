@@ -408,20 +408,26 @@ where
       | .resize w h =>
         let w1 := if w > 0 then w else rt.wayland.pendingW
         let h1 := if h > 0 then h else rt.wayland.pendingH
+        let changed := w1 != rt.wayland.pendingW || h1 != rt.wayland.pendingH
         let wl' := { rt.wayland with pendingW := w1, pendingH := h1 }
         let (bw, bh) := wl'.deviceBufferSize
         { rt with
           wayland := wl'
           activeScrollbarDrag := none
+          pressedEntity := if changed then none else rt.pressedEntity
+          lastImeRect := if changed then none else rt.lastImeRect
           forceFullRepaint := true
           damage := Damage.add rt.damage { x := 0, y := 0, w := (bw : Int), h := (bh : Int) } }
       | .scale s120 =>
         let sc := if s120 > 0 then s120 else 120
+        let changed := sc != rt.wayland.scale120
         let wl' := { rt.wayland with scale120 := sc }
         let (bw, bh) := wl'.deviceBufferSize
         { rt with
           wayland := wl'
           activeScrollbarDrag := none
+          pressedEntity := if changed then none else rt.pressedEntity
+          lastImeRect := if changed then none else rt.lastImeRect
           forceFullRepaint := true
           damage := Damage.add rt.damage { x := 0, y := 0, w := (bw : Int), h := (bh : Int) } }
       | .windowFocus f =>
@@ -438,6 +444,8 @@ where
                   damage := rt.damage.addHoverTransition rt.entityDeviceRect rt.hoveredEntity hit }
       | .pointerLeave =>
         { rt with hoveredEntity := none
+                  activeScrollbarDrag := none
+                  pressedEntity := none
                   damage := rt.damage.addHoverTransition rt.entityDeviceRect rt.hoveredEntity none }
       | .pointerButton px py button down =>
         if button != 0x110 then

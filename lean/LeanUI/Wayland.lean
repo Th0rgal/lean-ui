@@ -1141,12 +1141,28 @@ def stepWireEvent (c : WaylandClient) (ev : WlWireEvent) (nowMs : Nat := 0) : IO
         st := { st with xkbState := xkb }
     else if ev.opcode == 1 then
       if st.xkbState != 0 then
+        discard <| (try FFI.xkbModifiers st.xkbState 0 0 0 0 catch _ => pure 0)
         discard <| (try FFI.xkbModifiers st.xkbState 0 0 0 0x40000000 catch _ => pure 0)
-      st := { st with xkbComposing := false, fallbackDeadSym := none, repeatKey := none }
+      let heldCodes : List UInt32 := match ev.arg? 2 with
+        | some (WlWireArg.array bs) => decodeEnterKeycodes bs
+        | _ => []
+      let mut heldSyms : List (UInt32 × UInt32) := []
+      for kc in heldCodes do
+        let sym ← if st.xkbState != 0 then
+          let raw ← try FFI.xkbKey st.xkbState kc catch _ => pure ByteArray.empty
+          let pkt := decodeXkbKeyPacket raw
+          if pkt.composeStatus != 0 then
+            discard <| (try FFI.xkbModifiers st.xkbState 0 0 0 0x40000000 catch _ => pure 0)
+          pure (if pkt.keysym != 0 then pkt.keysym else fallbackEvdevKeysym kc)
+        else
+          pure (fallbackEvdevKeysym kc)
+        heldSyms := (kc, sym) :: heldSyms.filter (·.1 != kc)
+      st := { st with pressedKeysyms := heldSyms, suppressedKeys := [], xkbComposing := false, fallbackDeadSym := none, repeatKey := none }
       out := out.push (.modifiers 0)
       out := out.push (.windowFocus true)
     else if ev.opcode == 2 then
       if st.xkbState != 0 then
+        discard <| (try FFI.xkbModifiers st.xkbState 0 0 0 0 catch _ => pure 0)
         discard <| (try FFI.xkbModifiers st.xkbState 0 0 0 0x40000000 catch _ => pure 0)
       let wasComposing := st.xkbComposing || st.fallbackDeadSym.isSome
       st := { st with pressedKeysyms := [], suppressedKeys := [], xkbComposing := false, fallbackDeadSym := none, repeatKey := none }
@@ -1233,12 +1249,7 @@ def stepWireEvent (c : WaylandClient) (ev : WlWireEvent) (nowMs : Nat := 0) : IO
                             pressedKeysyms := st.pressedKeysyms.filter (·.1 != key),
                             repeatKey := nextRep }
           else
-            let fallbackSym : UInt32 :=
-              if key == 42 then 0xffe1 else if key == 54 then 0xffe2
-              else if key == 29 then 0xffe3 else if key == 97 then 0xffe4
-              else if key == 56 then 0xffe9 else if key == 100 then 0xffea
-              else if key == 125 then 0xffeb else if key == 126 then 0xffec
-              else key
+            let fallbackSym := fallbackEvdevKeysym key
             let sym := ((st.pressedKeysyms.find? (·.1 == key)).map (·.2)).getD fallbackSym
             st := { st with pressedKeysyms := st.pressedKeysyms.filter (·.1 != key), repeatKey := nextRep }
             out := out.push (.key sym 0 keyState)

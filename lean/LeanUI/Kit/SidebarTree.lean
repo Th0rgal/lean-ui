@@ -209,13 +209,19 @@ def renameGraphemeStopsAux (chars : Array Char) (avgCharPx : Nat) (idx curX : Na
       if nxt ≤ idx then [(chars.size, curX)]
       else (idx, curX) :: renameGraphemeStopsAux chars avgCharPx nxt (curX + adv) fuel
 
-/-- Select the stop `(scalarIdx, xSub)` nearest `targetSub` (ties at midpoint advance rightward via `x > bestX`),
+/-- Select the stop `(scalarIdx, xSub)` nearest `targetSub` (ties at midpoint advance rightward via
+`x > bestX`, and equal-`x` ties from zero-advance combining marks resolve forward via `s > bestIdx`, `W9-3a`),
 snapping the result to a valid UAX #29 extended-grapheme boundary in `chars`. -/
-def nearestRenameGraphemeStopAux (targetSub bestIdx bestX bestDist : Nat) : List (Nat × SubPx) → Nat
+def nearestRenameGraphemeStopAux (targetSub bestIdx bestX bestDist : Nat)
+    (stops : List (Nat × SubPx)) : Nat :=
+  match stops with
   | [] => bestIdx
   | (s, x) :: rest =>
     let dist := max x targetSub - min x targetSub
-    if dist < bestDist || (dist == bestDist && x > bestX) then
+    let better :=
+      dist < bestDist ||
+      (dist == bestDist && (x > bestX || (x == bestX && s > bestIdx)))
+    if better then
       nearestRenameGraphemeStopAux targetSub s x dist rest
     else
       nearestRenameGraphemeStopAux targetSub bestIdx bestX bestDist rest
@@ -314,20 +320,98 @@ def renameVisibleWindow (chars : Array Char) (cursor : Nat) (innerWSub : SubPx)
       let end1 := renameWindowFwdAux chars avgCharPx cur used1 scrolledBudget (n - cur)
       (s1, end1, s1 > 0)
 
+/-- Outer horizontal field padding (`4px` with `selectAll` pill, `6px` in normal editing, `W9-3`). -/
+@[inline] def renameOuterPadPx (selectAllPill : Bool) : Nat :=
+  if selectAllPill then 4 else 6
+
+/-- Inner horizontal `selectAll` pill padding (`2px` when active, `0px` otherwise, `W9-3`). -/
+@[inline] def renamePillPadPx (selectAllPill : Bool) : Nat :=
+  if selectAllPill then 2 else 0
+
+/-- Left logical-pixel inset (`6px`) from the `buildInlineRenameField` outer border to glyph `0`,
+invariant across both `selectAll` (`4px` outer padding + `2px` pill padding) and editing (`6px` outer padding, `W9-3`). -/
+@[inline] def renameTextOriginPx (selectAllPill : Bool) : Nat :=
+  renameOuterPadPx selectAllPill + renamePillPadPx selectAllPill
+
 /-- Position the `InlineRenameState` caret by clicking at field-relative pixel `relXPx`
-    (`Bug L6`, Wave 7 `W7-3` & Wave 8 `W8-3` cure: UAX #29 grapheme-cluster-aligned proportional `SubPx`
-    stops anchored at the active `renameVisibleWindow` offset with matched `renameEllipsisAdvanceSub`). -/
+    (`Bug L6`, Wave 7 `W7-3`, Wave 8 `W8-3` & Wave 9 `W9-3` cure: UAX #29 grapheme-cluster-aligned
+    proportional `SubPx` stops anchored at `renameTextOriginPx` and `renameVisibleWindow`). -/
 def clickAtPx (ir : InlineRenameState) (relXPx : Int) (avgCharPx : Nat := 7)
     (innerWSub : SubPx := defaultRenameInnerWSub) : InlineRenameState :=
   let chars := ir.text.toList.toArray
   if chars.isEmpty then { ir with cursor := 0, selectAll := false }
   else
+    let showPill := ir.selectAll && !ir.text.isEmpty && ir.preedit.isEmpty
     let (winStart, _, hasEll) :=
       if ir.selectAll && ir.preedit.isEmpty then (0, chars.size, false)
       else renameVisibleWindow chars ir.cursor innerWSub ir.preedit.length avgCharPx
     let baseX : SubPx := if hasEll then renameEllipsisAdvanceSub avgCharPx else 0
     let stops := renameGraphemeStopsAux chars avgCharPx winStart baseX (chars.size - winStart)
-    let relSub : Int := (relXPx - 6) * Int.ofNat subPerPx
+    let relSub : Int := (relXPx - Int.ofNat (renameTextOriginPx showPill)) * Int.ofNat subPerPx
+    clickAtStops ir relSub stops
+
+/-- Subdivide multi-grapheme ligature `innerStops` (e.g. `"->"`) proportionally across `adv`,
+clamping to `cap` (`min chars.size winEnd`) and snapping every stop to a UAX #29 boundary (`W9-3`). -/
+def expandLigatureInnerStopsAux (chars : Array Char) (cap runBase x0 adv m step : Nat)
+    (inner : List Nat) : List (Nat × SubPx) :=
+  match inner with
+  | [] => []
+  | s :: ss =>
+    let bnd := snapToGraphemeStart chars (min cap (runBase + s))
+    (bnd, x0 + (adv * step) / m) ::
+      expandLigatureInnerStopsAux chars cap runBase x0 adv m (step + 1) ss
+
+/-- Pair each glyph in `runs` with its additive base scalar offset: `0` when `r.editorStart.isSome`
+(because `Kit.Shaper` and `Widgets.Composer` pre-shift `cluster` and `innerStops` by `editorStart`),
+or the running `curStart` across unindexed (`editorStart = none`) runs (`W9-3` quorum `S1-1` cure). -/
+def tagShapedRunsAux (curStart : Nat) (runs : List InlineRun) : List (Nat × ShapedGlyph) :=
+  match runs with
+  | [] => []
+  | r :: rs =>
+    let runBase := if r.editorStart.isSome then 0 else curStart
+    let nextStart :=
+      r.editorStart.getD curStart + r.effectiveScalarLen + (if r.hardBreakAfter then 1 else 0)
+    r.glyphs.map (fun g => (runBase, g)) ++ tagShapedRunsAux nextStart rs
+
+/-- Accumulate deduplicated UAX #29 grapheme-aligned `(scalarIdx, xSub)` caret stops from
+`(runBase, ShapedGlyph)` pairs, clamping every stop to `min chars.size winEnd`, coalescing
+multi-glyph clusters (such as zero-advance combining marks), and subdividing ligature `innerStops` (`W9-3`). -/
+def stopsFromTaggedGlyphsAux (chars : Array Char) (winEnd : Nat) (curX : SubPx)
+    (prevBnd : Option Nat) (tagged : List (Nat × ShapedGlyph)) : List (Nat × SubPx) :=
+  let cap := min chars.size winEnd
+  match tagged with
+  | [] =>
+    let endBnd := snapToGraphemeStart chars cap
+    if prevBnd == some endBnd then [] else [(endBnd, curX)]
+  | (runBase, g) :: rest =>
+    let bndIdx := snapToGraphemeStart chars (min cap (runBase + g.cluster))
+    let headStop := if prevBnd == some bndIdx then [] else [(bndIdx, curX)]
+    let innerList :=
+      if g.innerStops.isEmpty then []
+      else expandLigatureInnerStopsAux chars cap runBase curX g.xAdvance (g.innerStops.length + 1) 1 g.innerStops
+    let lastBnd := match innerList.reverse with
+      | (b, _) :: _ => some b
+      | [] => some bndIdx
+    headStop ++ innerList ++
+      stopsFromTaggedGlyphsAux chars winEnd (curX + g.xAdvance) lastBnd rest
+
+/-- Build UAX #29 grapheme-aligned `(scalarIdx, xSub)` stops from shaped `InlineRun`s, honoring
+both pre-shifted `InlineRun.editorStart` runs and unindexed run lists, ligature `innerStops`,
+and upper window bound `winEnd` (`W9-3`). -/
+def stopsFromShapedRuns (chars : Array Char) (winStart : Nat) (baseX : SubPx)
+    (runs : List InlineRun) (winEnd : Option Nat := none) : List (Nat × SubPx) :=
+  let tagged := tagShapedRunsAux winStart runs
+  stopsFromTaggedGlyphsAux chars (winEnd.getD chars.size) baseX none tagged
+
+/-- Position the `InlineRenameState` caret using exact HarfBuzz-shaped `InlineRun` advances (`W9-3`). -/
+def clickAtShapedRuns (ir : InlineRenameState) (relXPx : Int) (runs : List InlineRun)
+    (winStart : Nat := 0) (baseX : SubPx := 0) (winEnd : Option Nat := none) : InlineRenameState :=
+  let chars := ir.text.toList.toArray
+  if chars.isEmpty then { ir with cursor := 0, selectAll := false }
+  else
+    let showPill := ir.selectAll && !ir.text.isEmpty && ir.preedit.isEmpty
+    let stops := stopsFromShapedRuns chars winStart baseX runs winEnd
+    let relSub : Int := (relXPx - Int.ofNat (renameTextOriginPx showPill)) * Int.ofNat subPerPx
     clickAtStops ir relSub stops
 
 /-- Outcome of a key press inside the inline rename box. -/
@@ -481,13 +565,17 @@ def buildInlineRenameField (theme : LeanUI.Theme) (availW : SubPx) (ir : InlineR
       (BoxStyle.row 0 |>.withFixedSize (pxToSub 2) (pxToSub 15))
       pal.accent (CornerRadii.uniform (pxToSub 1)) BorderStyle.none []
   let innerW := InlineRenameState.renameFieldInnerWSub availW
+  let showSelectAllPill := ir.selectAll && !ir.text.isEmpty && ir.preedit.isEmpty
+  let outerPadX : SubPx := pxToSub (InlineRenameState.renameOuterPadPx showSelectAllPill)
+  let pillPadX : SubPx := pxToSub (InlineRenameState.renamePillPadPx showSelectAllPill)
+  let boxW : SubPx := innerW + 2 * pillPadX
   let content : List WidgetNode :=
-    if ir.selectAll && !ir.text.isEmpty && ir.preedit.isEmpty then
+    if showSelectAllPill then
       [WidgetNode.rrect
-        (BoxStyle.row 0 |>.withAlign .center |>.withPadding (Edges.xy (pxToSub 2) 0))
+        (BoxStyle.row 0 |>.withAlign .center |>.withPadding (Edges.xy pillPadX 0))
         pal.accentMuted (CornerRadii.uniform (pxToSub 3)) BorderStyle.none
         [WidgetNode.text
-          { (BoxStyle.row 0 |>.withFixedSize (if innerW > pxToSub 4 then innerW - pxToSub 4 else innerW) (pxToSub 18)) with clip := true }
+          { (BoxStyle.row 0 |>.withFixedSize innerW (pxToSub 18)) with clip := true }
           (pxToSub 18) [unshapedRun txtStyle ir.text]]]
     else
       let cs := ir.text.toList
@@ -506,13 +594,13 @@ def buildInlineRenameField (theme : LeanUI.Theme) (availW : SubPx) (ir : InlineR
     WidgetNode.rrect
       (BoxStyle.row 0
         |>.withAlign .center
-        |>.withPadding (Edges.xy (pxToSub 6) 0)
+        |>.withPadding (Edges.xy outerPadX 0)
         |>.withFixedSize availW (pxToSub 24))
       pal.surface
       (CornerRadii.uniform (pxToSub 7))
       (BorderStyle.uniform theme.borderWidth pal.borderStrong)
       [WidgetNode.box
-        { (BoxStyle.row 0 |>.withAlign .center |>.withFixedSize innerW (pxToSub 18)) with clip := true }
+        { (BoxStyle.row 0 |>.withAlign .center |>.withFixedSize boxW (pxToSub 18)) with clip := true }
         content]
       (some inlineRenameHitId)
 

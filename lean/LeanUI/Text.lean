@@ -349,7 +349,8 @@ def maxShapeCacheBytes : Nat := 128
 def maxResolvedRuns : Nat := 512
 
 /-- O(1) lookup key for `GlyphAtlasCache.resolvedMap` (color/underline applied on hit).
-Includes both `fontId` and `face` so font close/reopen pointer reuse never collides (`W8-1a`). -/
+Includes both `fontId` and `face` so font close/reopen pointer reuse never collides (`W8-1a`),
+plus `producer` (`0` = `Kit.Shaper` scalar-indexed runs, `1` = `LeanUIDemo` byte-cluster runs, `W9-4`). -/
 structure ResolvedRunKey where
   fontId : Nat := 0
   face : USize
@@ -357,6 +358,7 @@ structure ResolvedRunKey where
   sizeSub : SubPx
   text : String
   features : String := ""
+  producer : UInt8 := 0
   deriving DecidableEq, BEq, Hashable, Repr, Inhabited
 
 /-- Short label with atlas-resolved glyph positions, scoped to the owning atlas. -/

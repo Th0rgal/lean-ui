@@ -86,16 +86,29 @@ def parseDesktopArgs (args : List String) : DesktopCliConfig :=
 (updating `GlyphAtlasCache`), or synthesize deterministic fallback `InlineRun` advances when
 running without a font face. -/
 def shapeDesktopRuns (ac : Text.GlyphAtlasCache) (font : Text.FontHandle)
-    (scale120 : Nat) (style : TextStyle) (text : String) :
+    (scale120 : Nat) (style : TextStyle) (text : String) (features : String := "") :
     IO (Text.GlyphAtlasCache × List InlineRun) := do
   if text.isEmpty then
     return (ac, [])
   let devSize64 : UInt32 := ((style.sizeSub * scale120 + scaleDen / 2) / scaleDen).toUInt32
   if font.facePtr != 0 then
-    -- W1-C: bounded shaped-run LRU (`GlyphAtlasCache.shapedRuns`, cap 1024) instead of the uncached FFI leaf.
-    let (acCached, shaped) ← Text.shapeTextCached ac font devSize64 text ""
+    let cacheable := text.utf8ByteSize ≤ Text.maxShapeCacheBytes
+    let rkey : Text.ResolvedRunKey := {
+      fontId := font.fontId
+      face := font.facePtr
+      scale := scale120
+      sizeSub := style.sizeSub
+      text := text
+      features := features
+      producer := 1
+    }
+    if cacheable then
+      if let some cachedRun := ac.resolvedMap.get? rkey then
+        return ({ ac with shapeHits := ac.shapeHits + 1 }, [{ cachedRun with style := style }])
+    -- W1-C / W9-4: bounded shaped-run LRU + O(1) `resolvedMap` memoization with `Array.push` accumulation.
+    let (acCached, shaped) ← Text.shapeTextCached ac font devSize64 text features
     let mut curAc := acCached
-    let mut glyphs : List ShapedGlyph := []
+    let mut glyphs : Array ShapedGlyph := Array.mkEmpty shaped.size
     let scDen : Int := scaleDen
     let scNum : Int := if scale120 == 0 then 120 else scale120
     for sg in shaped do
@@ -112,18 +125,26 @@ def shapeDesktopRuns (ac : Text.GlyphAtlasCache) (font : Text.FontHandle)
         xOffset := xOffSub
         yOffset := yOffSub
         atlasSrc := entry.uv
+        atlasPage := entry.page
         sizePx := (entry.uv.w.toNat, entry.uv.h.toNat)
         bearingPx := (entry.bearingX, entry.bearingY)
         isColor := entry.isColor
       }
-      glyphs := glyphs ++ [g]
+      glyphs := glyphs.push g
     let run : InlineRun := {
-      glyphs := glyphs
+      glyphs := glyphs.toList
       style := style
       allowBreakAfter := true
       hardBreakAfter := false
     }
-    return (curAc, [run])
+    let nextAc :=
+      if !cacheable then curAc
+      else
+        let baseMap :=
+          if curAc.resolvedMap.size ≥ Text.maxResolvedRuns then ({} : Std.HashMap Text.ResolvedRunKey InlineRun)
+          else curAc.resolvedMap
+        { curAc with resolvedMap := baseMap.insert rkey run }
+    return (nextAc, [run])
   else
     return (ac, [overlaySynthRun style text])
 

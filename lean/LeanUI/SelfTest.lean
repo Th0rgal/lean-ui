@@ -680,6 +680,98 @@ def wave8ShaperPasteNavSelfTest : IO Unit := do
     throw (IO.userError s!"Wave 8 W8-5 seat hotplug failed: ptr={wlHot1.window.pointer} kbd={wlHot1.window.keyboard} evs={hotEvs.size}")
   IO.println "lean-ui self-test: Wave 8 OpenType feature/resolvedMap cache, multi-run ellipsis, input windowing, CRLF/nav & seat hotplug"
 
+/-- Wave 9 end-to-end verification (`W9-1`..`W9-4`):
+    1. `W9-1`: `.pointerLeave` cancels `activeScrollbarDrag` & `pressedEntity`, and `.scale` / `.resize`
+       changes invalidate `lastImeRect` so `zwp_text_input_v3` re-syncs immediately.
+    2. `W9-2`: `Wayland.stepWireEvent` decodes `wl_keyboard.enter` held keys (`KEY_LEFTMETA = 125`)
+       without spurious presses and resolves subsequent `wl_keyboard.key(released)` to `0xffeb` (`Super_L`).
+    3. `W9-3`: `InlineRenameState.renameTextOriginPx` stays at `6px` across `selectAll`, and
+       `clickAtShapedRuns` maps proportional HarfBuzz advances onto exact UAX #29 boundaries.
+    4. `W9-4`: Single-pass `O(N)` `Vk.coalesceDrawOps` matches `Vk.coalesceDrawOpsQuadraticRef` bit-for-bit
+       across a 64-clip mixed scene (with clipped-overflow and `backdropBlur` barriers). -/
+def wave9PointerScaleCoalesceSelfTest : IO Unit := do
+  -- W9-1: `.pointerLeave` clears phantom scrollbar drag & press; `.scale` clears stale `lastImeRect`.
+  let geom := (scrollbarGeometry ⟨0, 0, 6400, 6400⟩ 12800 0).getD default
+  let rt0 : Runtime.RuntimeState Int := {
+    app := 0
+    wayland := { scale120 := 120, pendingW := 800, pendingH := 600 }
+    activeScrollbarDrag := some { regionId := 9, grabOffsetSub := 0, lastPy := 0, geom }
+    pressedEntity := some 4
+    lastImeRect := some ⟨50, 80, 120, 22⟩
+  }
+  let onEv (s : Int) (ev : Event) : Int × Damage :=
+    match ev with | .scrollTo _ off => (Int.ofNat off, none) | _ => (s, none)
+  let rtLeave := (rt0.stepEvent onEv .pointerLeave).stepEvent onEv (.pointerMove 120 2560)
+  let rtScale := rt0.stepEvent onEv (.scale 192)
+  unless rtLeave.activeScrollbarDrag.isNone && rtLeave.pressedEntity.isNone && rtLeave.app == 0 &&
+      rtScale.lastImeRect.isNone && rtScale.wayland.scale120 == 192 do
+    throw (IO.userError s!"Wave 9 W9-1 pointerLeave/scale hygiene failed: app={rtLeave.app} ime={reprStr rtScale.lastImeRect}")
+  -- W9-2: `wl_keyboard.enter` held `KEY_LEFTMETA = 125` -> release `125` -> `.key 0xffeb _ .released`.
+  let wl0 : Wayland.WaylandClient := { headless := true }
+  let enterEv : Wayland.WlWireEvent := {
+    tag := Wayland.tagKeyboard, proxy := 0, opcode := 1,
+    args := #[.uint 1, .uint 10, .array (ByteArray.mk #[125, 0, 0, 0])]
+  }
+  let (wl1, enterOut) ← Wayland.stepWireEvent wl0 enterEv 100
+  let relEv : Wayland.WlWireEvent := {
+    tag := Wayland.tagKeyboard, proxy := 0, opcode := 3,
+    args := #[.uint 2, .uint 120, .uint 125, .uint 0]
+  }
+  let (wl2, relOut) ← Wayland.stepWireEvent wl1 relEv 120
+  let gotSuperRel := relOut.any fun
+    | .key 0xffeb _ .released => true
+    | _ => false
+  unless enterOut.size == 2 && wl1.pressedKeysyms == [(125, 0xffeb)] && wl2.pressedKeysyms.isEmpty && gotSuperRel do
+    throw (IO.userError s!"Wave 9 W9-2 wl_keyboard.enter held-keys failed: enter={enterOut.size} syms={reprStr wl1.pressedKeysyms}")
+  -- W9-3: `renameTextOriginPx` invariant `6px` + `clickAtShapedRuns` on `"iiiiW\u0301"`, `"a->b"` ligature & multi-run `editorStart`.
+  let ir0 := Kit.SidebarTree.InlineRenameState.start "row1" "iiiiW\u0301"
+  let mkSG (cid advPx : Nat) : ShapedGlyph := { glyphId := cid + 1, cluster := cid, xAdvance := pxToSub advPx }
+  let sRun : InlineRun := { glyphs := [mkSG 0 3, mkSG 1 3, mkSG 2 3, mkSG 3 3, mkSG 4 12, mkSG 5 0] }
+  let irClicked := ir0.clickAtShapedRuns 18 [sRun]
+  let irEnd := ir0.clickAtShapedRuns 32 [sRun]
+  let irLig := Kit.SidebarTree.InlineRenameState.start "row2" "a->b"
+  let ligRun : InlineRun := {
+    glyphs := [
+      mkSG 0 7,
+      { glyphId := 50, cluster := 1, xAdvance := pxToSub 14, innerStops := [2] },
+      mkSG 3 7
+    ]
+  }
+  let irMidLig := irLig.clickAtShapedRuns 20 [ligRun]
+  let irMulti := Kit.SidebarTree.InlineRenameState.start "row3" "ab cd"
+  -- Pre-shifted `editorStart := some 3` (matching `Kit.Shaper` / `Widgets.Composer` additive-once convention)
+  -- AND unindexed `editorStart := none` multi-run list: both must map `relXPx = 31` onto scalar `4`!
+  let multiRunsIndexed : List InlineRun := [
+    { editorStart := some 0, scalarLen := some 3, glyphs := [mkSG 0 7, mkSG 1 7, mkSG 2 4] },
+    { editorStart := some 3, scalarLen := some 2, glyphs := [mkSG 3 7, mkSG 4 7] }
+  ]
+  let multiRunsUnindexed : List InlineRun := [
+    { scalarLen := some 3, glyphs := [mkSG 0 7, mkSG 1 7, mkSG 2 4] },
+    { scalarLen := some 2, glyphs := [mkSG 0 7, mkSG 1 7] }
+  ]
+  let irMultiIdx := irMulti.clickAtShapedRuns 31 multiRunsIndexed
+  let irMultiUnidx := irMulti.clickAtShapedRuns 31 multiRunsUnindexed
+  unless Kit.SidebarTree.InlineRenameState.renameTextOriginPx true == 6 &&
+      Kit.SidebarTree.InlineRenameState.renameTextOriginPx false == 6 &&
+      irClicked.cursor == 4 && irEnd.cursor == 6 && !irClicked.selectAll &&
+      irMidLig.cursor == 2 && irMultiIdx.cursor == 4 && irMultiUnidx.cursor == 4 do
+    throw (IO.userError s!"Wave 9 W9-3 InlineRename shaped stops failed: c1={irClicked.cursor} c2={irEnd.cursor} lig={irMidLig.cursor} idx={irMultiIdx.cursor} unidx={irMultiUnidx.cursor}")
+  -- W9-4: Single-pass `O(N)` `Vk.coalesceDrawOps` matches `Vk.coalesceDrawOpsQuadraticRef` on 64-clip mixed scene.
+  let mut insts : Array Vk.GpuPrimRecord := #[]
+  let mut ops : Array Vk.RenderOp := #[]
+  for i in [0 : 64] do
+    let sc : Rect := ⟨Int.ofNat ((i % 16) * 24), Int.ofNat ((i / 16) * 24), 20, 20⟩
+    let dst : Rect := if i == 23 then ⟨sc.x - 4, sc.y, 28, 20⟩ else ⟨sc.x + 2, sc.y + 2, 14, 14⟩
+    insts := insts.push { dst, uv := ⟨0, 0, 0, 0⟩, clip := sc, radii := (0, 0, 0, 0), colorRGBA := 0xFFFFFFFF, kind := 0 }
+    if i == 41 then ops := ops.push (.backdropBlur 8)
+    ops := ops.push (.drawBatch i 1 sc)
+  let vpClip : Rect := ⟨0, 0, 360, 120⟩
+  let fastOps := Vk.coalesceDrawOps insts ops vpClip
+  let refOps := Vk.coalesceDrawOpsQuadraticRef insts ops vpClip
+  unless fastOps == refOps && fastOps.size < ops.size do
+    throw (IO.userError s!"Wave 9 W9-4 coalesceDrawOps parity failed: fast={fastOps.size} ref={refOps.size}")
+  IO.println "lean-ui self-test: Wave 9 pointerLeave/scale hygiene, wl_keyboard.enter held-keys, InlineRename shaped stops & O(N) coalesceDrawOps"
+
 end LeanUI.SelfTest
 
 def main : IO UInt32 := do
@@ -699,6 +791,7 @@ def main : IO UInt32 := do
     LeanUI.SelfTest.wave6ReliabilityAndShadowSelfTest
     LeanUI.SelfTest.wave7KitComposerCacheSelfTest
     LeanUI.SelfTest.wave8ShaperPasteNavSelfTest
+    LeanUI.SelfTest.wave9PointerScaleCoalesceSelfTest
     LeanUI.SelfTest.indexedLruSelfTest
     LeanUI.jsonSelfTest
     LeanUI.WebView.selfTest
