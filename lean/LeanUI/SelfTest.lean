@@ -772,6 +772,79 @@ def wave9PointerScaleCoalesceSelfTest : IO Unit := do
     throw (IO.userError s!"Wave 9 W9-4 coalesceDrawOps parity failed: fast={fastOps.size} ref={refOps.size}")
   IO.println "lean-ui self-test: Wave 9 pointerLeave/scale hygiene, wl_keyboard.enter held-keys, InlineRename shaped stops & O(N) coalesceDrawOps"
 
+def wave10CommandPaletteLruCoalesceSelfTest : IO Unit := do
+  -- W10-1: CommandPalette mid-query caret, word jumps, CRLF/tab paste, forward Delete, clickAtPx & UTF-8 applyImeBatch
+  let p0 := (({} : Kit.CommandPalette.PaletteState).openFresh).insertText "kyoto notes"
+  let (p1, _, _) := p0.onKey #[] 0xff51 2
+  let p2 := p1.insertText "dawn "
+  let (p3, _, _) := p2.onKey #[] 0xffff 2
+  let pPaste := (({} : Kit.CommandPalette.PaletteState).openFresh).insertText "alpha\r\nbeta\tgamma"
+  let pClick6 := (({} : Kit.CommandPalette.PaletteState).openFresh.insertText "iiiiiiWWWW").clickAtPx 30
+  let pClick7 := (({} : Kit.CommandPalette.PaletteState).openFresh.insertText "iiiiiiWWWW").clickAtPx 32
+  let pIme := ({ isOpen := true, query := "café bar", cursor := some 4 } :
+    Kit.CommandPalette.PaletteState).applyImeBatch 2 0 "e" "´"
+  let pImeSel := ({ isOpen := true, query := "hello", selectedAll := true } :
+    Kit.CommandPalette.PaletteState).applyImeBatch 1 0 "x" ""
+  let pZalgo := (({} : Kit.CommandPalette.PaletteState).openFresh).insertText
+    (String.ofList (List.replicate 250 '\u0301'))
+  let pAtCap := ({ isOpen := true, query := String.ofList (List.replicate 240 'a') } :
+    Kit.CommandPalette.PaletteState).insertText "\u0301"
+  let irIme := ({ rowId := "r", original := "a界z", text := "a界z", cursor := 2, selectAll := false } :
+    Kit.SidebarTree.InlineRenameState).applyImeBatch 3 0 "é" ""
+  unless p2.query == "kyoto dawn notes" && p3.query == "kyoto dawn " && p3.cursor.isNone &&
+      pPaste.query == "alpha beta gamma" && pClick6.effectiveCursor == 6 && pClick7.effectiveCursor == 7 &&
+      pIme.query == "cafe bar" && pIme.preedit == "´" && pImeSel.query == "x" &&
+      pZalgo.query.toList.length == 240 && pAtCap.query.toList.length == 240 &&
+      irIme.text == "aéz" do
+    throw (IO.userError s!"Wave 10 W10-1 CommandPalette/IME failed: p2={reprStr p2.query} p3={reprStr p3.query} paste={reprStr pPaste.query} c6={pClick6.effectiveCursor} c7={pClick7.effectiveCursor}")
+  -- W10-2: 2-generation zero-allocation `GlyphAtlasCache` resolved-run cache survives cyclic rollover (`cap = 3`)
+  let mkKey (idx : Nat) : Text.ResolvedRunKey :=
+    { fontId := 11, face := 0x1000, scale := 192, sizeSub := pxToSub 13, text := s!"lbl-{idx}" }
+  let mkRun (adv : SubPx) : InlineRun :=
+    { scalarLen := some 5, glyphs := [{ glyphId := 65, cluster := 0, xAdvance := adv }] }
+  let hiStyle : TextStyle := { color := 0xAABBCCFF, sizeSub := pxToSub 13, lineHeightSub := pxToSub 18 }
+  let mut ac : Text.GlyphAtlasCache := {}
+  ac := ((ac.insertResolvedRun (mkKey 1) (mkRun 300) 3).insertResolvedRun (mkKey 2) (mkRun 320) 3).insertResolvedRun (mkKey 3) (mkRun 340) 3
+  -- Inserting `k4` at `cap = 3` rotates `{k1, k2, k3}` into `resolvedPrevMap` instead of wiping hot keys
+  ac := ac.insertResolvedRun (mkKey 4) (mkRun 360) 3
+  let some (acHit, rHit) := ac.lookupResolvedRun (mkKey 1) hiStyle 3
+    | throw (IO.userError "Wave 10 W10-2 lookupResolvedRun missed hot k1 across rollover")
+  ac := acHit
+  unless rHit.style.color == 0xAABBCCFF && ac.shapeHits == 1 && ac.resolvedMap.size == 2 &&
+      ac.resolvedMap.contains (mkKey 1) && ac.resolvedMap.contains (mkKey 4) &&
+      ac.resolvedPrevMap.size == 3 do
+    throw (IO.userError s!"Wave 10 W10-2 ResolvedRun 2-gen cache failed: young={ac.resolvedMap.size} old={ac.resolvedPrevMap.size}")
+  -- W10-3: Global non-adjacent bidi cluster stop deduplication in `stopsFromShapedRunsBidi`
+  let bidiChars := "אבג.md".toList.toArray
+  let mkG (cid advPx : Nat) : ShapedGlyph := { glyphId := cid + 10, cluster := cid, xAdvance := pxToSub advPx }
+  let bidiRun : InlineRun := { glyphs := [mkG 2 8, mkG 1 8, mkG 0 8, mkG 2 0, mkG 3 4, mkG 4 9, mkG 5 8] }
+  let bidiStops := Kit.SidebarTree.InlineRenameState.stopsFromShapedRunsBidi bidiChars 0 0 [bidiRun] none
+  unless bidiStops.length == 7 && (bidiStops.map Prod.fst).count 2 == 1 do
+    throw (IO.userError s!"Wave 10 W10-3 bidi stop dedup failed: len={bidiStops.length}")
+  -- W10-4: Tight-`activeClip` drawBatch coalescer equivalence (`Vk.coalesceDrawOps == Vk.coalesceDrawOpsQuadraticRef`)
+  let sc1 : Rect := ⟨10, 10, 40, 20⟩
+  let sc2 : Rect := ⟨60, 10, 40, 20⟩
+  let sc3 : Rect := ⟨15, 30, 30, 15⟩
+  let tightClip : Rect := ⟨0, 0, 90, 50⟩
+  let mkInst (r c : Rect) : Vk.GpuPrimRecord :=
+    { dst := r, uv := ⟨0, 0, 0, 0⟩, clip := c, radii := (0, 0, 0, 0),
+      colorRGBA := 0xFFFFFFFF, kind := 0 }
+  let cInsts : Array Vk.GpuPrimRecord := #[
+    mkInst ⟨12, 12, 20, 10⟩ sc1,
+    mkInst ⟨64, 12, 30, 10⟩ sc2,
+    mkInst ⟨20, 32, 20, 10⟩ sc3
+  ]
+  let cOps : Array Vk.RenderOp := #[
+    .drawBatch 0 1 sc1,
+    .drawBatch 1 1 sc2,
+    .drawBatch 2 1 sc3
+  ]
+  let cFast := Vk.coalesceDrawOps cInsts cOps tightClip
+  let cRef := Vk.coalesceDrawOpsQuadraticRef cInsts cOps tightClip
+  unless cFast == cRef && cFast.size == 2 do
+    throw (IO.userError s!"Wave 10 W10-4 tight-clip coalesce failed: fast={cFast.size} ref={cRef.size}")
+  IO.println "lean-ui self-test: Wave 10 CommandPalette mid-query caret/paste/IME, ResolvedRun 2-gen zero-alloc cache, cluster stop dedup & universal O(N) coalesce"
+
 end LeanUI.SelfTest
 
 def main : IO UInt32 := do
@@ -792,6 +865,7 @@ def main : IO UInt32 := do
     LeanUI.SelfTest.wave7KitComposerCacheSelfTest
     LeanUI.SelfTest.wave8ShaperPasteNavSelfTest
     LeanUI.SelfTest.wave9PointerScaleCoalesceSelfTest
+    LeanUI.SelfTest.wave10CommandPaletteLruCoalesceSelfTest
     LeanUI.SelfTest.indexedLruSelfTest
     LeanUI.jsonSelfTest
     LeanUI.WebView.selfTest

@@ -345,8 +345,8 @@ def rasterizeIcon (paths : List (List (Int × Int))) (size : Nat)
 Longer strings (such as growing streaming replies) bypass caching to prevent thrashing. -/
 def maxShapeCacheBytes : Nat := 128
 
-/-- Maximum retained atlas-resolved short-label runs per `GlyphAtlasCache`. -/
-def maxResolvedRuns : Nat := 512
+/-- Maximum retained atlas-resolved short-label runs per `GlyphAtlasCache` (`W10-2` bounded LRU). -/
+def maxResolvedRuns : Nat := 1024
 
 /-- O(1) lookup key for `GlyphAtlasCache.resolvedMap` (color/underline applied on hit).
 Includes both `fontId` and `face` so font close/reopen pointer reuse never collides (`W8-1a`),
@@ -402,6 +402,11 @@ structure GlyphAtlasCache where
   missingCharsets : Array String := #[]
   resolved : Array ResolvedRun := #[]
   resolvedMap : Std.HashMap ResolvedRunKey InlineRun := {}
+  /-- Previous generation of `resolvedMap` (`W10-2` 2-generation zero-allocation cache):
+  hits in `resolvedMap` are read-only `O(1)` (`0` allocations), while generation rollover at `cap`
+  rotates `resolvedPrevMap := resolvedMap` so hot chrome labels survive cyclic scans (`workingSet > cap`)
+  and promote back to `resolvedMap` on hit without re-running HarfBuzz FFI. -/
+  resolvedPrevMap : Std.HashMap ResolvedRunKey InlineRun := {}
   hits : Nat := 0
   misses : Nat := 0
   /-- Bounded vector-icon / diagram-lane rasterisation telemetry. -/
@@ -475,6 +480,7 @@ def resetAll (ac : GlyphAtlasCache) : GlyphAtlasCache :=
     cacheMapSynced := true
     resolved := #[]
     resolvedMap := {}
+    resolvedPrevMap := {}
     pendingUploads := none
     gpuDirtyRects := #[]
     generation := ac.generation + 1 }
@@ -567,6 +573,58 @@ def getOrRasterizeIcon (ac : GlyphAtlasCache) (paths : List (List (Int × Int)))
         iconRasterMisses := ac'.iconRasterMisses + 1
         iconRasterPixels := ac'.iconRasterPixels + px
         maxIconRasterPixels := max ac'.maxIconRasterPixels px }, entry)
+
+/-- Generic 2-generation `O(1)` insert: inserts into `young` when `key ∈ young` or `young.size < cap`,
+or rotates `old := young` and starts a fresh `young` generation when `young.size ≥ cap` (`W10-2`). -/
+def insertTwoGenMap {α β : Type} [BEq α] [Hashable α] (cap : Nat)
+    (young old : Std.HashMap α β) (key : α) (val : β) :
+    Std.HashMap α β × Std.HashMap α β :=
+  if cap == 0 then ({}, {})
+  else if young.contains key || young.size < cap then
+    (young.insert key val, old)
+  else
+    (({} : Std.HashMap α β).insert key val, young)
+
+/-- Generic 2-generation `O(1)` lookup: read-only on `young` hits (`0` map mutations / `0` allocations),
+and bounded promotion via `insertTwoGenMap` on `old` hits (`W10-2`). -/
+def lookupTwoGenMap {α β : Type} [BEq α] [Hashable α] (cap : Nat)
+    (young old : Std.HashMap α β) (key : α) :
+    Option (β × Std.HashMap α β × Std.HashMap α β) :=
+  if cap == 0 then none
+  else
+    match young.get? key with
+    | some val => some (val, young, old)
+    | none =>
+      match old.get? key with
+      | some val =>
+        let (young', old') := insertTwoGenMap cap young old key val
+        some (val, young', old')
+      | none => none
+
+/-- O(1) 2-generation `resolvedMap` lookup: zero-allocation read-only hit on `resolvedMap`,
+bounded `O(1)` promotion from `resolvedPrevMap` across generation rollovers, and `style`
+re-application (`W10-2`). -/
+def lookupResolvedRun (ac : GlyphAtlasCache) (rkey : ResolvedRunKey) (style : TextStyle)
+    (cap : Nat := maxResolvedRuns) : Option (GlyphAtlasCache × InlineRun) :=
+  match lookupTwoGenMap cap ac.resolvedMap ac.resolvedPrevMap rkey with
+  | none => none
+  | some (cachedRun, young', old') =>
+    let ac' : GlyphAtlasCache := {
+      ac with
+      shapeHits := ac.shapeHits + 1
+      resolvedMap := young'
+      resolvedPrevMap := old'
+    }
+    some (ac', { cachedRun with style := style })
+
+/-- Insert or refresh `(rkey, run)` in the 2-generation `resolvedMap` cache, rotating
+`resolvedPrevMap := resolvedMap` in `O(1)` when `resolvedMap.size ≥ cap` instead of wiping hot labels (`W10-2`). -/
+def insertResolvedRun (ac : GlyphAtlasCache) (rkey : ResolvedRunKey) (run : InlineRun)
+    (cap : Nat := maxResolvedRuns) : GlyphAtlasCache :=
+  let (young', old') := insertTwoGenMap cap ac.resolvedMap ac.resolvedPrevMap rkey run
+  { ac with
+    resolvedMap := young'
+    resolvedPrevMap := old' }
 
 end GlyphAtlasCache
 

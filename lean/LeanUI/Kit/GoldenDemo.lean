@@ -313,12 +313,37 @@ private def stepLiveKitEvent (rt : Runtime.RuntimeState LiveKitState) (st : Live
     | .preedit utf8 _ _ =>
       let next := st.palette.setPreedit utf8
       if next == st.palette then (st, none) else ({ st with palette := next }, fullDmg)
-    | .imeBatch _ _ commit preedit _ _ =>
-      let next := (st.palette.insertText commit).setPreedit preedit
+    | .imeBatch delBefore delAfter commit preedit _ _ =>
+      let next := st.palette.applyImeBatch delBefore delAfter commit preedit
       if next == st.palette then (st, none) else ({ st with palette := next }, fullDmg)
     | .scroll _ _ _ dy =>
       let next := st.palette.onScroll filtered.size dy
       if next == st.palette then (st, none) else ({ st with palette := next }, fullDmg)
+    | .pointerButton xSub ySub btn true =>
+      if btn == 1 || btn == 272 then
+        match rt.hitRegions.find? (fun p => p.1 == paletteCardHitId) with
+        | some (_, cardR) =>
+          let inCard :=
+            cardR.x ≤ xSub && xSub < cardR.x + cardR.w &&
+            cardR.y ≤ ySub && ySub < cardR.y + cardR.h
+          if !inCard then
+            ({ st with palette := st.palette.close }, fullDmg)
+          else if ySub - cardR.y < Int.ofNat (pxToSub 46) then
+            let innerWSub : SubPx :=
+              if cardR.w.toNat > pxToSub 16 then cardR.w.toNat - pxToSub 16 else cardR.w.toNat
+            let queryWSub : SubPx :=
+              if innerWSub > pxToSub 92 then innerWSub - pxToSub 92 else pxToSub 40
+            let queryRelXPx : Int :=
+              (xSub - cardR.x) / Int.ofNat subPerPx - Int.ofNat paletteQueryOriginInCardPx
+            let next := st.palette.clickAtPx queryRelXPx queryWSub
+            if next == st.palette then (st, none) else ({ st with palette := next }, fullDmg)
+          else (st, none)
+        | none => (st, none)
+      else (st, none)
+    | .activate hitId =>
+      if hitId ≥ paletteRowHitBase && hitId < paletteRowHitBase + filtered.size then
+        ({ st with palette := { st.palette.close with selectedIdx := hitId - paletteRowHitBase } }, fullDmg)
+      else (st, none)
     | .key sym mods kst =>
       if kst == .pressed || kst == .repeated then
         let (pal', _, consumed) := st.palette.onKey filtered sym mods (kst == .repeated)
@@ -333,9 +358,24 @@ private def stepLiveKitEvent (rt : Runtime.RuntimeState LiveKitState) (st : Live
     | .preedit utf8 _ _ =>
       let next := ir.setPreedit utf8
       if next == ir then (st, none) else ({ st with inlineRename := some next }, fullDmg)
-    | .imeBatch _ _ commit preedit _ _ =>
-      let next := (ir.insertText commit).setPreedit preedit
+    | .imeBatch delBefore delAfter commit preedit _ _ =>
+      let next := ir.applyImeBatch delBefore delAfter commit preedit
       if next == ir then (st, none) else ({ st with inlineRename := some next }, fullDmg)
+    | .pointerButton xSub ySub btn true =>
+      if btn == 1 || btn == 272 then
+        match rt.hitRegions.find? (fun p => p.1 == inlineRenameHitId) with
+        | some (_, renR) =>
+          let inRen :=
+            renR.x ≤ xSub && xSub < renR.x + renR.w &&
+            renR.y ≤ ySub && ySub < renR.y + renR.h
+          if inRen then
+            let innerWSub := InlineRenameState.renameFieldInnerWSub renR.w.toNat
+            let relXPx : Int := (xSub - renR.x) / Int.ofNat subPerPx
+            let next := ir.clickAtPx relXPx 7 innerWSub
+            if next == ir then (st, none) else ({ st with inlineRename := some next }, fullDmg)
+          else (st, none)
+        | none => (st, none)
+      else (st, none)
     | .key sym mods kst =>
       if kst == .pressed || kst == .repeated then
         match ir.onKey sym mods with

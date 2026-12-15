@@ -104,8 +104,8 @@ def shapeKitTextRun (ac : Text.GlyphAtlasCache) (face : Text.FontHandle) (scale1
       features := features
     }
     if cacheable then
-      if let some cachedRun := ac.resolvedMap.get? rkey then
-        return ({ ac with shapeHits := ac.shapeHits + 1 }, [{ cachedRun with style := style }])
+      if let some (acHit, hitRun) := ac.lookupResolvedRun rkey style then
+        return (acHit, [hitRun])
     let (ac', shaped) ← Text.shapeWithFallback ac face devSize64 text features
     let chars := text.toList.toArray
     let nScalars := chars.size
@@ -165,11 +165,7 @@ def shapeKitTextRun (ac : Text.GlyphAtlasCache) (face : Text.FontHandle) (scale1
     }
     let nextAc :=
       if !cacheable then curAc
-      else
-        let baseMap :=
-          if curAc.resolvedMap.size ≥ Text.maxResolvedRuns then ({} : Std.HashMap Text.ResolvedRunKey InlineRun)
-          else curAc.resolvedMap
-        { curAc with resolvedMap := baseMap.insert rkey run }
+      else curAc.insertResolvedRun rkey run
     return (nextAc, [run])
   else
     return (ac, [{ unshapedRun style text with scalarLen := some text.length, isSynthetic := false }])

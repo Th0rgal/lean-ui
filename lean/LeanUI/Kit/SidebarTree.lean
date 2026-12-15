@@ -147,14 +147,53 @@ def start (rowId currentTitle : String) : InlineRenameState :=
     selectAll := true
     preedit := "" }
 
+/-- Normalize pasted / IME single-line input by converting `\r\n`, `\r`, `\n`, and `\t` to `' '`
+while stripping remaining C0 control bytes (`< 0x20`) and `DEL` (`0x7f`, `W10-1`/`W10-3`). -/
+def normalizeSingleLineChars : List Char → List Char
+  | [] => []
+  | c :: rest =>
+    if c == '\r' then
+      match rest with
+      | d :: _ =>
+        if d == '\n' then normalizeSingleLineChars rest
+        else ' ' :: normalizeSingleLineChars rest
+      | [] => [' ']
+    else if c == '\n' || c == '\t' then
+      ' ' :: normalizeSingleLineChars rest
+    else if c.toNat ≥ 0x20 && c.toNat != 0x7f then
+      c :: normalizeSingleLineChars rest
+    else
+      normalizeSingleLineChars rest
+
+/-- Number of complete leading Unicode scalars covered by a Wayland UTF-8 byte count (`W10-1`). -/
+def coveredUtf8Scalars (bytes : Nat) : List Char → Nat
+  | [] => 0
+  | c :: rest =>
+    let sz := c.utf8Size
+    if bytes < sz then 0
+    else if bytes == sz then 1
+    else 1 + coveredUtf8Scalars (bytes - sz) rest
+
+/-- Cap `clean` scalars to fit within `cap - existingLen` remaining capacity while snapping
+truncation to a UAX #29 grapheme boundary whenever one exists above `0` (falling back to `rem` on a
+single >`rem`-scalar zalgo cluster so pastes never collapse to `""`, and returning `[]` when
+`existingLen ≥ cap` so pre-existing committed scalars are never deleted; `W10-1`/`W10-3` Quorum `F1`/`F2` cure). -/
+def capSingleLineChars (cap existingLen : Nat) (clean : List Char) : List Char :=
+  if existingLen ≥ cap then []
+  else
+    let rem := cap - existingLen
+    let cleanArr := clean.toArray
+    if cleanArr.size ≤ rem then clean
+    else
+      let snapped := snapToGraphemeStart cleanArr rem
+      let keep := if snapped == 0 then rem else snapped
+      clean.take keep
+
 def insertText (ir : InlineRenameState) (raw : String) : InlineRenameState :=
-  let clean := raw.toList.filter fun c =>
-    c.toNat ≥ 0x20 && c.toNat != 0x7f && c != '\t' && c != '\n' && c != '\r'
+  let clean := normalizeSingleLineChars raw.toList
   if clean.isEmpty then { ir with preedit := "" }
   else if ir.selectAll then
-    let cleanArr := clean.toArray
-    let capLen := if cleanArr.size ≤ 200 then cleanArr.size else snapToGraphemeStart cleanArr 200
-    let capped := clean.take capLen
+    let capped := capSingleLineChars 200 0 clean
     { ir with
       text := String.ofList capped
       cursor := capped.length
@@ -162,21 +201,53 @@ def insertText (ir : InlineRenameState) (raw : String) : InlineRenameState :=
       preedit := "" }
   else
     let cs := ir.text.toList
-    let cur := min ir.cursor cs.length
-    let full := cs.take cur ++ clean ++ cs.drop cur
-    let fullArr := full.toArray
-    let capLen := if fullArr.size ≤ 200 then fullArr.size else snapToGraphemeStart fullArr 200
-    let merged := full.take capLen
-    let mergedArr := merged.toArray
-    let nextCur := snapToGraphemeEnd mergedArr (min merged.length (cur + clean.length))
-    { ir with
-      text := String.ofList merged
-      cursor := nextCur
-      selectAll := false
-      preedit := "" }
+    let ins := capSingleLineChars 200 cs.length clean
+    if ins.isEmpty then { ir with preedit := "" }
+    else
+      let cur := min ir.cursor cs.length
+      let merged := cs.take cur ++ ins ++ cs.drop cur
+      let mergedArr := merged.toArray
+      let nextCur := snapToGraphemeEnd mergedArr (min merged.length (cur + ins.length))
+      { ir with
+        text := String.ofList merged
+        cursor := nextCur
+        selectAll := false
+        preedit := "" }
 
 def setPreedit (ir : InlineRenameState) (pre : String) : InlineRenameState :=
-  { ir with preedit := pre }
+  { ir with preedit := String.ofList (normalizeSingleLineChars pre.toList) }
+
+/-- Apply an atomic Wayland `zwp_text_input_v3` `done` batch in protocol order (`delete_surrounding_text`
+in UTF-8 bytes snapped to UAX #29 grapheme boundaries -> `commit_string` -> `preedit_string`),
+replacing any active `selectAll` selection on non-empty commit or preedit (`W10-1`/`W10-3`). -/
+def applyImeBatch (ir : InlineRenameState) (delBefore delAfter : Nat)
+    (commitStr preeditStr : String) : InlineRenameState :=
+  let base : InlineRenameState :=
+    if delBefore == 0 && delAfter == 0 then
+      if !commitStr.isEmpty then ir.insertText commitStr
+      else if ir.selectAll && !preeditStr.isEmpty then
+        { ir with text := "", cursor := 0, selectAll := false, preedit := "" }
+      else ir
+    else
+      let cs := ir.text.toList
+      let arr := cs.toArray
+      let cur := snapToGraphemeStart arr (min ir.cursor arr.size)
+      let (lo, hi) :=
+        if ir.selectAll then (0, arr.size)
+        else
+          let nBefore := coveredUtf8Scalars delBefore (cs.take cur).reverse
+          let nAfter := coveredUtf8Scalars delAfter (cs.drop cur)
+          (snapToGraphemeStart arr (cur - nBefore),
+            snapToGraphemeEnd arr (min arr.size (cur + nAfter)))
+      let spliced : InlineRenameState := {
+        ir with
+        text := String.ofList (cs.take lo ++ cs.drop hi)
+        cursor := lo
+        selectAll := false
+        preedit := ""
+      }
+      if commitStr.isEmpty then spliced else spliced.insertText commitStr
+  base.setPreedit preeditStr
 
 /-- Proportional `SubPx` (`1/64` px) advance estimate per base scalar for `IBM Plex Sans 13px`
 fallback hit-testing when HarfBuzz-shaped `stops` are not supplied (`W7-3` cure). -/
@@ -403,14 +474,30 @@ def stopsFromShapedRuns (chars : Array Char) (winStart : Nat) (baseX : SubPx)
   let tagged := tagShapedRunsAux winStart runs
   stopsFromTaggedGlyphsAux chars (winEnd.getD chars.size) baseX none tagged
 
-/-- Position the `InlineRenameState` caret using exact HarfBuzz-shaped `InlineRun` advances (`W9-3`). -/
+/-- Filter `(scalarIdx, xSub)` stops to retain the deterministic first visual occurrence of each
+scalar boundary (matching left-to-right visual scan order; non-adjacent revisited bidi mark slots
+resolve to the first visual edge), guaranteeing `List.Nodup (stops.map Prod.fst)` (`W10-3`). -/
+def dedupStopsByScalarAux (seen : List Nat) : List (Nat × SubPx) → List (Nat × SubPx)
+  | [] => []
+  | (s, x) :: rest =>
+    if seen.contains s then dedupStopsByScalarAux seen rest
+    else (s, x) :: dedupStopsByScalarAux (s :: seen) rest
+
+/-- Build globally deduplicated UAX #29 grapheme-aligned `(scalarIdx, xSub)` stops in left-to-right
+visual scan order across multi-run or non-adjacent revisited cluster lists (`W10-3`). -/
+def stopsFromShapedRunsBidi (chars : Array Char) (winStart : Nat) (baseX : SubPx)
+    (runs : List InlineRun) (winEnd : Option Nat := none) : List (Nat × SubPx) :=
+  dedupStopsByScalarAux [] (stopsFromShapedRuns chars winStart baseX runs winEnd)
+
+/-- Position the `InlineRenameState` caret using exact HarfBuzz-shaped `InlineRun` advances
+with global non-adjacent cluster-stop deduplication (`W9-3` / `W10-3`). -/
 def clickAtShapedRuns (ir : InlineRenameState) (relXPx : Int) (runs : List InlineRun)
     (winStart : Nat := 0) (baseX : SubPx := 0) (winEnd : Option Nat := none) : InlineRenameState :=
   let chars := ir.text.toList.toArray
   if chars.isEmpty then { ir with cursor := 0, selectAll := false }
   else
     let showPill := ir.selectAll && !ir.text.isEmpty && ir.preedit.isEmpty
-    let stops := stopsFromShapedRuns chars winStart baseX runs winEnd
+    let stops := stopsFromShapedRunsBidi chars winStart baseX runs winEnd
     let relSub : Int := (relXPx - Int.ofNat (renameTextOriginPx showPill)) * Int.ofNat subPerPx
     clickAtStops ir relSub stops
 

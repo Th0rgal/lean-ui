@@ -103,8 +103,8 @@ def shapeDesktopRuns (ac : Text.GlyphAtlasCache) (font : Text.FontHandle)
       producer := 1
     }
     if cacheable then
-      if let some cachedRun := ac.resolvedMap.get? rkey then
-        return ({ ac with shapeHits := ac.shapeHits + 1 }, [{ cachedRun with style := style }])
+      if let some (acHit, hitRun) := ac.lookupResolvedRun rkey style then
+        return (acHit, [hitRun])
     -- W1-C / W9-4: bounded shaped-run LRU + O(1) `resolvedMap` memoization with `Array.push` accumulation.
     let (acCached, shaped) ← Text.shapeTextCached ac font devSize64 text features
     let mut curAc := acCached
@@ -139,11 +139,7 @@ def shapeDesktopRuns (ac : Text.GlyphAtlasCache) (font : Text.FontHandle)
     }
     let nextAc :=
       if !cacheable then curAc
-      else
-        let baseMap :=
-          if curAc.resolvedMap.size ≥ Text.maxResolvedRuns then ({} : Std.HashMap Text.ResolvedRunKey InlineRun)
-          else curAc.resolvedMap
-        { curAc with resolvedMap := baseMap.insert rkey run }
+      else curAc.insertResolvedRun rkey run
     return (nextAc, [run])
   else
     return (ac, [overlaySynthRun style text])
