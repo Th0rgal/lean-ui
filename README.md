@@ -16,7 +16,7 @@
   <b>lean-ui</b>
 </p>
 
-`lean-ui` lets you build native desktop applications in 100% Lean 4 (`v4.36.0`). The goal is not high-assurance security theater: it is **raw desktop performance** (talking directly to your Wayland compositor and GPU instead of wrapping a browser) and **eliminating recurring UI bugs** by proving theorems on the exact code that lays out, scrolls, focuses, and redraws your windows.
+`lean-ui` lets you build native desktop applications in 100% Lean 4 (`v4.36.0`). Contrary to most formal verification projects, the goal is not security but instead **performance** (talking directly to your Wayland compositor and GPU instead of wrapping a browser) and **eliminating recurring UI bugs** by proving theorems on the exact code that lays out, scrolls, focuses, and redraws your windows.
 
 > [!NOTE]
 > `lean-ui` is highly experimental and fast-moving. It is not recommended as a stable general-purpose toolkit yet, though it already drives several daily-driver desktop applications.
