@@ -146,7 +146,7 @@ stdenv.mkDerivation {
   meta = with lib; {
     description = "Pure Lean 4 GPU-accelerated Wayland + Vulkan UI framework and verified LeanUI.Kit";
     homepage = "https://github.com/Th0rgal/lean-ui";
-    license = licenses.asl20;
+    license = licenses.mit;
     platforms = platforms.linux;
     mainProgram = "orb-desktop-demo";
   };
