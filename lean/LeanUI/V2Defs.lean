@@ -123,15 +123,6 @@ def allClean : DamageTree → Prop
   | .node flag kids rest =>
       flag = false ∧ (∀ t, t ∈ kids → allClean t) ∧ (∀ t, t ∈ rest → allClean t)
 
-theorem allClean_leaf {r : Rect} {d : Bool} {rest : List DamageTree} :
-    allClean (.leaf r d rest) ↔ d = false ∧ ∀ t, t ∈ rest → allClean t := by
-  simp [allClean]
-
-theorem allClean_node {flag : Bool} {kids rest : List DamageTree} :
-    allClean (.node flag kids rest) ↔
-      flag = false ∧ (∀ t, t ∈ kids → allClean t) ∧ (∀ t, t ∈ rest → allClean t) := by
-  simp [allClean]
-
 /-! ## Bounded LRU keyed by a finite hash -/
 
 structure LruCache (β : Type) where

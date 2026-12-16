@@ -406,4 +406,18 @@ theorem coalesce_same_pipeline (p q : DrawPrim) (hp : p.pipeline = q.pipeline) (
     compatible (batchOf p) (batchOf q) = true := by
   simp [batchOf, compatible, hp, hc]
 
+/-! ## Damage-tree cleanliness
+
+Kept here, not in `V2Defs`: `turbo-lean`'s kernel gate refuses any theorem shard in a module that
+also declares a nested inductive such as `DamageTree`. -/
+
+theorem allClean_leaf {r : Rect} {d : Bool} {rest : List DamageTree} :
+    allClean (.leaf r d rest) ↔ d = false ∧ ∀ t, t ∈ rest → allClean t := by
+  simp [allClean]
+
+theorem allClean_node {flag : Bool} {kids rest : List DamageTree} :
+    allClean (.node flag kids rest) ↔
+      flag = false ∧ (∀ t, t ∈ kids → allClean t) ∧ (∀ t, t ∈ rest → allClean t) := by
+  simp [allClean]
+
 end LeanUI.V2.Spec
