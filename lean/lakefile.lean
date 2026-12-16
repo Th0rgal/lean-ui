@@ -3,7 +3,13 @@ open System Lake DSL
 
 package «lean-ui» where
   version := v!"0.1.0"
-  moreLinkArgs := #["-lwayland-client", "-lxkbcommon", "-lfreetype", "-lharfbuzz", "-lfontconfig", "-ldl"]
+  -- Lean links with its own clang and an old glibc sysroot that does not search the system library
+  -- directories, so name the usual ones (a missing directory is ignored). They go through `-Wl,-L`
+  -- so they sort after Lean's own `-L` directories: a plain `-L` would put the system
+  -- `libc_nonshared.a` ahead of the sysroot's and break `_start`. The system libraries need newer
+  -- glibc symbols than that sysroot declares; they bind at run time against the system glibc, so
+  -- `--allow-shlib-undefined` is needed at link time.
+  moreLinkArgs := #["-Wl,-L/usr/lib/x86_64-linux-gnu", "-Wl,-L/usr/lib/aarch64-linux-gnu", "-Wl,-L/usr/lib64", "-Wl,-L/usr/lib", "-Wl,--allow-shlib-undefined", "-lwayland-client", "-lxkbcommon", "-lfreetype", "-lharfbuzz", "-lfontconfig", "-ldl"]
 
 @[default_target]
 lean_lib «LeanUI» where

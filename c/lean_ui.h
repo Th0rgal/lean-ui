@@ -15,6 +15,14 @@
 #ifndef LEAN_UI_H
 #define LEAN_UI_H
 #include <lean/lean.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+/* memfd_create(name, MFD_CLOEXEC) through the raw syscall: Lean's bundled link sysroot (an old
+ * glibc) has no libc wrapper for it, so `ld.lld` reports `undefined symbol: memfd_create`. */
+static inline int lean_ui_memfd_cloexec(const char *name) {
+  return (int)syscall(SYS_memfd_create, name, 1U /* MFD_CLOEXEC */);
+}
 
 /* ---- lean_ui_wayland.c : libwayland-client + libxkbcommon ------------------------ */
 /* Threading: exactly one thread calls these. The shim reads with
