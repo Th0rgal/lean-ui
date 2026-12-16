@@ -1,6 +1,6 @@
 # `lean-ui` Roadmap & Non-Overlapping Contribution Targets
 
-_Layer 1 — Pure Lean 4 GPU-Accelerated Native UI Engine_
+_Layer 1: GPU-accelerated native UI engine written in Lean 4 (plus small C shims for the system libraries)_
 
 > Architectural & milestone specifications: [`docs/ROADMAP_V2.md`](docs/ROADMAP_V2.md).
 
@@ -14,7 +14,7 @@ Nothing is in flight on these files. `.github/workflows/triage.yml` no longer ta
 
 | Track | Status | Evidence on `main` |
 | :--- | :--- | :--- |
-| `lean-ui` v2 engine & shared widget kit | **DONE** | Wave 1–2 merged in [#6](https://github.com/Th0rgal/lean-ui/pull/6) (`d4c2cdf`). Spec lock, Wave 3 lavapipe parity (`36/36`, `min SSIM = 0.999895`) and the hybrid `lean-native` receipt are recorded in [`docs/ROADMAP_V2.md`](docs/ROADMAP_V2.md). `LeanUI.Kit` and the Dec 2026 engine are on `main` at `9d45fee`. |
+| `lean-ui` v2 engine & shared widget kit | **DONE** | Wave 1–2 merged in [#6](https://github.com/Th0rgal/lean-ui/pull/6) (`d4c2cdf`). Spec lock, Wave 3 lavapipe parity (`36/36`; `min SSIM = 0.999895` when recorded, `0.999982` on the current tree) and the hybrid `lean-native` receipt are recorded in [`docs/ROADMAP_V2.md`](docs/ROADMAP_V2.md). `LeanUI.Kit` and the Dec 2026 engine are on `main` at `9d45fee`. |
 
 ---
 

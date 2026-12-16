@@ -1,5 +1,9 @@
 # Wave 0 worker brief — reference goldens and baseline benchmarks
 
+> **Historical record.** This file belongs to the build campaign that produced the first version of
+> `lean-ui` (Nov to Dec 2026). It is kept for provenance and is not a set of instructions; the
+> numbers and versions in it are from that time. Current instructions are in [AGENTS.md](../../AGENTS.md).
+
 You build the *judge inputs* for the lean-ui campaign: reference screenshots and baseline
 numbers of the existing Orb Linux desktop (GTK + WebKitGTK), captured inside this VM.
 You do not write any lean-ui renderer code.

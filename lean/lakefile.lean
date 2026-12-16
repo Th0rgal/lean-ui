@@ -3,7 +3,13 @@ open System Lake DSL
 
 package «lean-ui» where
   version := v!"0.1.0"
-  moreLinkArgs := #["-lwayland-client", "-lxkbcommon", "-lfreetype", "-lharfbuzz", "-lfontconfig", "-ldl"]
+  -- Lean links with its own clang and an old glibc sysroot that does not search the system library
+  -- directories, so name the usual ones (a missing directory is ignored). They go through `-Wl,-L`
+  -- so they sort after Lean's own `-L` directories: a plain `-L` would put the system
+  -- `libc_nonshared.a` ahead of the sysroot's and break `_start`. The system libraries need newer
+  -- glibc symbols than that sysroot declares; they bind at run time against the system glibc, so
+  -- `--allow-shlib-undefined` is needed at link time.
+  moreLinkArgs := #["-Wl,-L/usr/lib/x86_64-linux-gnu", "-Wl,-L/usr/lib/aarch64-linux-gnu", "-Wl,-L/usr/lib64", "-Wl,-L/usr/lib", "-Wl,--allow-shlib-undefined", "-lwayland-client", "-lxkbcommon", "-lfreetype", "-lharfbuzz", "-lfontconfig", "-ldl"]
 
 @[default_target]
 lean_lib «LeanUI» where
@@ -19,13 +25,21 @@ lean_lib «LeanUISpec» where
 
 /-- Native Wayland + Vulkan + HarfBuzz/FreeType runtime library (links against `c/lean_ui_*.o`). -/
 lean_lib «LeanUIRuntime» where
-  roots := #[`LeanUI.FFI, `LeanUI.Json, `LeanUI.WebView, `LeanUI.Wayland, `LeanUI.Text, `LeanUI.Shaders, `LeanUI.VulkanStructs, `LeanUI.VulkanDevice, `LeanUI.VulkanSwapchain, `LeanUI.VulkanPipeline, `LeanUI.Vulkan, `LeanUI.Runtime, `LeanUI.Canary, `LeanUI.SelfTest, `LeanUI.Kit.Shaper, `LeanUI.Kit.TokensMain, `LeanUI.Kit.GoldenDemo]
+  roots := #[`LeanUI.FFI, `LeanUI.Json, `LeanUI.WebView, `LeanUI.Wayland, `LeanUI.Text, `LeanUI.Shaders, `LeanUI.VulkanStructs, `LeanUI.VulkanDevice, `LeanUI.VulkanSwapchain, `LeanUI.VulkanPipeline, `LeanUI.Vulkan, `LeanUI.Runtime, `LeanUI.Canary, `LeanUI.SelfTest, `LeanUI.Kit.Shaper, `LeanUI.Headless, `LeanUI.Kit.TokensMain, `LeanUI.Kit.GoldenDemo]
   leanOptions := #[⟨`warningAsError, true⟩]
   precompileModules := false
 
 /-- Reference demo shell (`LeanUIDemo.*`) kept separate so consumers defining `OrbDesktop.*` never collide. -/
 lean_lib «LeanUIDemo» where
   roots := #[`LeanUIDemo.State, `LeanUIDemo.Chrome, `LeanUIDemo.Screens, `LeanUIDemo.Main]
+  leanOptions := #[⟨`warningAsError, true⟩]
+  precompileModules := false
+
+/-- Example apps in `Examples/` (counter, todo, dashboard) and the scene registry behind `lean-ui-render`.
+Every module under `Examples/` is built, so a new example needs no lakefile edit. -/
+lean_lib «LeanUIExamples» where
+  roots := #[`Examples.Registry]
+  globs := #[.submodules `Examples]
   leanOptions := #[⟨`warningAsError, true⟩]
   precompileModules := false
 
@@ -73,4 +87,23 @@ lean_exe «leanui-tokens» where
 /-- Headless Dark & Light PNG verification suite for `LeanUI.Kit` components. -/
 lean_exe «leanui-kit-goldens» where
   root := `LeanUI.Kit.GoldenDemo
+  supportInterpreter := false
+
+/-- `lean-ui-render --scene <name> --scale <n> --out x.png`: draw a scene to a PNG without a window,
+or dump its widget tree and layout as JSON. -/
+lean_exe «lean-ui-render» where
+  root := `Examples.RenderMain
+  supportInterpreter := false
+
+/-- Example binaries: each renders its initial and scripted states to PNGs. -/
+lean_exe «example-counter» where
+  root := `Examples.CounterMain
+  supportInterpreter := false
+
+lean_exe «example-todo» where
+  root := `Examples.TodoMain
+  supportInterpreter := false
+
+lean_exe «example-dashboard» where
+  root := `Examples.DashboardMain
   supportInterpreter := false

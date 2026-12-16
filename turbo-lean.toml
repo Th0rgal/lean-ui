@@ -31,4 +31,6 @@ protected_paths = [
   "c/**",
   "shaders/**",
   "scripts/**",
+  "TRUSTED.md",
+  "lean/LeanUI/FFI.lean",
 ]

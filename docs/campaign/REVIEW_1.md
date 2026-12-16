@@ -1,5 +1,9 @@
 # Review 1 — adversarial read of the frozen core (statements at `c6eac02`, ABI at `53892f2`)
 
+> **Historical record.** This file belongs to the build campaign that produced the first version of
+> `lean-ui` (Nov to Dec 2026). It is kept for provenance and is not a set of instructions; the
+> numbers and versions in it are from that time. Current instructions are in [AGENTS.md](../../AGENTS.md).
+
 Quorum: **degraded**. Requested `gpt-6-astra` and `fable-5.2` through Orb `consult_model`;
 both missions were created but never ran (parked `awaiting_user`, zero events) because the
 coordinating session had no Orb mission identity. Effective reviewer: one local

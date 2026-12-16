@@ -153,7 +153,7 @@ lean_obj_res lean_ui_fd_close(uint32_t fd, lean_obj_arg w) {
 lean_obj_res lean_ui_memfd_from_bytes(b_lean_obj_arg bytes, lean_obj_arg w) {
   (void)w;
   size_t n = lean_sarray_size(bytes);
-  int fd = memfd_create("leanui-test-dmabuf", MFD_CLOEXEC);
+  int fd = lean_ui_memfd_cloexec("leanui-test-dmabuf");
   if (fd < 0) return vk_io_err("lean_ui_memfd_from_bytes: memfd_create failed");
   if (write(fd, lean_sarray_cptr(bytes), n) != (ssize_t)n) {
     close(fd);

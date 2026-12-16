@@ -181,7 +181,7 @@ unless noted. Gate: `lake build LeanUI LeanUISpec` with 0 warnings, 0 `sorryAx`,
 
 ## Wave 3 Verification & Benchmark Receipts
 
-Measured on `babylon` (8 vCPU, lavapipe `VK_ICD_FILENAMES=lvp_icd*.json`, `LEANUI_REQUIRE_GPU=1`) from the merged `feat/lean-ui-v2` tree.
+Measured on an 8-vCPU VM (lavapipe `VK_ICD_FILENAMES=lvp_icd*.json`, `LEANUI_REQUIRE_GPU=1`) from the merged `feat/lean-ui-v2` tree.
 
 ### E2E `scripts/bench_desktop.sh --runs 20`
 

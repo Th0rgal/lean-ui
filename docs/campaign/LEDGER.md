@@ -1,8 +1,12 @@
 # Current-state successor ledger — not historical restoration
 
+> **Historical record.** This file belongs to the build campaign that produced the first version of
+> `lean-ui` (Nov to Dec 2026). It is kept for provenance and is not a set of instructions; the
+> numbers and versions in it are from that time. Current instructions are in [AGENTS.md](../../AGENTS.md).
+
 ## Current disposition: PUBLISHED, ACCEPTANCE BLOCKED
 
-Reconciled on trusted `ashur` on 2026-11-13, documentation and PR body only.
+Reconciled on a trusted node on 2026-11-13, documentation and PR body only.
 All earlier mission, build, audit, test, artifact/hash, and scoped ACCEPTED/PASS
 receipts below are preserved **as historically reported, not revalidated** by this
 reconciliation. They do not establish full campaign acceptance or all five gates.
@@ -210,14 +214,14 @@ remains pending verified transfer. No historical ledger preservation is claimed.
   3. **Gate 3 receipt (36/36 native/native determinism matrix; legacy parity BLOCKED)**: `/tmp/opencode/orb-desktop --headless-golden-all /tmp/opencode/goldens_cand && python3 scripts/diff_goldens.py --ref /tmp/opencode/goldens_ref --cand /tmp/opencode/goldens_cand --min-ssim 0.985 --require 36` -> `"ok": true`, `compared: 36`, `36` distinct SHA-256 digests, `error_count: 0`, `min_ssim: 1.0` (`>= 0.985`), `max_abs_diff: 0`, `framesRendered == 1`, `quiescentSkips >= 1` (`executable-reproduced`).
   4. **Gate 4 receipt (20-run native harness; not certified E2E, comparative gains BLOCKED)**: `bash scripts/bench_desktop.sh --bin /tmp/opencode/orb-desktop --runs 20 --out /tmp/opencode/bench_w4_gate.json` -> `{"ok": true, "label": "lean-ui-orb-desktop", "runs": 20, "work_units": 400, "error_count": 0, "cold_ms": 12.91, "rss_mib": 20.32, "pss_mib": 20.32, "frame_p50_ms": 0.86, "frame_p99_ms": 1.4, "idle_cpu_pct": 0.0, "quiescent_redraws": 0}` (and executor `0d5e7154-7164-4001-936f-f096d1e87bc2` run: `cold_ms: 12.19`, `rss_mib: 20.33`, `frame_p50_ms: 0.85`, `frame_p99_ms: 1.51`) (`executable-reproduced`).
   5. **Gate 5 receipt (reported local `Th0rgal/orb` tests; GitHub CI not established)**: `make -C linux_shell test` (`orb-desktop self-test: ok`), `orb-client-test` (`16/16 assertions PASSED`), `orb-spec-runner --fixtures shared/orb-spec/fixtures` (`5 passed; 0 failed`), `orb-locald-test` (`98/98 checks passed`), `orb-core-test` (`{"ok":true,"binary":"orb-core-test","spec_gates":11,"harness_contracts":10,"host_tests":101}`), `python3 scripts/lint_kernel_calls.py` (`clean`), `python3 scripts/check_state_inventory.py --require-all-completed` (`27/27 completed`), `bash scripts/check-capability-matrix.sh` (`passed`), and `python3 scripts/wakeup_mcp_test.py` (`8/8 OK`) (`executable-reproduced`).
-- **Harvested artifacts on trusted node `ashur` (SHA-256 historically reported verified; not rehashed here)**:
+- **Harvested artifacts on the trusted node (SHA-256 historically reported verified; not rehashed here)**:
   - `orb-lean-ui.bundle`: `/var/lib/sandboxed-node/uploads/98c6b70e-c3aa-4aa7-8fad-06e7e7cdebcf/orb-lean-ui.bundle` (`b0d16c18903b9e2c73dab82499226096fad36eb3cb0573e0b274ca5f3ca01cd0`)
   - `orb-lean-ui.patch`: `/var/lib/sandboxed-node/uploads/5782ca92-ad24-472e-8428-3da674595cf6/orb-lean-ui.patch` (`10531e985f5f079ebc628a33000754a6a56d64d53b0f227777cf91aa190b3ac1`)
   - `orb-desktop-36-goldens.tar.gz`: `/var/lib/sandboxed-node/uploads/f6cc94cf-140a-43de-b367-86eb1c90be77/orb-desktop-36-goldens.tar.gz` (`e47c90e9ca32fc31eb3cf4a52986736dc09de4c0cc208d7b4d73324b4f43c9fd`)
   - `SHA256SUMS`: `/var/lib/sandboxed-node/uploads/9abbe4cd-6782-4fb4-b8f0-629611bb5628/SHA256SUMS`
-- **Trusted-Node Publication & Verification on `ashur`**:
-  - Wave 4 Trusted-Node Publisher on `ashur`: `3155f32f-c5fe-4200-936f-0c5c8bb12f05` (`writer: true`).
-  - Wave 4 Independent Trusted-Node PR & Ledger Verifier on `ashur`: `6ac35b3b-b3b0-409a-9351-f936ddab3675` (`writer: false`).
+- **Trusted-Node Publication & Verification**:
+  - Wave 4 Trusted-Node Publisher: `3155f32f-c5fe-4200-936f-0c5c8bb12f05` (`writer: true`).
+  - Wave 4 Independent Trusted-Node PR & Ledger Verifier: `6ac35b3b-b3b0-409a-9351-f936ddab3675` (`writer: false`).
   - Pushed `4c0a18760442f7940b18d1edafda492dcb6d97e2` + Wave 4 ledger updates to `origin/main` on `https://github.com/Th0rgal/lean-ui`.
   - Pushed `feat/lean-ui-native-desktop` (`83ccb2b764e65d1ae38457fff98440566b79eb57`, tree `7f82cef48c323e79a2b4cd6b21225ad2be99769d`) to `origin` on `https://github.com/Th0rgal/orb` and opened PR **[`Th0rgal/orb#1711`](https://github.com/Th0rgal/orb/pull/1711)**.
 
@@ -231,4 +235,4 @@ remains pending verified transfer. No historical ledger preservation is claimed.
 - **REVIEW_1 rows 1–25 (all 26 items)**: CLOSED (`9fbc5aba7021784e0d678b810f86059ae765868a`) (`kernel-checked`).
 - **Freeze status**: FROZEN (core types, kernels, specs, and C11 leaf shims accepted) (`kernel-checked` + `executable-reproduced`).
 - **Wave 1–4 evidence boundary**: Worker `f0eb6333-9f58-414b-bde2-d831ccb85999` historically reported 36/36 native/native comparisons (`min_ssim: 1.0`, `error_count: 0`), native harness metrics (`cold_ms: 12.91`, `rss_mib: 20.32`, `frame_p50_ms: 0.86`, `frame_p99_ms: 1.4`, `idle_cpu_pct: 0.0`, `quiescent_redraws: 0`), and local test successes. These receipts were not rerun here. The comparisons establish determinism only; timings omit runtime rasterization and are not certified E2E. Neither legacy parity, comparative gains, interactive readiness, nor green GitHub CI is established. Overall: **PUBLISHED, ACCEPTANCE BLOCKED**.
-- **Publication status**: PUBLISHED on trusted node `ashur` (`Th0rgal/lean-ui` `origin/main` and `Th0rgal/orb` `origin/feat/lean-ui-native-desktop` PR `https://github.com/Th0rgal/orb/pull/1711`).
+- **Publication status**: PUBLISHED from the trusted node (`Th0rgal/lean-ui` `origin/main` and `Th0rgal/orb` `origin/feat/lean-ui-native-desktop` PR `https://github.com/Th0rgal/orb/pull/1711`).

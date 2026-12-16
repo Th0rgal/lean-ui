@@ -56,3 +56,34 @@ allow = [
   "LeanUI.FFI=LeanUI.FFI.wvReleaseFrame=lean_ui_wv_release_frame",
   "LeanUI.FFI=LeanUI.FFI.wvSetZeroCopy=lean_ui_wv_set_zero_copy",
 ]
+
+# `turbo-lean pr-verify` rejects any `@[extern]` in a module it verifies, even one listed in
+# `[ffi] allow` above (`PR Hygiene & Axiom Gate FAILED ... L6: extern`). LeanUI.FFI contains
+# nothing but those bindings (no theorems), so it is left out of that statement gate. It is
+# covered instead by `gen_turbo_lean_ffi.py --check` (every extern is listed, nothing else is)
+# and by TRUSTED.md.
+[project]
+exclude = ["LeanUI/FFI.lean"]
+
+# Copied from the root turbo-lean.toml (see `verify_section` in the generator): `pr-verify
+# --project-dir lean` stops at this file and would otherwise not see the root's protected paths.
+[verify]
+max_mechanical_net_loc = 400
+max_mechanical_files = 12
+protected_paths = [
+  ".github/**",
+  "CODEOWNERS",
+  ".github/CODEOWNERS",
+  "turbo-lean.toml",
+  "lean/turbo-lean.toml",
+  "lean/lakefile.lean",
+  "lean/lean-toolchain",
+  "lean/lake-manifest.json",
+  "lean/LeanUI/Kernel.lean",
+  "lean/LeanUI/Spec/**",
+  "c/**",
+  "shaders/**",
+  "scripts/**",
+  "TRUSTED.md",
+  "lean/LeanUI/FFI.lean",
+]

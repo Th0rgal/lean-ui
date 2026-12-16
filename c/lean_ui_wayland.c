@@ -213,7 +213,7 @@ lean_obj_res lean_ui_xkb_key(size_t state, uint32_t key, lean_obj_arg w) {
   return lean_io_result_mk_ok(r);
 }
 lean_obj_res lean_ui_memfd(uint32_t size, lean_obj_arg w) {
-  (void)w; int fd = memfd_create("lean-ui", MFD_CLOEXEC);
+  (void)w; int fd = lean_ui_memfd_cloexec("lean-ui");
   if (fd < 0 || ftruncate(fd, (off_t)size) < 0) { if (fd >= 0) close(fd); return io_err("memfd failed"); }
   return lean_io_result_mk_ok(lean_box_uint32((uint32_t)fd));
 }
