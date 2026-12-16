@@ -1,5 +1,5 @@
 {
-  description = "lean-ui — 100% Lean 4 GPU-accelerated Wayland + Vulkan UI framework + LeanUI.Kit + optional WPE DMA-BUF host";
+  description = "lean-ui: GPU-accelerated Wayland + Vulkan UI framework written in Lean 4 (small C shims for system libraries), with LeanUI.Kit and an optional WPE DMA-BUF host";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -22,6 +22,8 @@
           leanui-webview-host = wpePkgs.callPackage ./nix/webview-host/package.nix { inherit wpewebkit; };
         in {
           inherit lean-ui wpewebkit leanui-webview-host;
+          # The pinned Lean toolchain (patched official release), also used by `nix develop`.
+          lean4-bin = lean-ui.passthru.leanToolchain;
           orb-webview-host = leanui-webview-host;
           default = lean-ui;
         });
@@ -34,36 +36,40 @@
           orb-webview-host = sysPkgs.leanui-webview-host;
         };
 
+      # `nix develop` gives a shell where `scripts/build.sh` works as on Ubuntu: the pinned Lean
+      # toolchain (lake, lean), a C compiler, the system libraries, git and bubblewrap (for
+      # `turbo-lean pr-verify`) and Mesa lavapipe for software Vulkan. turbo-lean itself is not in
+      # nixpkgs; install it with its install script (see README).
       devShells = forAllSystems (system:
         let
           pkgs = import nixpkgs { inherit system; };
-          lakeGuard = pkgs.writeShellScriptBin "lake" ''
-            echo "error: raw 'lake' is forbidden by lean-ui AGENTS.md; use 'turbo-lean' instead." >&2
-            exit 1
-          '';
-          elanGuard = pkgs.writeShellScriptBin "elan" ''
-            echo "error: raw 'elan' is forbidden by lean-ui AGENTS.md; use the pinned toolchain via 'turbo-lean'." >&2
-            exit 1
-          '';
+          lean4-bin = self.packages.${system}.lean4-bin;
+          libs = [ pkgs.wayland pkgs.libxkbcommon pkgs.freetype pkgs.harfbuzz pkgs.fontconfig ];
         in {
           default = pkgs.mkShell {
-            buildInputs = [
-              lakeGuard
-              elanGuard
+            packages = [
+              lean4-bin
               pkgs.clang
               pkgs.lld
               pkgs.pkg-config
-              pkgs.wayland
-              pkgs.libxkbcommon
-              pkgs.vulkan-loader
-              pkgs.vulkan-headers
+              pkgs.python3
+              pkgs.git
+              pkgs.bubblewrap
               pkgs.glslang
-              pkgs.harfbuzz
-              pkgs.freetype
-              pkgs.fontconfig
-            ];
+              pkgs.vulkan-headers
+              pkgs.vulkan-loader
+              pkgs.mesa
+            ] ++ libs;
             TURBO_LEAN_EMIT_C = "1";
-            CC = "clang";
+            LEAN_CC = "${pkgs.clang}/bin/clang";
+            shellHook = ''
+              export LEANUI_TEXT_CFLAGS="$(pkg-config --cflags freetype2 harfbuzz fontconfig)"
+              export CPATH="$(pkg-config --cflags-only-I wayland-client xkbcommon freetype2 harfbuzz fontconfig | sed 's/-I//g; s/ /:/g')''${CPATH:+:$CPATH}"
+              export LIBRARY_PATH="${lean4-bin}/lib:$(pkg-config --libs-only-L wayland-client xkbcommon freetype2 harfbuzz fontconfig | sed 's/-L//g; s/ /:/g')''${LIBRARY_PATH:+:$LIBRARY_PATH}"
+              export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath [ pkgs.vulkan-loader pkgs.mesa ]}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+              lvp="$(find ${pkgs.mesa}/share/vulkan -name 'lvp_icd*.json' 2>/dev/null | head -n 1 || true)"
+              if [ -n "$lvp" ]; then export VK_ICD_FILENAMES="$lvp"; fi
+            '';
           };
         });
     };

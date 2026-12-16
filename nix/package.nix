@@ -144,7 +144,7 @@ stdenv.mkDerivation {
   };
 
   meta = with lib; {
-    description = "Pure Lean 4 GPU-accelerated Wayland + Vulkan UI framework and verified LeanUI.Kit";
+    description = "GPU-accelerated Wayland + Vulkan UI framework written in Lean 4 (small C shims for system libraries), with LeanUI.Kit";
     homepage = "https://github.com/Th0rgal/lean-ui";
     license = licenses.mit;
     platforms = platforms.linux;

@@ -178,18 +178,8 @@ jobs:
             libharfbuzz0b \
             libfontconfig1 \
             mesa-vulkan-drivers \
+            fonts-dejavu-core \
             build-essential
-          MULTIARCH="$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || true)"
-          if [ -n "$MULTIARCH" ] && [ -d "/usr/lib/$MULTIARCH" ]; then
-            for lib in wayland-client xkbcommon freetype harfbuzz fontconfig; do
-              so="$(echo /usr/lib/$MULTIARCH/lib${lib}.so* )"
-              so="${so%% *}"
-              if [ -e "$so" ] && [ ! -e "/usr/lib/lib${lib}.so" ]; then
-                $SUDO ln -sfn "$so" "/usr/lib/lib${lib}.so"
-              fi
-            done
-            ls -l /usr/lib/libwayland-client.so /usr/lib/libfreetype.so || true
-          fi
 
       - name: Install elan and Lean toolchain
         if: steps.tools.outputs.preinstalled != 'true'
@@ -353,16 +343,8 @@ jobs:
                  *--jobs*) TL_GLOBAL_JOBS=(--jobs "$JOBS") ;;
                esac ;;
           esac
-          turbo-lean "${TL_GLOBAL_JOBS[@]}" --no-daemon --no-telemetry --max-memory-mb "${TURBO_LEAN_MAX_MEMORY_MB}" build LeanUI LeanUISpec LeanUIRuntime "${TL_JOBS[@]}" --project-dir lean --trust-domain "${TURBO_LEAN_TRUST_DOMAIN:-untrusted}" || (echo "[ci] turbo-lean build fallback to lake build" && (cd lean && LEAN_NUM_THREADS=1 lake build LeanUI LeanUISpec LeanUIRuntime))
-          rm -f lean/.lake/build/bin/lean-ui-selftest lean/.lake/build/bin/lean-ui-selftest.rsp lean/.lake/build/bin/lean-ui-selftest.rsp.sys
-          (cd lean && lake build lean-ui-selftest) || true
-          RSP="lean/.lake/build/bin/lean-ui-selftest.rsp"
-          if [ ! -x lean/.lake/build/bin/lean-ui-selftest ] && [ -f "$RSP" ]; then
-            # Lean's bundled clang links against its own old-glibc sysroot, so system Wayland/font
-            # libraries fail (GLIBC_2.33+ symbols, no memfd_create). Relink with the system cc.
-            python3 -c 'import shlex,sys; a=shlex.split(open(sys.argv[1]).read()); g=lambda i: i+1 < len(a) and a[i]=="-L" and a[i+1].endswith("/lib/glibc"); drop={"-lc_nonshared","-l:ld.so","-lpthread_nonshared","-fuse-ld=lld"}; o=[x for i,x in enumerate(a) if x not in drop and x!="--sysroot" and not (i>0 and a[i-1]=="--sysroot") and not g(i) and not (i>0 and g(i-1))]; open(sys.argv[2],"w").write(" ".join(map(shlex.quote,o)))' "$RSP" "$RSP.sys"
-            cc -o lean/.lake/build/bin/lean-ui-selftest "@$RSP.sys" -Wl,-rpath,"$(cd lean && lean --print-prefix)/lib/lean"
-          fi
+          turbo-lean "${TL_GLOBAL_JOBS[@]}" --no-daemon --no-telemetry --max-memory-mb "${TURBO_LEAN_MAX_MEMORY_MB}" build LeanUI LeanUISpec LeanUIRuntime LeanUIExamples "${TL_JOBS[@]}" --project-dir lean --trust-domain "${TURBO_LEAN_TRUST_DOMAIN:-untrusted}" || (echo "[ci] turbo-lean build fallback to lake build" && (cd lean && LEAN_NUM_THREADS=1 lake build LeanUI LeanUISpec LeanUIRuntime LeanUIExamples))
+          (cd lean && lake build lean-ui-selftest lean-ui-render example-counter example-todo example-dashboard)
           test -x lean/.lake/build/bin/lean-ui-selftest
 
       - name: Audit LeanUI formal specification shards via turbo-lean
@@ -391,19 +373,23 @@ jobs:
 
       - name: Run lean-ui-selftest
         env:
-          VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
           LIBGL_ALWAYS_SOFTWARE: "1"
           LEANUI_REQUIRE_GPU: "1"
         run: |
           set -euo pipefail
           export PATH="$HOME/.elan/bin:$PATH"
-          if [ ! -f "$VK_ICD_FILENAMES" ]; then
-            found="$(find /usr/share/vulkan/icd.d /usr/share/vulkan -name 'lvp_icd*.json' 2>/dev/null | head -n 1 || true)"
-            if [ -n "$found" ]; then
-              export VK_ICD_FILENAMES="$found"
-            fi
-          fi
           lean/.lake/build/bin/lean-ui-selftest
+          # Every example builds and renders headless to a PNG; the layout dump is valid JSON.
+          for ex in counter todo dashboard; do
+            lean/.lake/build/bin/example-$ex --out "$RUNNER_TEMP/examples"
+          done
+          test "$(ls "$RUNNER_TEMP"/examples/*.png | wc -l)" -eq 6
+          python3 scripts/optimize_png.py --check "$RUNNER_TEMP"/examples/*.png
+          lean/.lake/build/bin/lean-ui-render --scene todo --dump-tree | python3 -c 'import json,sys; assert json.load(sys.stdin)'
+          lean/.lake/build/bin/lean-ui-render --scene todo --dump-layout | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["layout"] and d["hitRegions"] and d["focusOrder"]'
+          # `click@<x>,<y>` scripted input, and a failing --out must be a clean error (not a crash).
+          lean/.lake/build/bin/lean-ui-render --scene todo --events "click@60,140,click:12" --out "$RUNNER_TEMP/clickat.png"
+          rc=0; lean/.lake/build/bin/lean-ui-render --scene counter --out /tmp > /dev/null 2>&1 || rc=$?; test "$rc" -eq 1
           rm -rf lean/.lake/build/bin
 
       - name: Locate the turbo-lean binary used for the build
@@ -508,7 +494,6 @@ jobs:
       TURBO_LEAN_TELEMETRY: "off"
       TURBO_LEAN_JOBS: "12"
       LAKE_ARTIFACT_CACHE: "false"
-      VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
       LIBGL_ALWAYS_SOFTWARE: "1"
     steps:
       - name: Checkout repository
@@ -577,16 +562,6 @@ jobs:
             fonts-dejavu-core \
             python3 \
             build-essential
-          MULTIARCH="$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || true)"
-          if [ -n "$MULTIARCH" ] && [ -d "/usr/lib/$MULTIARCH" ]; then
-            for lib in wayland-client xkbcommon freetype harfbuzz fontconfig; do
-              so="$(echo /usr/lib/$MULTIARCH/lib${lib}.so* )"
-              so="${so%% *}"
-              if [ -e "$so" ] && [ ! -e "/usr/lib/lib${lib}.so" ]; then
-                $SUDO ln -sfn "$so" "/usr/lib/lib${lib}.so"
-              fi
-            done
-          fi
 
       - name: Install elan and Lean toolchain
         if: steps.tools.outputs.preinstalled != 'true'
@@ -698,15 +673,7 @@ jobs:
                esac ;;
           esac
           turbo-lean "${TL_GLOBAL_JOBS[@]}" --no-daemon --no-telemetry --max-memory-mb "${TURBO_LEAN_MAX_MEMORY_MB}" build LeanUI LeanUIRuntime "${TL_JOBS[@]}" --project-dir lean || (echo "[ci] turbo-lean build fallback to lake build" && (cd lean && LEAN_NUM_THREADS=1 lake build LeanUI LeanUIRuntime))
-          rm -f lean/.lake/build/bin/orb-desktop-demo lean/.lake/build/bin/orb-desktop-demo.rsp lean/.lake/build/bin/orb-desktop-demo.rsp.sys
-          (cd lean && lake build orb-desktop-demo) || true
-          RSP="lean/.lake/build/bin/orb-desktop-demo.rsp"
-          if [ ! -x lean/.lake/build/bin/orb-desktop-demo ] && [ -f "$RSP" ]; then
-            # Lean's bundled clang links against its own old-glibc sysroot, so system Wayland/font
-            # libraries fail (GLIBC_2.33+ symbols, no memfd_create). Relink with the system cc.
-            python3 -c 'import shlex,sys; a=shlex.split(open(sys.argv[1]).read()); g=lambda i: i+1 < len(a) and a[i]=="-L" and a[i+1].endswith("/lib/glibc"); drop={"-lc_nonshared","-l:ld.so","-lpthread_nonshared","-fuse-ld=lld"}; o=[x for i,x in enumerate(a) if x not in drop and x!="--sysroot" and not (i>0 and a[i-1]=="--sysroot") and not g(i) and not (i>0 and g(i-1))]; open(sys.argv[2],"w").write(" ".join(map(shlex.quote,o)))' "$RSP" "$RSP.sys"
-            cc -o lean/.lake/build/bin/orb-desktop-demo "@$RSP.sys" -Wl,-rpath,"$(cd lean && lean --print-prefix)/lib/lean"
-          fi
+          (cd lean && lake build orb-desktop-demo)
           test -x lean/.lake/build/bin/orb-desktop-demo
 
       - name: Render 36 goldens twice and diff
@@ -718,10 +685,6 @@ jobs:
           "$BIN" --headless-golden-all "$RUNNER_TEMP/goldens_repeat"
           python3 scripts/diff_goldens.py --ref "$RUNNER_TEMP/goldens" --cand "$RUNNER_TEMP/goldens_repeat" --min-ssim 0.985 --require 36
           # Wave 3: every CPU golden must match its Vulkan 1.3 (lavapipe) offscreen readback.
-          if [ ! -f "$VK_ICD_FILENAMES" ]; then
-            found="$(find /usr/share/vulkan/icd.d /usr/share/vulkan -name 'lvp_icd*.json' 2>/dev/null | head -n 1 || true)"
-            [ -n "$found" ] && export VK_ICD_FILENAMES="$found"
-          fi
           mkdir -p "$RUNNER_TEMP/goldens_cpu" "$RUNNER_TEMP/goldens_gpu"
           "$BIN" --headless-golden-all "$RUNNER_TEMP/goldens_cpu" --gpu-readback "$RUNNER_TEMP/goldens_gpu"
           python3 scripts/diff_goldens.py --ref "$RUNNER_TEMP/goldens_cpu" --cand "$RUNNER_TEMP/goldens_gpu" --min-ssim 0.985 --require 36
