@@ -1,141 +1,143 @@
-# `lean-ui` — Architectural Charter & Maxwell Campaign Blueprint
+# lean-ui: instructions for coding agents and contributors
 
-**Repository**: `https://github.com/Th0rgal/lean-ui`
-**Ecosystem**: `Th0rgal/lean-ui` ⟷ `Th0rgal/lean-sys` ⟷ `Th0rgal/turbo-lean` (`LeanNative`) ⟷ `Th0rgal/orb`
+`lean-ui` is a GPU-accelerated desktop UI framework written in Lean 4 (`v4.36.0`): Wayland, Vulkan 1.3,
+HarfBuzz/FreeType, small C11 shims for the system libraries. A screen is a pure function from state to
+a `WidgetNode` tree; layout, scene lowering, hit-testing, focus, scrolling and damage are pure Lean
+code over exact integers. `CLAUDE.md` is a symlink to this file.
 
----
+Read [README.md](README.md) for what it is, [docs/API.md](docs/API.md) for the API map and
+[TRUSTED.md](TRUSTED.md) for what is not proven. Do not describe the project as "100% Lean": it is
+Lean plus C shims plus system libraries.
 
-## 1. Mission & Positioning
+## Setup (Ubuntu / Debian)
 
-`lean-ui` is a **100% Lean 4 (`v4.35.0`), GPU-accelerated, hybrid declarative/immediate UI framework** inspired by Zed's GPUI, built on [`Th0rgal/lean-sys`](https://github.com/Th0rgal/lean-sys) and compiled/verified end-to-end with [`Th0rgal/turbo-lean`](https://github.com/Th0rgal/turbo-lean) (`LeanNative` C-ABI / SIMD / GPU lowering).
-
-Its flagship production consumer is **`orb-desktop`** ([`Th0rgal/orb`](https://github.com/Th0rgal/orb)), replacing the Linux `GTK4 + WebKitGTK 6.0` wrapper (`linux_shell/main.c`) + bundled `SolidJS` WebView runtime with a native Wayland + Vulkan desktop binary that achieves:
-
-1. **Pixel-perfect visual & interactive parity** with Orb Desktop across dark & light themes, HiDPI scale factors (`1.0x`, `1.5x`, `2.0x`), keyboard navigation, streaming transcripts, virtualized turns, code blocks, unified/split diffs, math (`KaTeX` parity), `Mermaid` diagrams, `SearchDialog`, `Settings`, `SideQuestionPanel`, modals, and composer workflows.
-2. **Order-of-magnitude systems improvements** verified on real workloads (`(work_units, error_count)` emitted on every benchmark run): cold start to first interactive frame, full process-tree peak/steady RSS, 1,000-turn transcript open latency, 120 Hz scroll & SSE token-streaming p50/p99 frame times, and `0.0%` unfocused idle CPU.
-3. **Kernel-checked formal UI contracts** (`0 sorryAx`, `0 native_decide`, plain idiomatic Lean 4 under `formal-specs` Summit criteria + Human Spec Cards) composing directly with `Orb/Kernel.lean`, `Orb/Scroll.lean`, `Orb/Stream.lean`, `Orb/Transcript.lean`, and `OrbClient/Reducers.lean` — eliminating the JS $\leftrightarrow$ WASM serialization bridge.
-
----
-
-## 2. Non-Negotiable Engineering Rules
-
-1. **Pure Lean 4 + Minimal C11 Leaf Shims (`0` `.rs`, `0` `.cpp`, `<= 220` LOC per `.c` file)**:
-   - Zero Rust, C++, Objective-C++, Qt, GTK, Electron, or WebKit dependencies inside `lean-ui`.
-   - Interface directly with stable C-ABI system libraries via thin `dlopen` / `@[extern]` C11 leaf shims (`<= 220` LOC each, `-std=gnu11 -O2 -Wall -Wextra -Werror`, matching `orb`'s CI invariant):
-     - `c/lean_ui_wayland.c`: `libwayland-client`, `xdg-shell`, `wp-fractional-scale-v1`, `wp-viewporter`, `zwp-text-input-v3` (fcitx5 dead-key/IME), `libxkbcommon`, Wayland clipboard/data-device, cursor shapes, and XDG Desktop Portal D-Bus file chooser (`flea`).
-     - `c/lean_ui_vulkan.c`: Vulkan 1.3 (`libvulkan.so.1`) swapchain, dynamic rendering, push descriptors, instanced 2D SDF uber-pipeline, plus deterministic offscreen headless RGBA/PNG readback (`--headless-golden`) for automated pixel-diff verification. Keep `LeanUI.Scene` backend-agnostic so Apple Metal (`LeanNative/Backend/MetalLower.lean`) plugs into the exact same `SceneBatch` IR.
-     - `c/lean_ui_vk_bridge.c`: 8-argument Vulkan call trampolines, bounds-checked strided staging/readback copies, and DMA-BUF fd helpers (`dup`/`close`, memfd test buffers, `DMA_BUF_IOCTL_SYNC`-bracketed LINEAR reads).
-     - `c/lean_ui_text.c`: HarfBuzz (`libharfbuzz`) + FreeType 2 (`libfreetype`) + Fontconfig (`libfontconfig`) glyph shaping & rasterization into a shelf-packed R8/RGBA8 GPU glyph & color-emoji atlas with subpixel positioning.
-   - Reuse `Th0rgal/lean-sys` (`LeanSys.{Par,Db,Os,Web,Scan,Gate}`) for event loops, epoll/timers, POSIX sockets, concurrency, and shared Layer-0 contracts.
-
-2. **`turbo-lean` First & Memory-Bounded Inner Loops (`lean-builds`)**:
-   - Check `turbo-lean --version` and `turbo-lean --help` before invoking flags. Never run unguarded `lake build`, `elan`, or `cp -r .lake`.
-   - Ship `flake.nix` with the same `lake`/`leanc`/`elan` guard shims and `TURBO_LEAN_EMIT_C=1` + `clang`/`lld` setup as `orb/flake.nix`.
-   - Bound concurrency by RAM (`--jobs 1 --max-memory-mb 6144` on 8 GiB scopes, `--jobs 2` on 16 GiB). Use `turbo-lean check <file.lean> --decl <Full.DeclName> --max-memory-mb 6144 --no-auto-worktree-link` for sub-second shard iteration, and run full kernel + `turbo-lean --json audit-spec` + `#print axioms` gates at wave integration.
-   - Decouple lightweight `Defs.lean` / `Types.lean` headers from proof shards and widget aggregators so leaf edits never trigger full-cone rebuilds.
-
-3. **Plain Idiomatic Lean Specifications & Summit Criteria (`formal-specs`)**:
-   - Write plain `def`, `structure`, `inductive`, and `theorem` declarations directly over domain types in `lean/LeanUI/Spec/` (`0 import Lean`, `0 sorryAx`, `0 native_decide`). Do **not** depend on retired `Th0rgal/lean-specs` or ceremonial wrapper structs.
-   - Satisfy all four Summit criteria:
-     1. **Simplicity**: Specify observable layout/scene/scroll projections and explicit error rollback (`s' = s`), never `evalSpec := evalImpl` tautologies. Preserve natural diagonal `rfl` proofs without artificial arithmetic detours.
-     2. **No Overlap**: Keep core contract conjuncts logically independent (move derived facts to `theorem` corollaries), partition outcome branches disjointly, use frame lemmas on orthogonal slices, and use conservation/relational laws on legitimately shared state (e.g. glyph atlas shelf occupancy, focus owner).
-     3. **Scoped Completeness**: Use per-trace `CollisionFreeOn hash traceKeys` whenever caching layouts/glyphs over finite hashes (`|Dom| > |Cod|`), and separate raw recognizers from post-extractor TCB inputs (`extractInTcb`).
-     4. **Human Spec Cards & Two-Sided Mutant Regressions**: Accompany every top-level contract with a concise Human Spec Card (`Intent`, `Requirement mapping`, `Reachable positive trace`, `Proved`, `Counterexample/mutant-refuted`, `Unchecked/TCB`, `Outside scope`) and two-sided mutant refutation witnesses (`negWitness`) verified by `turbo-lean --json audit-spec --require-nonempty`.
-
-4. **End-to-End Amdahl & Ablation Ratchet (`ΔE2E >= 1%` or Delete)**:
-   - Every cache tier (`LayoutCache`, shaped-run cache, damage rect culling) or `@[simd]` / `LeanNative` kernel must report non-zero hit counts on real Orb transcripts and measurably improve end-to-end frame time, RSS, or startup ($\ge 1\%$). Delete non-movers immediately to keep $\Delta\text{LOC}$ minimal.
-
----
-
-## 3. Architecture Layout (`LeanUI`)
-
-```text
-lean-ui/
-├── AGENTS.md                  # This charter & Maxwell wave protocol
-├── CLAUDE.md -> AGENTS.md     # Symlink for Claude / OpenCode harnesses
-├── README.md                  # Architecture overview, quickstart & Spec Cards index
-├── flake.nix                  # Nix devShell & package with turbo-lean shims + Vulkan/Wayland/HarfBuzz
-├── turbo-lean.toml            # Fail-closed audit-spec anti-reward-hacking policy
-├── c/                         # C11 leaf shims (<= 220 LOC each, 0 C++/Rust)
-│   ├── lean_ui_wayland.c      # Wayland + xdg-shell + fractional-scale + text-input-v3 + xkbcommon
-│   ├── lean_ui_vulkan.c       # dlopen/dlsym + 6-arg call bridge, scratch memory, CPU raster helpers
-│   ├── lean_ui_vk_bridge.c    # 8-arg Vulkan trampolines, strided staging/readback, DMA-BUF fd helpers
-│   └── lean_ui_text.c         # HarfBuzz + FreeType + Fontconfig shaping & atlas upload
-├── shaders/
-│   ├── scene_sdf.glsl         # Compiled to SPIR-V: rounded rects, borders, shadows, clips, glyphs, images
-│   └── blur_box.comp.glsl     # Separable box blur for backdrop effects
-├── lean/
-│   ├── lean-toolchain         # leanprover/lean4:v4.35.0 (aligned with orb & lean-sys)
-│   ├── lakefile.lean          # Single-line moreLinkArgs, warningAsError := true, C shim targets, exes
-│   ├── turbo-lean.toml        # [ffi] allowlist of every @[extern] (scripts/gen_turbo_lean_ffi.py)
-│   └── LeanUI/
-│       ├── Defs.lean          # Frozen core geometry, style, scene, event & entity types (0 import Lean)
-│       ├── Kernel.lean        # Unboxed @[inline, export] layout, hit-test, scroll & damage kernels
-│       ├── Spec/              # Disjoint formal proof shards (1 owner per shard during Maxwell waves)
-│       │   ├── LayoutSpec.lean    # Flexbox conservation, min/max clamping, device-pixel rounding
-│       │   ├── DamageSpec.lean    # Dirty-rect union soundness & unfocused 0-redraw quiescence
-│       │   ├── SceneDamageSpec.lean # Stable-node scene diff damage
-│       │   ├── FocusSpec.lean     # Single focus owner, modal trap confinement, quiet 1px border step
-│       │   ├── AtlasSpec.lean     # Shelf-allocator non-overlap & per-trace CollisionFreeOn cache soundness
-│       │   ├── SwapchainSpec.lean # Swapchain acquire/present/recreate state machine
-│       │   └── MutantSuite.lean   # Two-sided negative witnesses & executable regression suite
-│       ├── Style.lean         # Tailwind/Cursor-style declarative builders & light/dark theme tokens
-│       ├── Layout.lean        # Flexbox + inline text run breaker + content-hashed LayoutCache
-│       ├── Scene.lean         # Z-ordered primitive batching & scissor stack
-│       ├── Runtime.lean       # Single-owner state store, Wayland frame scheduler, portal/clipboard I/O
-│       ├── Vulkan.lean        # CPU rasterizer (parity reference), render-path selection, PNG encoder
-│       ├── Vulkan{Structs,Device,Swapchain,Pipeline}.lean # Vulkan structs, device + DMA-BUF import, swapchain, instanced pipeline
-│       ├── Swapchain.lean     # Pure swapchain state machine (shared with SwapchainSpec)
-│       ├── Shaders.lean       # Embedded SPIR-V (scripts/gen_leanui_shaders.py)
-│       ├── SelfTest.lean      # `lean-ui-selftest`: Prim.image CPU vs GPU parity + DMA-BUF import
-│       └── Widgets/           # Disjoint reusable widget modules
-│           ├── VirtualList.lean   # Variable-height virtualized list anchored via Orb/Scroll
-│           ├── RichText.lean      # Markdown, syntax-highlighted CodeBlock, inline copy, KaTeX math boxes
-│           ├── DiffViewer.lean    # Unified & split diff viewer
-│           ├── MermaidSvg.lean    # Native SVG / diagram layout & vector tile renderer
-│           ├── Overlays.lean      # Dialog, Field, Select, Tooltip, Toast, SearchDialog
-│           └── Composer.lean      # Multi-line editor, undo/redo, IME preedit, attachments, drag-drop
-└── scripts/
-    ├── capture_orb_goldens.sh # Captures reference PNGs + baseline metrics from WebKitGTK orb-desktop in VM
-    ├── diff_goldens.py        # Computes pixel-diff heatmaps, layout box deltas & SSIM (>= 0.985 gate)
-    ├── bench_desktop.sh       # N >= 20 runs emitting (work_units, error_count, cold_ms, rss_mib, p50_ms, p99_ms)
-    ├── gen_leanui_shaders.py  # GLSL -> embedded SPIR-V in lean/LeanUI/Shaders.lean (`--check` verifies)
-    └── gen_turbo_lean_ffi.py  # Regenerates lean/turbo-lean.toml's [ffi] allowlist (`--check` verifies)
+```bash
+scripts/setup-ubuntu.sh             # apt packages, elan + the pinned toolchain, turbo-lean
+scripts/setup-ubuntu.sh --check     # report what is missing, install nothing
+scripts/setup-ubuntu.sh --contributor   # also Git >= 2.46 and bubblewrap, needed by `turbo-lean pr-verify`
 ```
 
----
+With Nix: `nix develop`. Other distributions: install the packages listed in
+`scripts/setup-ubuntu.sh` and run it with `--check`. No GPU or display is needed: Vulkan falls back
+to Mesa lavapipe (`mesa-vulkan-drivers`), which the loader finds without `VK_ICD_FILENAMES`
+(the ICD file is `lvp_icd.json` or `lvp_icd.x86_64.json` depending on the Mesa version).
 
-## 4. Maxwell Wave Execution & Parallelization Protocol
+## Build and test
 
-When executing this build as an autonomous campaign (`maxwell` + `orchestration` + `lean-builds` + `managed-compute`):
+```bash
+scripts/build.sh                          # libraries, proof shards, every executable
+scripts/build.sh --no-specs lean-ui-render   # skip the proof shards (faster inner loop)
+lean/.lake/build/bin/lean-ui-selftest     # CPU vs Vulkan readback, DMA-BUF import; "lean-ui self-test: ok"
+LEANUI_REQUIRE_GPU=1 lean/.lake/build/bin/lean-ui-selftest   # fail instead of skipping when Vulkan is missing
 
-1. **Freeze Interfaces First ("Build the Lever Before Fan-Out")**:
-   - The coordinator freezes `LeanUI/Defs.lean`, `LeanUI/Kernel.lean` signatures, C-ABI headers, and the Golden/Benchmark Judge (`scripts/diff_goldens.py`, `scripts/bench_desktop.sh`) **before** fanning out parallel workers.
-   - Run an **early self-contained adversarial consultation** (~10–15 min mark once `Defs.lean` + `Spec/` headers are drafted) across $\ge 2$ distinct frontier model families (`consult_model` / distinct-track `writer: false` reviewers; log requested vs. effective model, degrade honestly if a provider is down, and never steer a consultant mid-synthesis) to attack vacuous premises, C-ABI lifetimes, and Wayland/HiDPI edge cases.
+# Mechanical gates (what CI and review run)
+turbo-lean --json audit-spec --require-nonempty lean/LeanUI/Spec/*.lean   # "ok": true
+python3 scripts/gen_turbo_lean_ffi.py --check      # every @[extern] is allow-listed in lean/turbo-lean.toml
+python3 scripts/gen_leanui_shaders.py --check      # embedded SPIR-V matches the GLSL
+wc -l c/*.c                                        # each .c file at most 220 lines
+turbo-lean pr-verify --project-dir lean --base origin/main   # the contributor gate (see CONTRIBUTING.md);
+                                                  # the default --base is HEAD, i.e. a no-op
 
-2. **Preload the Cone Once & Isolate Worktrees**:
-   - Check fixed fleet (`ashur`, `babylon`, `nippur`, `uruk`, `lagash` — never `nimrud` or blind `"auto"`) or provision a warm `boost` (`boost-32vcpu-96gb` with `orb-cow-worktree`) / `boat:xlarge` golden snapshot (`lean-ui-<sha7>-warm`, waiting until `list_managed_snapshots` reports `ready`).
-   - **One file, one owner**: Maintain an explicit open-file ownership ledger `(file, owner_mission_id, branch, last_pushed_sha)` on every sweep. Candidate writers **never** edit `Spec/` judges or `diff_goldens.py`.
-   - Parallelize cleanly across disjoint waves:
-     - **Wave A (Foundation & Proofs — parallel disjoint shards)**:
-       - Shard A1: `LayoutSpec.lean` + `DamageSpec.lean`
-       - Shard A2: `FocusSpec.lean` + `AtlasSpec.lean` + `MutantSuite.lean`
-       - Shard A3: `c/lean_ui_wayland.c` + `Runtime.lean`
-       - Shard A4: `c/lean_ui_vulkan.c` + `shaders/scene_sdf.glsl` + `Scene.lean`
-       - Shard A5: `c/lean_ui_text.c` + HarfBuzz/FreeType atlas + `Layout.lean`
-     - **Wave B (1-Unit Canary -> Widget Shards)**:
-       - Complete **1 end-to-end canary view** (Window + Theme + Sidebar + Headless/VM PNG diff) and verify through the independent oracle before fanning out widget workers across `VirtualList.lean`, `RichText.lean`, `DiffViewer.lean`, `MermaidSvg.lean`, `Overlays.lean`, and `Composer.lean`.
-     - **Wave C (`Th0rgal/orb` Native Desktop Integration)**:
-       - Wire `lean-ui` into `orb` (`OrbDesktop/` consuming `OrbClient/Reducers.lean`, `Orb/Kernel.lean`, `Orb/Scroll.lean`, `Orb/Stream.lean`, `Orb/Transcript.lean`, and `OrbLocald` directly in Lean 4).
-     - **Wave D (Linux VM Pixel-Perfect Loop, Interactive QA & Certified Benchmarks)**:
-       - Run inside an isolated Linux Wayland VM (QEMU NixOS VM or managed Linux VM running Hyprland/headless Wayland + Vulkan + `grim`).
-       - Iterate until **every canonical screen** (Inbox, Streaming Transcript, Code/Diff/Math/Mermaid, SearchDialog, Settings tabs, Approvals/Modals, SideQuestionPanel, Dark & Light, `1x` & `2x` HiDPI) hits **SSIM $\ge 0.985$** with zero layout jumps, and every keyboard/pointer/IME/clipboard/single-instance interaction passes end-to-end.
+# Inner loop on one declaration (sub-second)
+turbo-lean check lean/LeanUI/Spec/LayoutSpec.lean --decl LeanUI.Spec.<name> --max-memory-mb 6144 --no-auto-worktree-link
+```
 
-3. **Kernel & Measurement Oracles (Never Timebox `PASS`)**:
-   - Every worker pushes verified commits before VM TTL expiry (`git push` immediately on coordinator integration).
-   - Final acceptance requires green outputs on **all** mechanical gates:
-     1. `turbo-lean --json audit-spec --require-nonempty lean/LeanUI/Spec/*.lean` (`"ok": true`, `0` sorryAx, `0` native_decide)
-     2. `wc -l c/*.c` confirming every C file is `<= 220` LOC with `0` `.rs`/`.cpp` files
-     3. Linux VM golden suite (`scripts/diff_goldens.py`) passing `SSIM >= 0.985` across Dark/Light & `1x`/`2x`
-     4. Linux VM benchmark receipt (`scripts/bench_desktop.sh`, $N \ge 20$) showing verified `(work_units, error_count == 0)` improvements over `GTK4 + WebKitGTK`
-     5. All `Th0rgal/orb` CI checks green (`orb-core-test`, `orb-locald-test`, `orb-spec-runner`, `turbo-lean --json audit-spec lean/Orb/Spec.lean`, C shim LOC gate) and PR opened on `github.com/Th0rgal/orb` with Human Spec Cards, benchmark table, and Before/After Linux VM screenshots.
+Bound memory on small machines with `--max-memory-mb 6144` (8 GiB) after the subcommand (`build`, `check`,
+`audit-spec` and `pr-verify` take it). In turbo-lean 0.1.0 only `check` accepts `-j/--jobs`; `build` does not.
+Flags move between turbo-lean versions: run `turbo-lean <subcommand> --help` before using one.
+Every Lake library builds with `warningAsError`: a change must produce 0 warnings.
+
+## See what you built (no window needed)
+
+```bash
+lean/.lake/build/bin/lean-ui-render --list
+lean/.lake/build/bin/lean-ui-render --scene todo --scale 2 --light --out /tmp/todo.png
+lean/.lake/build/bin/lean-ui-render --scene todo --events "click:12,text:Buy milk" --out /tmp/todo.png
+lean/.lake/build/bin/lean-ui-render --scene todo --dump-tree      # widget tree as JSON (with label text)
+lean/.lake/build/bin/lean-ui-render --scene todo --dump-layout    # one JSON object: layout rects, hitRegions, focusOrder
+lean/.lake/build/bin/example-counter --out /tmp/out               # initial and scripted states as PNGs
+lean/.lake/build/bin/leanui-kit-goldens /tmp/kit                  # the 8 LeanUI.Kit goldens
+lean/.lake/build/bin/orb-desktop-demo --headless-golden-all /tmp/goldens   # the 36 reference screens
+python3 scripts/diff_goldens.py --ref <dir> --cand <dir> --min-ssim 0.985   # compare two PNG sets
+```
+
+If text is missing from a render, no font resolved: install `fonts-dejavu-core` and `fonts-ibm-plex`.
+Committed screenshots must be recompressed losslessly first: `python3 scripts/optimize_png.py <png>...`
+(the renderer writes uncompressed PNGs, about 4 MB at 1280x800).
+
+## Write an app
+
+Copy `lean/Examples/Counter.lean` to `lean/Examples/<Name>.lean` (every module under `lean/Examples/` is
+built; no lakefile edit). An app is `State`, `update : State → Event → State` and
+`view : Theme → State → WidgetNode`; wrap it with `Headless.Demo.ofApp`, list it in
+`lean/Examples/Registry.lean`, run `scripts/build.sh`, then `lean-ui-render --scene <name> --out x.png`. Build blocks from `WidgetNode.box/rrect/text/icon/...`, the Kit
+builders (`buildActionPill`, `buildSegmentedTabs`, `buildMetricBadge`, `buildStageTopbar`, `icon`)
+and `measuredLabel [unshapedRun style "text"]` for text. Give interactive widgets ids with
+`WidgetNode.focusable id` (or the `id` argument) so `click:<id>` and hit-testing can reach them.
+Sizes are `SubPx` (1/64 px): write `pxToSub 12`. See [docs/API.md](docs/API.md).
+
+## Layout of the repository
+
+```text
+lean/lakefile.lean        Lake targets: LeanUI (default), LeanUISpec, LeanUIRuntime, LeanUIDemo, LeanUIExamples
+lean/lean-toolchain       leanprover/lean4:v4.36.0
+lean/turbo-lean.toml      [ffi] allow-list, [project] excludes, copy of the root [verify] (generated; see CONTRIBUTING.md)
+lean/LeanUI/Defs.lean     frozen core geometry, style, event and entity types
+lean/LeanUI/Kernel.lean   proven kernels: flex, rounding, damage, hit-test, focus, atlas, scroll
+lean/LeanUI/V2Defs.lean   proven damage tree, flex arena
+lean/LeanUI/{Style,Layout,Scene}.lean   builders, flexbox driver, widget tree to draw list
+lean/LeanUI/{Runtime,Wayland,Text,Vulkan*,FFI}.lean   native runtime, system-library bindings
+lean/LeanUI/Headless.lean render a tree to PNG, JSON dumps, scripted events (used by lean-ui-render)
+lean/LeanUI/Widgets/      VirtualList, RichText, CodeBlock, DiffViewer, MermaidSvg, Overlays, Composer, ...
+lean/LeanUI/Kit/          AppShell, theme tokens, toolbar, sidebar, command palette, context menu, goldens
+lean/LeanUI/Spec/         16 proof shards (Layout, Damage, SceneDamage, Focus, Atlas, Swapchain, EngineV2,
+                          WidgetKit, Selection, PointerInput, ScrollReachability, ClusterCaret, FenwickHeight,
+                          StagePartition, MutantSuite, MutantSuiteV2)
+lean/Examples/            example apps, the scene registry, lean-ui-render and example-* mains
+lean/LeanUIDemo/          the reference desktop shell (orb-desktop-demo)
+c/                        7 C11 shims (at most 220 lines each) and their headers
+shaders/                  GLSL; scripts/gen_leanui_shaders.py embeds the SPIR-V in lean/LeanUI/Shaders.lean
+webview-host/, nix/       optional WPE WebKit host and Nix packages
+scripts/                  setup, build, golden judge, benchmark, generators
+docs/                     API.md, ROADMAP_V2.md, historical campaign records (docs/campaign)
+```
+
+## Rules
+
+1. **Lean first, C only as call bridges.** No Rust, C++, Objective-C, Qt, GTK, Electron or WebKit in
+   `lean-ui` itself (the optional `webview-host/` is the one place WPE WebKit appears, out of process).
+   A C shim holds no protocol, layout or rendering logic, stays at most 220 lines, and builds with
+   `-std=gnu11 -O2 -Wall -Wextra -Werror`. A new `@[extern]` goes in `lean/LeanUI/FFI.lean`, then run
+   `python3 scripts/gen_turbo_lean_ffi.py` to refresh the allow-list; `FFI.lean` may contain bindings
+   only. Anything new that is trusted without a proof goes in [TRUSTED.md](TRUSTED.md) in the same PR.
+2. **Pure and exact.** Layout, scrolling, focus and damage use integers (`SubPx` 1/64 px, `scale120`),
+   never floats. Keep them pure so they can be specified.
+3. **Proof hygiene.** No `sorry`, `admit`, new `axiom`, `unsafe`, `implemented_by`, `native_decide`,
+   linter suppression, or `set_option maxHeartbeats` / `maxRecDepth` increase. Only Lean's standard
+   axioms. Never weaken or delete a specification, a theorem statement or a mutant witness to make a
+   proof or a build pass.
+4. **Specifications are plain Lean.** Write `def`, `structure` and `theorem` over the domain types in
+   `lean/LeanUI/Spec/`, state observable behaviour (including "on error the state is unchanged"), keep
+   the conjuncts independent, and pair each contract with a positive trace and a mutant that must
+   fail. Do not prove `evalSpec := evalImpl` tautologies. A module that holds theorems may not declare a
+   nested inductive or an `@[extern]` (the PR gate rejects both).
+5. **Protected paths** (`turbo-lean.toml` `[verify] protected_paths`: `c/**`, `shaders/**`,
+   `scripts/**`, `.github/**`, `lean/lakefile.lean`, `lean/lean-toolchain`, `lean/lake-manifest.json`,
+   `lean/turbo-lean.toml`, `lean/LeanUI/Kernel.lean`, `lean/LeanUI/FFI.lean`, `lean/LeanUI/Spec/**`, `TRUSTED.md`, `turbo-lean.toml`) put a PR in the
+   `tier:spec-or-tcb-delta` lane: say why in the PR body and include the 30-second Spec Brief from
+   [CONTRIBUTING.md](CONTRIBUTING.md). Do not change a spec, the golden judge
+   (`scripts/diff_goldens.py`) or the benchmark (`scripts/bench_desktop.sh`) inside a feature or
+   performance PR.
+6. **Measure before keeping an optimisation.** A cache or SIMD path must show non-zero hits on a real
+   workload and improve frame time, memory or startup by at least 1 percent end to end, or be deleted.
+   Benchmarks emit `(work_units, error_count)`; a run with `error_count != 0` proves nothing.
+7. **Report numbers honestly.** State the device, driver and scale for any measurement (lavapipe is
+   software Vulkan). Do not write claims the evidence in the repository does not back.
+
+## Pull requests
+
+One idea per PR, small diffs, prefer deleting code. Run the gates above before pushing. For a
+rendering change, replay the scene through the CPU reference and the GPU path and link the golden
+comparison (renderer, scale, device). For a layout or input change, record the affected interaction
+in a consuming app. Mark agent-assisted reviews as such. [CONTRIBUTING.md](CONTRIBUTING.md) has the
+PR lanes.
