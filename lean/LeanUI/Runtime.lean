@@ -490,10 +490,11 @@ def stepEventWithFocus (rt : RuntimeState σ) (onEvent : σ → Event → σ × 
 
 end RuntimeState
 
-/-- Coalesce adjacent `.scroll` events in the same Wayland frame (absorbing interleaved `.time`
-stamps emitted by `wl_pointer.axis`) so high-rate touchpad bursts update layout and repaint
-once per frame. Only merges matching pointer coordinates and same-sign axis deltas to preserve
-cross-container routing, clamping, and `Orb.Scroll` unpinning transitions. -/
+/-- Coalesce adjacent `.scroll`, `.pinchUpdate`, and `.swipeUpdate` events in the same Wayland frame
+(absorbing interleaved `.time` stamps emitted by `wl_pointer` / `zwp_pointer_gesture_*`) so high-rate
+touchpad bursts update layout and repaint once per frame. `.scroll` only merges matching pointer
+coordinates and same-sign axis deltas; `.pinchUpdate` sums `(dx, dy, rot)` while keeping the latest
+cumulative `scaleFixed256` relative to `pinchBegin`. -/
 def coalesceScrollEvents (evs : Array Event) : Array Event :=
   evs.foldl (init := #[]) fun acc ev =>
     match ev with
@@ -517,6 +518,38 @@ def coalesceScrollEvents (evs : Array Event) : Array Event :=
             else acc.push ev
           | _ => acc.push ev
         | _ => acc.push ev
+    | .pinchUpdate x2 y2 dx2 dy2 scale2 rot2 =>
+      match acc.back? with
+      | some (.pinchUpdate x1 y1 dx1 dy1 _ rot1) =>
+        if x1 == x2 && y1 == y2 then
+          acc.pop.push (.pinchUpdate x1 y1 (dx1 + dx2) (dy1 + dy2) scale2 (rot1 + rot2))
+        else acc.push ev
+      | some (.time t) =>
+        match acc[acc.size - 2]? with
+        | some (.pinchUpdate x1 y1 dx1 dy1 _ rot1) =>
+          if x1 == x2 && y1 == y2 then
+            let base := acc.pop.pop
+            let base := match base.back? with | some (.time _) => base.pop | _ => base
+            base.push (.time t) |>.push (.pinchUpdate x1 y1 (dx1 + dx2) (dy1 + dy2) scale2 (rot1 + rot2))
+          else acc.push ev
+        | _ => acc.push ev
+      | _ => acc.push ev
+    | .swipeUpdate x2 y2 dx2 dy2 =>
+      match acc.back? with
+      | some (.swipeUpdate x1 y1 dx1 dy1) =>
+        if x1 == x2 && y1 == y2 then
+          acc.pop.push (.swipeUpdate x1 y1 (dx1 + dx2) (dy1 + dy2))
+        else acc.push ev
+      | some (.time t) =>
+        match acc[acc.size - 2]? with
+        | some (.swipeUpdate x1 y1 dx1 dy1) =>
+          if x1 == x2 && y1 == y2 then
+            let base := acc.pop.pop
+            let base := match base.back? with | some (.time _) => base.pop | _ => base
+            base.push (.time t) |>.push (.swipeUpdate x1 y1 (dx1 + dx2) (dy1 + dy2))
+          else acc.push ev
+        | _ => acc.push ev
+      | _ => acc.push ev
     | _ => acc.push ev
 
 /-- Whether an event originates from Wayland `zwp_text_input_v3` IME delivery. -/
@@ -604,7 +637,8 @@ def stepFrameWithRegions {σ : Type} (rt : RuntimeState σ)
     (focusChange : σ → σ → Event → Option Nat := fun _ _ _ => none)
     (focusTraps : σ → List (List EntityId) := fun _ => [])
     (imeSessionKey : σ → String := fun _ => "")
-    (clearPreedit : σ → σ × Bool := fun s => (s, false)) :
+    (clearPreedit : σ → σ × Bool := fun s => (s, false))
+    (images : Option (σ → ImageStore) := none) :
     IO (RuntimeState σ) := do
   let (wl1, runs) ← Wayland.pumpEventRuns rt.wayland
   let mut st := applyEventRuns { rt with wayland := wl1 } (coalesceEventRuns runs)
@@ -616,13 +650,16 @@ def stepFrameWithRegions {σ : Type} (rt : RuntimeState σ)
     return { st with frameCallbackSkips := st.frameCallbackSkips + 1 }
   let frameT0 ← IO.monoNanosNow
   let (bw, bh) := st.wayland.deviceBufferSize
+  let vkBase := match images with
+    | some f => { st.vulkan with images := f st.app }
+    | none => st.vulkan
   let vk0 :=
-    if st.vulkan.width != bw || st.vulkan.height != bh then
-      { st.vulkan with
+    if vkBase.width != bw || vkBase.height != bh then
+      { vkBase with
         width := bw
         height := bh
         framebuffer := ByteArray.empty }
-    else st.vulkan
+    else vkBase
   let ((atlas', clearColor, scene, regions, focusOrder), scrollRegions) ← view { st with vulkan := vk0 }
   let activeScrollbarDrag := reconcileScrollbarDrag st.activeScrollbarDrag scrollRegions
   -- Transfer the old surface into the painter; retaining it in `st` forces
@@ -967,7 +1004,7 @@ def runWindow {σ : Type} (rt0 : RuntimeState σ)
       -- Textures for `Prim.image` (a web view's latest frame), read by every render path.
       rt := { rt with vulkan := { rt.vulkan with images := images rt.app } }
       let damageArea := match rt.damage with | some r => (r.w * r.h).toNat | none => 0
-      rt ← stepFrameWithRegions rt onEvent view focusChange focusTraps imeSessionKey clearPreedit
+      rt ← stepFrameWithRegions rt onEvent view focusChange focusTraps imeSessionKey clearPreedit (some images)
       if let some h := statsOut then
         if rt.framesRendered != rendered then
           let now ← IO.monoNanosNow

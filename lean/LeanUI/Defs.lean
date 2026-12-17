@@ -201,6 +201,20 @@ inductive Event where
   | scroll (x y : Int) (dx dy : Int)
   /-- Wayland `wl_pointer.axis_stop` (fingers lifted off touchpad); `isFinger` distinguishes touchpad from wheel. -/
   | scrollStop (isFinger : Bool)
+  /-- Wayland `zwp_pointer_gesture_pinch_v1.begin` (`x, y` pointer in `Sub`, `fingers` count). -/
+  | pinchBegin (x y : Int) (fingers : Nat)
+  /-- Wayland `zwp_pointer_gesture_pinch_v1.update`: focal pan `(dx, dy)` in `Sub` (`1/64` px),
+      `scaleFixed256` (`wl_fixed_t` 24.8 scale relative to `pinchBegin`, where `256 == 1.0×`),
+      and `rotFixed256` (`wl_fixed_t` 24.8 delta degrees). -/
+  | pinchUpdate (x y : Int) (dx dy : Int) (scaleFixed256 rotFixed256 : Int)
+  /-- Wayland `zwp_pointer_gesture_pinch_v1.end`. -/
+  | pinchEnd (cancelled : Bool)
+  /-- Wayland `zwp_pointer_gesture_swipe_v1.begin` (`x, y` pointer in `Sub`, `fingers` count). -/
+  | swipeBegin (x y : Int) (fingers : Nat)
+  /-- Wayland `zwp_pointer_gesture_swipe_v1.update` (`x, y` pointer and `(dx, dy)` delta in `Sub`). -/
+  | swipeUpdate (x y : Int) (dx dy : Int)
+  /-- Wayland `zwp_pointer_gesture_swipe_v1.end`. -/
+  | swipeEnd (cancelled : Bool)
   /-- Absolute vertical scroll offset (in logical `SubPx`) emitted during scrollbar thumb drag / track jump. -/
   | scrollTo (regionId : EntityId) (offsetY : Nat)
   | key (keysym : UInt32) (mods : UInt32) (state : KeyState)
