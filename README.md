@@ -256,6 +256,7 @@ desktop stack:
 | [`c/`](c/), [`shaders/`](shaders/) | C11 shims and GLSL shaders |
 | [`webview-host/`](webview-host/), [`nix/`](nix/) | Optional WPE WebKit host and the Nix packages |
 | [`docs/API.md`](docs/API.md) | A map of the Lean API: widgets, layout, scene, input, rendering |
+| [`docs/benchmarks/`](docs/benchmarks/) | Benchmark results: [Orb on lean-ui vs T3 Code](docs/benchmarks/2026-12-17-orb-vs-t3.md) (startup, RAM, idle CPU, typing) |
 | [`AGENTS.md`](AGENTS.md) | Instructions for coding agents and contributors: build, render, test, rules |
 | [`TRUSTED.md`](TRUSTED.md) | Everything trusted without a proof |
 
