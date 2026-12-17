@@ -46,6 +46,7 @@ structure DesktopCliConfig where
   gpuReadbackDir : Option System.FilePath := none
   screenOpt : Option ScreenId := none
   benchIterations : Option Nat := none
+  liveWindow : Bool := false
   deriving Repr, Inhabited
 
 /-- Parse `OrbDesktop` CLI arguments. -/
@@ -53,6 +54,8 @@ def parseDesktopArgs (args : List String) : DesktopCliConfig :=
   let rec loop (rem : List String) (cfg : DesktopCliConfig) : DesktopCliConfig :=
     match rem with
     | [] => cfg
+    | "--live" :: rest =>
+      loop rest { cfg with liveWindow := true, runtimeCfg := { cfg.runtimeCfg with headless := false } }
     | "--headless-golden-all" :: dir :: rest =>
       loop rest { cfg with headlessGoldenAllDir := some dir }
     | "--gpu-readback" :: dir :: rest =>
@@ -83,16 +86,29 @@ def parseDesktopArgs (args : List String) : DesktopCliConfig :=
 (updating `GlyphAtlasCache`), or synthesize deterministic fallback `InlineRun` advances when
 running without a font face. -/
 def shapeDesktopRuns (ac : Text.GlyphAtlasCache) (font : Text.FontHandle)
-    (scale120 : Nat) (style : TextStyle) (text : String) :
+    (scale120 : Nat) (style : TextStyle) (text : String) (features : String := "") :
     IO (Text.GlyphAtlasCache × List InlineRun) := do
   if text.isEmpty then
     return (ac, [])
   let devSize64 : UInt32 := ((style.sizeSub * scale120 + scaleDen / 2) / scaleDen).toUInt32
   if font.facePtr != 0 then
-    -- W1-C: bounded shaped-run LRU (`GlyphAtlasCache.shapedRuns`, cap 1024) instead of the uncached FFI leaf.
-    let (acCached, shaped) ← Text.shapeTextCached ac font devSize64 text ""
+    let cacheable := text.utf8ByteSize ≤ Text.maxShapeCacheBytes
+    let rkey : Text.ResolvedRunKey := {
+      fontId := font.fontId
+      face := font.facePtr
+      scale := scale120
+      sizeSub := style.sizeSub
+      text := text
+      features := features
+      producer := 1
+    }
+    if cacheable then
+      if let some (acHit, hitRun) := ac.lookupResolvedRun rkey style then
+        return (acHit, [hitRun])
+    -- W1-C / W9-4: bounded shaped-run LRU + O(1) `resolvedMap` memoization with `Array.push` accumulation.
+    let (acCached, shaped) ← Text.shapeTextCached ac font devSize64 text features
     let mut curAc := acCached
-    let mut glyphs : List ShapedGlyph := []
+    let mut glyphs : Array ShapedGlyph := Array.mkEmpty shaped.size
     let scDen : Int := scaleDen
     let scNum : Int := if scale120 == 0 then 120 else scale120
     for sg in shaped do
@@ -109,18 +125,22 @@ def shapeDesktopRuns (ac : Text.GlyphAtlasCache) (font : Text.FontHandle)
         xOffset := xOffSub
         yOffset := yOffSub
         atlasSrc := entry.uv
+        atlasPage := entry.page
         sizePx := (entry.uv.w.toNat, entry.uv.h.toNat)
         bearingPx := (entry.bearingX, entry.bearingY)
         isColor := entry.isColor
       }
-      glyphs := glyphs ++ [g]
+      glyphs := glyphs.push g
     let run : InlineRun := {
-      glyphs := glyphs
+      glyphs := glyphs.toList
       style := style
       allowBreakAfter := true
       hardBreakAfter := false
     }
-    return (curAc, [run])
+    let nextAc :=
+      if !cacheable then curAc
+      else curAc.insertResolvedRun rkey run
+    return (nextAc, [run])
   else
     return (ac, [overlaySynthRun style text])
 
@@ -476,6 +496,17 @@ def main (args : List String) : IO UInt32 := do
     let scr := dcfg.screenOpt.getD .missionTranscript
     let ok ← renderSingleGoldenToFile rcfg.width rcfg.height scr rcfg.darkTheme rcfg.scale120 outPath
     return (if ok then 0 else 1)
+  if dcfg.liveWindow then
+    let scr := dcfg.screenOpt.getD .missionTranscript
+    let initSt := DesktopState.forScreen scr rcfg.darkTheme rcfg.scale120
+    let rt0Raw ← Runtime.openWindowRuntime { rcfg with headless := false, headlessGolden := none } "org.leanui.orbdesktop" initSt
+    let rt0 := { rt0Raw with focus := initSt.initialFocusState }
+    let rtEnd ← Runtime.runWindow rt0
+      (fun _ st ev => stepDesktopEvent st ev)
+      (fun rt => do return (← renderDesktopFrame rt, []))
+      (focusTraps := fun st => st.initialFocusState.traps)
+    Runtime.shutdownRuntime rtEnd
+    return 0
   -- Default interactive / headless 2-frame verification pass
   let scr := dcfg.screenOpt.getD .missionTranscript
   let initSt := DesktopState.forScreen scr rcfg.darkTheme rcfg.scale120

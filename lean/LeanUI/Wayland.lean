@@ -1036,7 +1036,30 @@ def stepWireEvent (c : WaylandClient) (ev : WlWireEvent) (nowMs : Nat := 0) : IO
       let _ ← marshalRequest ev.proxy 3 0 4 0 0 #[.uint serial]
   else if ev.tag == tagSeat && ev.opcode == 0 then
     if let some (WlWireArg.uint caps) := ev.arg? 0 then
-      if caps &&& 1 != 0 && st.window.pointer == 0 then
+      let wasComposing := st.xkbComposing || st.fallbackDeadSym.isSome
+      let plan := planSeatCapabilities caps (st.window.pointer != 0) (st.window.keyboard != 0)
+        st.enterSerial.isSome wasComposing
+      if plan.releasePointer then
+        if !st.headless then
+          if st.window.cursorDevice != 0 then
+            discard <| marshalRequest st.window.cursorDevice 0 0 1 1 0 #[]
+          if st.window.pointerSwipe != 0 then
+            discard <| marshalRequest st.window.pointerSwipe 0 0 st.window.pointerGesturesVersion 1 0 #[]
+          if st.window.pointerPinch != 0 then
+            discard <| marshalRequest st.window.pointerPinch 0 0 st.window.pointerGesturesVersion 1 0 #[]
+          if st.window.pointerHold != 0 then
+            discard <| marshalRequest st.window.pointerHold 0 0 st.window.pointerGesturesVersion 1 0 #[]
+          if st.window.seatVersion ≥ 3 then
+            discard <| marshalRequest st.window.pointer 1 0 st.window.seatVersion 1 0 #[]
+          else if st.window.fnProxyDestroy != 0 then
+            discard <| nativeCall st.window.fnProxyDestroy st.window.pointer.toUInt64
+        st := { st with
+          window := { st.window with pointer := 0, cursorDevice := 0, pointerSwipe := 0, pointerPinch := 0, pointerHold := 0 }
+          enterSerial := none, pressSerial := none, appliedCursor := none
+          pendingAxisDx := 0, pendingAxisDy := 0, pendingAxisMs := none
+          pendingAxisStop := false, pendingAxisSource := none }
+        if plan.emitPointerLeave then out := out.push .pointerLeave
+      if plan.acquirePointer && !st.headless && ev.proxy != 0 then
         let p ← marshalRequest ev.proxy 0 st.ifaces.wlPointer st.window.seatVersion 0 tagPointer #[.newId]
         let cursorDevice ← if st.window.cursorManager != 0 then
           marshalRequest st.window.cursorManager 1 st.ifaces.wpCursorShapeDevice 1 0 0 #[.newId, .obj p]
@@ -1051,7 +1074,21 @@ def stepWireEvent (c : WaylandClient) (ev : WlWireEvent) (nowMs : Nat := 0) : IO
           marshalRequest st.window.pointerGestures 3 st.ifaces.zwpPointerGestureHold st.window.pointerGesturesVersion 0 tagPointerHold #[.newId, .obj p]
         else pure 0
         st := { st with window := { st.window with pointer := p, cursorDevice, pointerSwipe, pointerPinch, pointerHold } }
-      if caps &&& 2 != 0 && st.window.keyboard == 0 then
+      if plan.releaseKeyboard then
+        if !st.headless then
+          if st.window.seatVersion ≥ 3 then
+            discard <| marshalRequest st.window.keyboard 0 0 st.window.seatVersion 1 0 #[]
+          else if st.window.fnProxyDestroy != 0 then
+            discard <| nativeCall st.window.fnProxyDestroy st.window.keyboard.toUInt64
+        if st.xkbState != 0 then
+          FFI.xkbFree st.xkbState
+        st := { st with
+          window := { st.window with keyboard := 0 }
+          xkbState := 0, pressedKeysyms := [], suppressedKeys := []
+          xkbComposing := false, fallbackDeadSym := none, repeatKey := none }
+        if plan.emitClearPreedit then out := out.push (.preedit "" 0 0)
+        if plan.emitResetModifiers then out := out.push (.modifiers 0)
+      if plan.acquireKeyboard && !st.headless && ev.proxy != 0 then
         let k ← marshalRequest ev.proxy 1 st.ifaces.wlKeyboard st.window.seatVersion 0 tagKeyboard #[.newId]
         st := { st with window := { st.window with keyboard := k } }
   else if ev.tag == tagXdgToplevel then
@@ -1174,10 +1211,30 @@ def stepWireEvent (c : WaylandClient) (ev : WlWireEvent) (nowMs : Nat := 0) : IO
         let xkb ← try FFI.xkbKeymap fd sz catch _ => pure 0
         st := { st with xkbState := xkb }
     else if ev.opcode == 1 then
-      st := { st with repeatKey := none }
+      if st.xkbState != 0 then
+        discard <| (try FFI.xkbModifiers st.xkbState 0 0 0 0 catch _ => pure 0)
+        discard <| (try FFI.xkbModifiers st.xkbState 0 0 0 0x40000000 catch _ => pure 0)
+      let heldCodes : List UInt32 := match ev.arg? 2 with
+        | some (WlWireArg.array bs) => decodeEnterKeycodes bs
+        | _ => []
+      let mut heldSyms : List (UInt32 × UInt32) := []
+      for kc in heldCodes do
+        let sym ← if st.xkbState != 0 then
+          let raw ← try FFI.xkbKey st.xkbState kc catch _ => pure ByteArray.empty
+          let pkt := decodeXkbKeyPacket raw
+          if pkt.composeStatus != 0 then
+            discard <| (try FFI.xkbModifiers st.xkbState 0 0 0 0x40000000 catch _ => pure 0)
+          pure (if pkt.keysym != 0 then pkt.keysym else fallbackEvdevKeysym kc)
+        else
+          pure (fallbackEvdevKeysym kc)
+        heldSyms := (kc, sym) :: heldSyms.filter (·.1 != kc)
+      st := { st with pressedKeysyms := heldSyms, suppressedKeys := [], xkbComposing := false, fallbackDeadSym := none, repeatKey := none }
       out := out.push (.modifiers 0)
       out := out.push (.windowFocus true)
     else if ev.opcode == 2 then
+      if st.xkbState != 0 then
+        discard <| (try FFI.xkbModifiers st.xkbState 0 0 0 0 catch _ => pure 0)
+        discard <| (try FFI.xkbModifiers st.xkbState 0 0 0 0x40000000 catch _ => pure 0)
       let wasComposing := st.xkbComposing || st.fallbackDeadSym.isSome
       st := { st with pressedKeysyms := [], suppressedKeys := [], xkbComposing := false, fallbackDeadSym := none, repeatKey := none }
       if wasComposing then out := out.push (.preedit "" 0 0)
@@ -1263,12 +1320,7 @@ def stepWireEvent (c : WaylandClient) (ev : WlWireEvent) (nowMs : Nat := 0) : IO
                             pressedKeysyms := st.pressedKeysyms.filter (·.1 != key),
                             repeatKey := nextRep }
           else
-            let fallbackSym : UInt32 :=
-              if key == 42 then 0xffe1 else if key == 54 then 0xffe2
-              else if key == 29 then 0xffe3 else if key == 97 then 0xffe4
-              else if key == 56 then 0xffe9 else if key == 100 then 0xffea
-              else if key == 125 then 0xffeb else if key == 126 then 0xffec
-              else key
+            let fallbackSym := fallbackEvdevKeysym key
             let sym := ((st.pressedKeysyms.find? (·.1 == key)).map (·.2)).getD fallbackSym
             st := { st with pressedKeysyms := st.pressedKeysyms.filter (·.1 != key), repeatKey := nextRep }
             out := out.push (.key sym 0 keyState)

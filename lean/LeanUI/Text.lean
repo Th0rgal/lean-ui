@@ -132,14 +132,16 @@ def decodeRasterizedGlyph (b : ByteArray) : RasterizedGlyph :=
 instance : Hashable GlyphKey where
   hash := hashGlyphKey
 
-/-- HarfBuzz shaped-run identity: font, device size (`size64` stored in `sizeSub`), and UTF-8 text. -/
+/-- HarfBuzz shaped-run identity: font, device size (`size64` stored in `sizeSub`), UTF-8 text,
+and OpenType feature string (e.g. `"tnum,calt,liga"`, `"tnum,-liga,-calt"`, `"-liga,-calt"`). -/
 structure ShapedRunKey where
   fontId : UInt32
   sizeSub : Nat
   text : String
+  features : String := ""
   deriving DecidableEq, Repr, Inhabited
 
-/-- FNV-1a over the key bytes, finished with one SplitMix64 mix. -/
+/-- FNV-1a over the key bytes (including OpenType `features`), finished with one SplitMix64 mix. -/
 def hashShapedRunKey (k : ShapedRunKey) : UInt64 := Id.run do
   let prime : UInt64 := 0x100000001b3
   let mut h : UInt64 := 0xcbf29ce484222325
@@ -154,6 +156,10 @@ def hashShapedRunKey (k : ShapedRunKey) : UInt64 := Id.run do
   let utf8 := k.text.toUTF8
   for i in [0:utf8.size] do
     h := (h ^^^ (utf8.get! i).toUInt64) * prime
+  h := (h ^^^ 0xFF) * prime
+  let featUtf8 := k.features.toUTF8
+  for i in [0:featUtf8.size] do
+    h := (h ^^^ (featUtf8.get! i).toUInt64) * prime
   let mut z := h + 0x9e3779b97f4a7c15
   z := (z ^^^ (z >>> 30)) * 0xbf58476d1ce4e5b9
   z := (z ^^^ (z >>> 27)) * 0x94d049bb133111eb
@@ -339,16 +345,21 @@ def rasterizeIcon (paths : List (List (Int × Int))) (size : Nat)
 Longer strings (such as growing streaming replies) bypass caching to prevent thrashing. -/
 def maxShapeCacheBytes : Nat := 128
 
-/-- Maximum retained atlas-resolved short-label runs per `GlyphAtlasCache`. -/
-def maxResolvedRuns : Nat := 512
+/-- Maximum retained atlas-resolved short-label runs per `GlyphAtlasCache` (`W10-2` bounded LRU). -/
+def maxResolvedRuns : Nat := 1024
 
-/-- O(1) lookup key for `GlyphAtlasCache.resolvedMap` (color/underline applied on hit). -/
+/-- O(1) lookup key for `GlyphAtlasCache.resolvedMap` (color/underline applied on hit).
+Includes both `fontId` and `face` so font close/reopen pointer reuse never collides (`W8-1a`),
+plus `producer` (`0` = `Kit.Shaper` scalar-indexed runs, `1` = `LeanUIDemo` byte-cluster runs, `W9-4`). -/
 structure ResolvedRunKey where
+  fontId : Nat := 0
   face : USize
   scale : Nat
   sizeSub : SubPx
   text : String
-  deriving BEq, Hashable, Inhabited
+  features : String := ""
+  producer : UInt8 := 0
+  deriving DecidableEq, BEq, Hashable, Repr, Inhabited
 
 /-- Short label with atlas-resolved glyph positions, scoped to the owning atlas. -/
 structure ResolvedRun where
@@ -391,6 +402,11 @@ structure GlyphAtlasCache where
   missingCharsets : Array String := #[]
   resolved : Array ResolvedRun := #[]
   resolvedMap : Std.HashMap ResolvedRunKey InlineRun := {}
+  /-- Previous generation of `resolvedMap` (`W10-2` 2-generation zero-allocation cache):
+  hits in `resolvedMap` are read-only `O(1)` (`0` allocations), while generation rollover at `cap`
+  rotates `resolvedPrevMap := resolvedMap` so hot chrome labels survive cyclic scans (`workingSet > cap`)
+  and promote back to `resolvedMap` on hit without re-running HarfBuzz FFI. -/
+  resolvedPrevMap : Std.HashMap ResolvedRunKey InlineRun := {}
   hits : Nat := 0
   misses : Nat := 0
   /-- Bounded vector-icon / diagram-lane rasterisation telemetry. -/
@@ -464,6 +480,7 @@ def resetAll (ac : GlyphAtlasCache) : GlyphAtlasCache :=
     cacheMapSynced := true
     resolved := #[]
     resolvedMap := {}
+    resolvedPrevMap := {}
     pendingUploads := none
     gpuDirtyRects := #[]
     generation := ac.generation + 1 }
@@ -557,6 +574,58 @@ def getOrRasterizeIcon (ac : GlyphAtlasCache) (paths : List (List (Int × Int)))
         iconRasterPixels := ac'.iconRasterPixels + px
         maxIconRasterPixels := max ac'.maxIconRasterPixels px }, entry)
 
+/-- Generic 2-generation `O(1)` insert: inserts into `young` when `key ∈ young` or `young.size < cap`,
+or rotates `old := young` and starts a fresh `young` generation when `young.size ≥ cap` (`W10-2`). -/
+def insertTwoGenMap {α β : Type} [BEq α] [Hashable α] (cap : Nat)
+    (young old : Std.HashMap α β) (key : α) (val : β) :
+    Std.HashMap α β × Std.HashMap α β :=
+  if cap == 0 then ({}, {})
+  else if young.contains key || young.size < cap then
+    (young.insert key val, old)
+  else
+    (({} : Std.HashMap α β).insert key val, young)
+
+/-- Generic 2-generation `O(1)` lookup: read-only on `young` hits (`0` map mutations / `0` allocations),
+and bounded promotion via `insertTwoGenMap` on `old` hits (`W10-2`). -/
+def lookupTwoGenMap {α β : Type} [BEq α] [Hashable α] (cap : Nat)
+    (young old : Std.HashMap α β) (key : α) :
+    Option (β × Std.HashMap α β × Std.HashMap α β) :=
+  if cap == 0 then none
+  else
+    match young.get? key with
+    | some val => some (val, young, old)
+    | none =>
+      match old.get? key with
+      | some val =>
+        let (young', old') := insertTwoGenMap cap young old key val
+        some (val, young', old')
+      | none => none
+
+/-- O(1) 2-generation `resolvedMap` lookup: zero-allocation read-only hit on `resolvedMap`,
+bounded `O(1)` promotion from `resolvedPrevMap` across generation rollovers, and `style`
+re-application (`W10-2`). -/
+def lookupResolvedRun (ac : GlyphAtlasCache) (rkey : ResolvedRunKey) (style : TextStyle)
+    (cap : Nat := maxResolvedRuns) : Option (GlyphAtlasCache × InlineRun) :=
+  match lookupTwoGenMap cap ac.resolvedMap ac.resolvedPrevMap rkey with
+  | none => none
+  | some (cachedRun, young', old') =>
+    let ac' : GlyphAtlasCache := {
+      ac with
+      shapeHits := ac.shapeHits + 1
+      resolvedMap := young'
+      resolvedPrevMap := old'
+    }
+    some (ac', { cachedRun with style := style })
+
+/-- Insert or refresh `(rkey, run)` in the 2-generation `resolvedMap` cache, rotating
+`resolvedPrevMap := resolvedMap` in `O(1)` when `resolvedMap.size ≥ cap` instead of wiping hot labels (`W10-2`). -/
+def insertResolvedRun (ac : GlyphAtlasCache) (rkey : ResolvedRunKey) (run : InlineRun)
+    (cap : Nat := maxResolvedRuns) : GlyphAtlasCache :=
+  let (young', old') := insertTwoGenMap cap ac.resolvedMap ac.resolvedPrevMap rkey run
+  { ac with
+    resolvedMap := young'
+    resolvedPrevMap := old' }
+
 end GlyphAtlasCache
 
 /-- Open a font face via Fontconfig (`FFI.fontOpen`). -/
@@ -590,14 +659,20 @@ def insertShapedRun (ac : GlyphAtlasCache) (key : ShapedRunKey) (shaped : Array 
 
 /-- Shape text through `GlyphAtlasCache.shapedRuns` (`LeanUI.IndexedLru`, `cap := 1024`).
 Lookup hits promote only when `entry.1 == key`, so a hash collision cannot return another run.
-Non-empty HarfBuzz feature strings and texts longer than `maxShapeCacheBytes` bypass the LRU
-(the key has no feature field; growing replies must not evict reusable labels). -/
+OpenType `features` (including `Lilex` `"tnum,calt,liga"` and `"tnum,-liga,-calt"`) are part of
+`ShapedRunKey`; only texts longer than `maxShapeCacheBytes` bypass the LRU so growing replies
+do not evict reusable UI labels (`W8-1`). -/
 def shapeTextCached (ac : GlyphAtlasCache) (f : FontHandle) (size64 : UInt32) (text : String)
     (features : String := "") : IO (GlyphAtlasCache × Array ShapedGlyph) := do
   if text.isEmpty then return (ac, #[])
-  if features != "" || text.utf8ByteSize > maxShapeCacheBytes then
+  if text.utf8ByteSize > maxShapeCacheBytes then
     return (ac, ← shapeText f size64 text features)
-  let key : ShapedRunKey := { fontId := f.fontId.toUInt32, sizeSub := size64.toNat, text := text }
+  let key : ShapedRunKey := {
+    fontId := f.fontId.toUInt32
+    sizeSub := size64.toNat
+    text := text
+    features := features
+  }
   let h := hashShapedRunKey key
   match ac.shapedRuns.lookup id h with
   | some entry =>

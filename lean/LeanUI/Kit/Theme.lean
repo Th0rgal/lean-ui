@@ -234,15 +234,18 @@ def measuredLabel (lineHeightSub : SubPx) (runs : List InlineRun) (grow : Nat :=
 before layout runs, so flex `justify := .center` centers the true HarfBuzz advance! -/
 def unshapedRun (style : TextStyle) (text : String) : InlineRun :=
   let charAdv : SubPx := max (6 * subPerPx) ((style.sizeSub * 55) / 100)
+  let cs := text.toList
+  let arr := cs.toArray
   let glyphs : List ShapedGlyph :=
-    text.toList.mapIdx fun idx c => {
-      glyphId := c.toNat
-      cluster := idx
-      xAdvance := charAdv
-      isBreakOpportunity := c == ' '
-      isHardBreak := false
-    }
-  { glyphs := glyphs
+    cs.mapIdx fun idx c =>
+      let isBase := isGraphemeBoundaryAt arr idx
+      { glyphId := c.toNat
+        cluster := if isBase then idx else prevGraphemePos arr idx
+        xAdvance := if isBase then charAdv else 0
+        isBreakOpportunity := c == ' '
+        isHardBreak := false }
+  { scalarLen := some cs.length
+    glyphs := glyphs
     style := style
     allowBreakAfter := false
     hardBreakAfter := false

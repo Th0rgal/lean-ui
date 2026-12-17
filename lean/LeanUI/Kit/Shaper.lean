@@ -72,55 +72,6 @@ def faceFor (b : KitFontBank) (st : TextStyle) : Text.FontHandle :=
 
 end KitFontBank
 
-/-- Shape a UTF-8 string into `List InlineRun` with quarter-pixel subpixel glyph positioning and
-OpenType feature support (`tnum,calt,liga` on `Lilex` metrics/code). -/
-def shapeKitTextRun (ac : Text.GlyphAtlasCache) (face : Text.FontHandle) (scale120 : Nat)
-    (style : TextStyle) (features : String) (text : String) :
-    IO (Text.GlyphAtlasCache × List InlineRun) := do
-  if text.isEmpty then
-    return (ac, [])
-  let devSize64 : UInt32 := ((style.sizeSub * scale120 + scaleDen / 2) / scaleDen).toUInt32
-  if face.facePtr != 0 then
-    let (ac', shaped) ← Text.shapeWithFallback ac face devSize64 text features
-    let mut curAc := ac'
-    let mut glyphs : Array ShapedGlyph := #[]
-    let scDen : Int := scaleDen
-    let scNum : Int := if scale120 == 0 then 120 else scale120
-    let mut penDev64 : Int := 0
-    for (glyphFace, sg) in shaped do
-      let glyphDev64 := penDev64 + sg.xOffset64
-      let fraction := glyphDev64 % 64
-      let subpx := (fraction.toNat / 16).toUInt32
-      let (acG, entry) ← Text.getOrRasterizeGlyph curAc glyphFace sg.glyphId devSize64 subpx
-      curAc := acG
-      let advSubNat : SubPx := ((max 0 sg.xAdvance64 * scDen) / scNum).toNat
-      let xOffSub : Int := ((sg.xOffset64 - fraction) * scDen) / scNum
-      let yOffSub : Int := (sg.yOffset64 * scDen) / scNum
-      glyphs := glyphs.push {
-        glyphId := sg.glyphId.toNat
-        cluster := sg.cluster.toNat
-        xAdvance := advSubNat
-        yAdvance := 0
-        xOffset := xOffSub
-        yOffset := yOffSub
-        atlasSrc := entry.uv
-        atlasPage := entry.page
-        sizePx := (entry.uv.w.toNat, entry.uv.h.toNat)
-        bearingPx := (entry.bearingX, entry.bearingY)
-        isColor := entry.isColor
-      }
-      penDev64 := penDev64 + sg.xAdvance64
-    let run : InlineRun := {
-      scalarLen := some text.length
-      glyphs := glyphs.toList
-      style := style
-      allowBreakAfter := true
-      hardBreakAfter := false
-    }
-    return (curAc, [run])
-  else
-    return (ac, [{ unshapedRun style text with scalarLen := some text.length, isSynthetic := false }])
-
 /-- Build an `O(|s|)` UTF-8 byte-offset -> Unicode scalar-index lookup table of size `s.utf8ByteSize + 1`. -/
 def buildUtf8ByteToScalar (s : String) : Array Nat := Id.run do
   let mut arr : Array Nat := Array.mkEmpty (s.utf8ByteSize + 1)
@@ -132,9 +83,101 @@ def buildUtf8ByteToScalar (s : String) : Array Nat := Id.run do
   arr := arr.push idx
   return arr
 
+/-- Shape a UTF-8 string into `List InlineRun` with quarter-pixel subpixel glyph positioning,
+word-local Unicode scalar `cluster` offsets, ligature `innerStops`, OpenType feature support
+(`tnum,calt,liga` on `Lilex` metrics/code), and O(1) `GlyphAtlasCache.resolvedMap` memoization
+for runs `≤ maxShapeCacheBytes` (re-applying `style` on hit so color/underline never collide, `W8-1`). -/
+def shapeKitTextRun (ac : Text.GlyphAtlasCache) (face : Text.FontHandle) (scale120 : Nat)
+    (style : TextStyle) (features : String) (text : String) :
+    IO (Text.GlyphAtlasCache × List InlineRun) := do
+  if text.isEmpty then
+    return (ac, [])
+  let devSize64 : UInt32 := ((style.sizeSub * scale120 + scaleDen / 2) / scaleDen).toUInt32
+  if face.facePtr != 0 then
+    let cacheable := text.utf8ByteSize ≤ Text.maxShapeCacheBytes
+    let rkey : Text.ResolvedRunKey := {
+      fontId := face.fontId
+      face := face.facePtr
+      scale := scale120
+      sizeSub := style.sizeSub
+      text := text
+      features := features
+    }
+    if cacheable then
+      if let some (acHit, hitRun) := ac.lookupResolvedRun rkey style then
+        return (acHit, [hitRun])
+    let (ac', shaped) ← Text.shapeWithFallback ac face devSize64 text features
+    let chars := text.toList.toArray
+    let nScalars := chars.size
+    let byteToScalar := buildUtf8ByteToScalar text
+    let localScalars : Array Nat :=
+      if byteToScalar.isEmpty then shaped.map (·.2.cluster.toNat)
+      else shaped.map fun (_, sg) => byteToScalar[min sg.cluster.toNat (byteToScalar.size - 1)]!
+    let mut curAc := ac'
+    let mut glyphs : Array ShapedGlyph := #[]
+    let scDen : Int := scaleDen
+    let scNum : Int := if scale120 == 0 then 120 else scale120
+    let mut penDev64 : Int := 0
+    for idx in [0 : shaped.size] do
+      let (glyphFace, sg) := shaped[idx]!
+      let s0 := localScalars[idx]!
+      let isGroupHead := idx == 0 || localScalars[idx - 1]! != s0
+      let inner : List Nat :=
+        if !isGroupHead then []
+        else Id.run do
+          let mut j := idx + 1
+          while j < localScalars.size && localScalars[j]! == s0 do
+            j := j + 1
+          let s1 :=
+            if j < localScalars.size && localScalars[j]! > s0 then localScalars[j]!
+            else if idx > 0 && localScalars[idx - 1]! > s0 then localScalars[idx - 1]!
+            else nScalars
+          return ligatureInnerStops chars s0 s1
+      let glyphDev64 := penDev64 + sg.xOffset64
+      let fraction := glyphDev64 % 64
+      let subpx := (fraction.toNat / 16).toUInt32
+      let (acG, entry) ← Text.getOrRasterizeGlyph curAc glyphFace sg.glyphId devSize64 subpx
+      curAc := acG
+      let advSubNat : SubPx := ((max 0 sg.xAdvance64 * scDen) / scNum).toNat
+      let xOffSub : Int := ((sg.xOffset64 - fraction) * scDen) / scNum
+      let yOffSub : Int := (sg.yOffset64 * scDen) / scNum
+      glyphs := glyphs.push {
+        glyphId := sg.glyphId.toNat
+        cluster := s0
+        xAdvance := advSubNat
+        yAdvance := 0
+        xOffset := xOffSub
+        yOffset := yOffSub
+        atlasSrc := entry.uv
+        atlasPage := entry.page
+        sizePx := (entry.uv.w.toNat, entry.uv.h.toNat)
+        bearingPx := (entry.bearingX, entry.bearingY)
+        isColor := entry.isColor
+        innerStops := inner
+      }
+      penDev64 := penDev64 + sg.xAdvance64
+    let run : InlineRun := {
+      scalarLen := some nScalars
+      glyphs := glyphs.toList
+      style := style
+      allowBreakAfter := true
+      hardBreakAfter := false
+    }
+    let nextAc :=
+      if !cacheable then curAc
+      else curAc.insertResolvedRun rkey run
+    return (nextAc, [run])
+  else
+    return (ac, [{ unshapedRun style text with scalarLen := some text.length, isSynthetic := false }])
+
+/-- Array wrapper around pure `LeanUI.clipInlineRunsEllipsisList` (`W8-2` cure). -/
+@[inline] def clipInlineRunsEllipsis (maxWidth : SubPx) (shapedRuns : Array InlineRun) (dots : List InlineRun) :
+    Array InlineRun :=
+  (clipInlineRunsEllipsisList maxWidth shapedRuns.toList dots).toArray
+
 /-- Recursively shape every synthetic `.text` run and rasterize every `[0..160]` `.vectorIcon` in `node`. -/
 partial def shapeKitWidgetTree (fonts : KitFontBank) (ac : Text.GlyphAtlasCache)
-    (scale120 : Nat) (node : WidgetNode) : IO (Text.GlyphAtlasCache × WidgetNode) := do
+    (scale120 : Nat) (node : WidgetNode) (hideCaret : Bool := false) : IO (Text.GlyphAtlasCache × WidgetNode) := do
   match node with
   | .mk wid focusable hitTestable style payload children =>
     let mut curAc := ac
@@ -158,18 +201,16 @@ partial def shapeKitWidgetTree (fonts : KitFontBank) (ac : Text.GlyphAtlasCache)
             let feats := KitFontBank.featuresFor r.style
             let (ac', rs) ← shapeKitTextRun curAc face scale120 r.style feats txt
             curAc := ac'
-            -- Convert HarfBuzz word-local UTF-8 byte clusters into Unicode scalar offsets
-            -- and shift by `r.editorStart` when part of an editable text field (Bug L5 / ClusterCaretSpec).
-            let byteToScalar := if face.facePtr != 0 then buildUtf8ByteToScalar txt else #[]
+            -- Shift `shapeKitTextRun`'s word-local Unicode scalar clusters and ligature `innerStops`
+            -- by `r.editorStart` when part of an editable text field (Bug L5 / ClusterCaretSpec / Wave 6).
             let baseStart := r.editorStart.getD 0
             for sr in rs do
               let mappedGlyphs :=
-                if face.facePtr != 0 && !byteToScalar.isEmpty then
-                  sr.glyphs.map fun g =>
-                    let localScalar := byteToScalar[min g.cluster (byteToScalar.size - 1)]!
-                    { g with cluster := baseStart + localScalar }
-                else
-                  sr.glyphs.map fun g => { g with cluster := baseStart + g.cluster }
+                if baseStart == 0 then sr.glyphs
+                else sr.glyphs.map fun g =>
+                  { g with
+                    cluster := baseStart + g.cluster
+                    innerStops := g.innerStops.map (baseStart + ·) }
               shapedRuns := shapedRuns.push { sr with
                 editorStart := r.editorStart
                 scalarLen := some txt.length
@@ -180,28 +221,22 @@ partial def shapeKitWidgetTree (fonts : KitFontBank) (ac : Text.GlyphAtlasCache)
             shapedRuns := shapedRuns.push r
         -- Single-line ellipsis (`"…"`) clipping for non-editable fixed-width clipped labels only
         -- (editable `caret.isSome` widgets scroll/clip without corrupting editor cluster indices).
+        -- Walks across all runs (`clipInlineRunsEllipsis`) so multi-run labels retain full prefix runs (`W8-2`).
         if style.clip && style.maxWidth > 0 && caret.isNone then
-          let total := shapedRuns.foldl (fun n r => n + r.glyphs.foldl (fun m g => m + g.xAdvance) 0) 0
+          let runList := shapedRuns.toList
+          let total := inlineRunsAdvanceSub runList
           if total > style.maxWidth && !shapedRuns.isEmpty then
-            let r0 := shapedRuns[0]!
-            let face := fonts.faceFor r0.style
-            let (ac', dots) ← shapeKitTextRun curAc face scale120 r0.style "" "…"
+            let dotStyle := ellipsisStyleForRunsAux style.maxWidth 0 shapedRuns[0]!.style runList
+            let face := fonts.faceFor dotStyle
+            let (ac', dots) ← shapeKitTextRun curAc face scale120 dotStyle "" "…"
             curAc := ac'
-            let dotW := dots.foldl (fun n r => n + r.glyphs.foldl (fun m g => m + g.xAdvance) 0) 0
-            let mut used := 0
-            let mut kept : Array ShapedGlyph := #[]
-            for g in r0.glyphs do
-              if used + g.xAdvance + dotW > style.maxWidth then break
-              used := used + g.xAdvance
-              kept := kept.push g
-            shapedRuns := #[{ r0 with glyphs := kept.toList, allowBreakAfter := false }]
-            for dot in dots do
-              shapedRuns := shapedRuns.push dot
-        pure (WidgetPayload.text lineHeightSub shapedRuns.toList caret)
+            shapedRuns := (clipInlineRunsEllipsisList style.maxWidth runList dots).toArray
+        let caret' := if hideCaret then caret.map (fun c => { c with hideBar := true }) else caret
+        pure (WidgetPayload.text lineHeightSub shapedRuns.toList caret')
       | other => pure other
     let mut shapedChildren : Array WidgetNode := #[]
     for c in children do
-      let (ac', c') ← shapeKitWidgetTree fonts curAc scale120 c
+      let (ac', c') ← shapeKitWidgetTree fonts curAc scale120 c hideCaret
       curAc := ac'
       shapedChildren := shapedChildren.push c'
     return (curAc, .mk wid focusable hitTestable style newPayload shapedChildren.toList)

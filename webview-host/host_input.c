@@ -11,9 +11,10 @@ static guint wpe_button(uint32_t b) {
     }
 }
 
-/* Last pointer position (WPE logical px), multi-click history, and held button modifier bits. */
-static double pointer_x, pointer_y, last_click_x, last_click_y;
-static guint32 last_click_ms, last_click_btn, last_click_count;
+/* Last pointer position (WPE logical px), kinetic-brake tap state, and held button modifier bits. */
+static double pointer_x, pointer_y, press_x, press_y, last_click_x, last_click_y;
+static guint32 press_ms, last_click_ms, last_click_btn, last_click_count;
+static int kinetic_brake_active;
 static WPEModifiers pointer_buttons, pointer_mods;
 static int pointer_known;
 
@@ -184,6 +185,7 @@ static void stack_momentum(gint64 now, double *vx, double *vy) {
 
 static void stop_kinetic(void) {
     if (kinetic_timer_id) { g_source_remove(kinetic_timer_id); kinetic_timer_id = 0; }
+    if (scroll_coasting) { scroll_dx = scroll_dy = 0.0; }
     kinetic_vx = kinetic_vy = 0.0;
     prev_kinetic_vx = prev_kinetic_vy = 0.0;
     prev_kinetic_us = 0;
@@ -337,6 +339,7 @@ void orb_input_reset_resize(void) {
     last_click_ms = 0;
     last_click_btn = 0;
     last_click_count = 0;
+    kinetic_brake_active = 0;
     refresh_pointer_after_scroll();
 }
 
@@ -349,8 +352,23 @@ void orb_view_input(uint32_t kind, int32_t a, int32_t b, uint32_t c, uint32_t mo
     WPEEvent *e = NULL;
     switch (kind) {
     case ORB_WV_IN_MOVE: {
-        /* Even a one-pixel drag can select a narrow glyph. Forward every sample
-         * and let the release below use its own position (PointerInputSpec V2). */
+        /* Even a one-pixel drag can select a narrow glyph (`PointerInputSpec` V2).
+         * Only while a fast-coast kinetic brake is actively captured (`W5-3a` / `Q5-1` / `Q5-2`)
+         * do we require > 2.3 dev px displacement before promoting the brake into `POINTER_DOWN`. */
+        if (kinetic_brake_active) {
+            double dist_dev = hypot(x - press_x, y - press_y) * ws;
+            if (dist_dev <= 2.3) return;
+            kinetic_brake_active = 0;
+            if (!pointer_buttons) {
+                pointer_buttons |= WPE_MODIFIER_POINTER_BUTTON1;
+                last_click_x = press_x; last_click_y = press_y;
+                last_click_btn = WPE_BUTTON_PRIMARY; last_click_ms = press_ms; last_click_count = 1;
+                WPEEvent *dn = wpe_event_pointer_button_new(WPE_EVENT_POINTER_DOWN, v,
+                    WPE_INPUT_SOURCE_MOUSE, press_ms, m | pointer_buttons, WPE_BUTTON_PRIMARY, press_x, press_y, 1);
+                wpe_view_event(v, dn);
+                wpe_event_unref(dn);
+            }
+        }
         if (pointer_buttons) {
             double page_zoom = current_page_zoom();
             if (fabs(x - last_click_x) > 4.0 * page_zoom || fabs(y - last_click_y) > 4.0 * page_zoom)
@@ -369,8 +387,31 @@ void orb_view_input(uint32_t kind, int32_t a, int32_t b, uint32_t c, uint32_t mo
                           : btn == WPE_BUTTON_MIDDLE ? WPE_MODIFIER_POINTER_BUTTON2
                           : btn == WPE_BUTTON_SECONDARY ? WPE_MODIFIER_POINTER_BUTTON3 : 0;
         double page_zoom = current_page_zoom();
+        int was_fast_coasting = scroll_coasting && hypot(kinetic_vx, kinetic_vy) >= 0.20;
         stop_kinetic();
+        if (down && btn == WPE_BUTTON_PRIMARY && was_fast_coasting) {
+            /* Tap-to-brake (`touchpad.tap_to_click = true` @ >= 200 logical px/s): halt coasting
+             * immediately without setting BUTTON1 or clicking moving links; promotes on drag (Q5-1/W5-3). */
+            last_click_ms = 0; last_click_btn = 0; last_click_count = 0;
+            press_x = x; press_y = y; press_ms = t;
+            kinetic_brake_active = 1;
+            pointer_x = x; pointer_y = y; pointer_mods = m; pointer_known = 1;
+            return;
+        }
+        if (!down && btn == WPE_BUTTON_PRIMARY && kinetic_brake_active) {
+            pointer_buttons &= ~bbit;
+            kinetic_brake_active = 0;
+            pointer_x = x; pointer_y = y; pointer_mods = m; pointer_known = 1;
+            refresh_pointer_after_scroll();
+            return;
+        }
+        if (!down && !(pointer_buttons & bbit)) {
+            kinetic_brake_active = 0;
+            pointer_x = x; pointer_y = y; pointer_mods = m; pointer_known = 1;
+            return;
+        }
         if (down) {
+            kinetic_brake_active = 0;
             pointer_buttons |= bbit;
             /* Track coherent spatial+temporal click count in host state: wpe_view_compute_press_count
              * ignores distance and would emit false count=3 paragraph selection on A -> far B -> B (Q-B). */
@@ -396,6 +437,7 @@ void orb_view_input(uint32_t kind, int32_t a, int32_t b, uint32_t c, uint32_t mo
         break;
     }
     case ORB_WV_IN_SCROLL: {
+        kinetic_brake_active = 0;
         gint64 now = g_get_monotonic_time();
         int is_subpx = (c & ORB_WV_SCROLL_SUBPX) != 0;
         int is_finger = is_subpx ? ((c & ORB_WV_SCROLL_FINGER) != 0) : 1;
@@ -465,6 +507,7 @@ void orb_view_input(uint32_t kind, int32_t a, int32_t b, uint32_t c, uint32_t mo
         return;
     }
     case ORB_WV_IN_KEY: {
+        kinetic_brake_active = 0;
         stop_kinetic();
         guint keycode = (guint)a + 8, keyval = 0; /* evdev -> xkb keycode */
         WPEKeymap *km = wpe_display_get_keymap(wpe_view_get_display(v));
@@ -545,7 +588,7 @@ void orb_view_input(uint32_t kind, int32_t a, int32_t b, uint32_t c, uint32_t mo
         WPEToplevel *top = wpe_view_get_toplevel(v);
         if (top) wpe_toplevel_state_changed(top, a ? WPE_TOPLEVEL_STATE_ACTIVE : WPE_TOPLEVEL_STATE_NONE);
         if (a) { orb_clipboard_sync(); wpe_view_focus_in(v); }
-        else { stop_kinetic(); release_held_buttons(); pointer_known = 0; last_click_count = 0; wpe_view_focus_out(v); }
+        else { stop_kinetic(); release_held_buttons(); pointer_known = 0; last_click_count = 0; kinetic_brake_active = 0; wpe_view_focus_out(v); }
         if (orb_host.web)
             webkit_web_view_evaluate_javascript(orb_host.web,
                 a ? "document.documentElement&&(document.documentElement.dataset.windowFocused='true');window.dispatchEvent(new CustomEvent('orb:window-focus',{detail:true}))"

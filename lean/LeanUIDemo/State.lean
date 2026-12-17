@@ -501,11 +501,12 @@ A no-op (`nextBuf == prevBuf`) emits `none`, so a quiescent composer does not re
 def stepDesktopEvent (st : DesktopState) (ev : Event) : DesktopState × Damage :=
   match ev with
   | .text utf8 =>
-    composerEditDamage st st.composer (st.composer.insertText utf8)
+    composerEditDamage st st.composer (st.composer.insertTextReplacingSelection utf8)
   | .preedit utf8 _ _ =>
-    composerEditDamage st st.composer (st.composer.setPreedit utf8)
+    let base := if !utf8.isEmpty && st.composer.hasSelection then st.composer.deleteSelectionOrAround 0 0 else st.composer
+    composerEditDamage st st.composer (base.setPreedit utf8)
   | .imeBatch db da commit preedit _ _ =>
-    composerEditDamage st st.composer (st.composer.applyImeBatch db da commit preedit)
+    composerEditDamage st st.composer (st.composer.applyImeBatchReplacingSelection db da commit preedit)
   | .key keysym mods state =>
     if state == .pressed || state == .repeated then
       match st.composer.editKey? keysym mods with

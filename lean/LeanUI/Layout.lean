@@ -22,6 +22,9 @@ structure ShapedGlyph where
   isColor : Bool := false
   isBreakOpportunity : Bool := false
   isHardBreak : Bool := false
+  /-- Interior extended-grapheme-boundary scalar offsets strictly inside a multi-grapheme ligature
+      (e.g. `[1]` for `"->"`), empty (`[]`) for atomic graphemes (`"e\u0301"`, `"👨‍👩‍👧‍👦"`). -/
+  innerStops : List Nat := []
   deriving DecidableEq, Repr, Inhabited
 
 /-- A contiguous inline word/segment made of shaped glyphs. -/
@@ -48,6 +51,68 @@ namespace InlineRun
   r.scalarLen.getD r.glyphs.length
 
 end InlineRun
+
+/-- Structural glyph advance sum (`SubPx` / `Nat`). -/
+def glyphsAdvanceSub : List ShapedGlyph → Nat
+  | [] => 0
+  | g :: gs => (g.xAdvance : Nat) + glyphsAdvanceSub gs
+
+/-- Structural `InlineRun` list advance sum (`SubPx` / `Nat`). -/
+def inlineRunsAdvanceSub : List InlineRun → Nat
+  | [] => 0
+  | r :: rs => glyphsAdvanceSub r.glyphs + inlineRunsAdvanceSub rs
+
+/-- Accumulate glyphs from one overflowing run while `used + g.xAdvance + dotW ≤ maxW` (`W8-2`). -/
+def clipGlyphsToEllipsisBudgetAux (dotW maxW used : Nat) (acc : List ShapedGlyph) :
+    List ShapedGlyph → Nat × List ShapedGlyph
+  | [] => (used, acc.reverse)
+  | g :: gs =>
+    if used + (g.xAdvance : Nat) + dotW > maxW then (used, acc.reverse)
+    else clipGlyphsToEllipsisBudgetAux dotW maxW (used + (g.xAdvance : Nat)) (g :: acc) gs
+
+/-- Walk all `InlineRun`s for single-line ellipsis truncation, keeping full prefix runs that fit
+and truncating only the first overflowing run (never pushing a degenerate 0-glyph content run, `W8-2`). -/
+def clipRunsToEllipsisBudgetAux (dotW maxW used : Nat) (acc : List InlineRun) :
+    List InlineRun → List InlineRun
+  | [] => acc.reverse
+  | r :: rs =>
+    let runW := glyphsAdvanceSub r.glyphs
+    if used + runW + dotW ≤ maxW then
+      clipRunsToEllipsisBudgetAux dotW maxW (used + runW) (r :: acc) rs
+    else
+      let (_, kept) := clipGlyphsToEllipsisBudgetAux dotW maxW used [] r.glyphs
+      if !kept.isEmpty then
+        acc.reverse ++ [{ r with glyphs := kept, allowBreakAfter := false, hardBreakAfter := false }]
+      else
+        match acc with
+        | [] => []
+        | prev :: rest =>
+          rest.reverse ++ [{ prev with allowBreakAfter := false, hardBreakAfter := false }]
+
+/-- Select the `TextStyle` of the run where ellipsis truncation occurs (`W8-2c` quorum hardening),
+so `"…"` inherits the face/weight/color of the actually truncated run rather than the final run. -/
+def ellipsisStyleForRunsAux (maxW used : Nat) (fallback : TextStyle) (runs : List InlineRun) : TextStyle :=
+  match runs with
+  | [] => fallback
+  | r :: rs =>
+    let runW := glyphsAdvanceSub r.glyphs
+    if used + runW > maxW then r.style
+    else ellipsisStyleForRunsAux maxW (used + runW) r.style rs
+
+/-- Pure multi-run single-line ellipsis clipper (`W8-2` cure):
+returns `runs` unchanged when `total ≤ maxWidth` or `runs.isEmpty`, returns `[]` when `dotW > maxWidth`
+on an overflowing label, and otherwise retains every full prefix run that fits alongside `dots`
+with total advance `≤ maxWidth` (`ShaperPasteNavSpec.clipInlineRunsEllipsisList_width_le_maxWidth`). -/
+def clipInlineRunsEllipsisList (maxWidth : Nat) (runs dots : List InlineRun) : List InlineRun :=
+  let total := inlineRunsAdvanceSub runs
+  if total ≤ maxWidth || runs.isEmpty then runs
+  else
+    let dotW := inlineRunsAdvanceSub dots
+    if dotW > maxWidth then []
+    else
+      let prefixRuns := clipRunsToEllipsisBudgetAux dotW maxWidth 0 [] runs
+      let cleanDots := dots.map fun d => { d with allowBreakAfter := false, hardBreakAfter := false }
+      prefixRuns ++ cleanDots
 
 /-- Positioned glyph within a broken line (relative to the text block top-left in `SubPx`). -/
 structure PositionedGlyph where
@@ -88,7 +153,61 @@ structure WrapAcc where
   ySub : SubPx := 0
   hardBreakAfter : Bool := false
 
-/-- Tail-recursive wrap. Glyphs stay in an `Array` until each `WrappedLine` is emitted. -/
+/-- Group consecutive `ShapedGlyph`s sharing an identical `cluster` into indivisible grapheme chunks
+    (structural recursion on `List ShapedGlyph` so emergency wrapping never splits a grapheme). -/
+def groupClusterChunksAux (curCluster : Nat) (curRev : List ShapedGlyph) :
+    List ShapedGlyph → List (List ShapedGlyph)
+  | [] => if curRev.isEmpty then [] else [curRev.reverse]
+  | g :: gs =>
+    if g.cluster == curCluster then
+      groupClusterChunksAux curCluster (g :: curRev) gs
+    else
+      curRev.reverse :: groupClusterChunksAux g.cluster [g] gs
+
+def groupClusterChunks : List ShapedGlyph → List (List ShapedGlyph)
+  | [] => []
+  | g :: gs => groupClusterChunksAux g.cluster [g] gs
+
+@[inline] def glyphListAdvance (gs : List ShapedGlyph) : SubPx :=
+  gs.foldl (fun x g => x + g.xAdvance) 0
+
+/-- Emergency grapheme-safe line breaker for a single run starting at `x = 0` whose advance exceeds
+    `maxWidthSub > 0`: packs whole `cluster` chunks onto `maxWidthSub`-bounded lines while always
+    advancing by at least one grapheme chunk per line (even if a single grapheme exceeds `maxWidthSub`). -/
+def placeOversizedChunks (maxWidthSub runH : SubPx) (curY : SubPx) (color : Color)
+    (hardBreakAfter : Bool) (acc : Array WrapAcc) (curGlyphs : Array PositionedGlyph)
+    (curX : SubPx) : List (List ShapedGlyph) →
+    Array PositionedGlyph × SubPx × SubPx × SubPx × Array WrapAcc
+  | [] =>
+    if hardBreakAfter then
+      let acc' := acc.push {
+        hardBreakAfter := true
+        glyphs := curGlyphs
+        widthSub := curX
+        heightSub := runH
+        ySub := curY
+      }
+      (#[], 0, 0, curY + runH, acc')
+    else
+      (curGlyphs, curX, runH, curY, acc)
+  | chunk :: rest =>
+    let cAdv := glyphListAdvance chunk
+    if curX > 0 && curX + cAdv > maxWidthSub then
+      let acc' := acc.push {
+        glyphs := curGlyphs
+        widthSub := curX
+        heightSub := runH
+        ySub := curY
+      }
+      let nextY := curY + runH
+      let (placed, nextX) := placeGlyphsInto #[] 0 nextY color chunk
+      placeOversizedChunks maxWidthSub runH nextY color hardBreakAfter acc' placed nextX rest
+    else
+      let (merged, nextX) := placeGlyphsInto curGlyphs curX curY color chunk
+      placeOversizedChunks maxWidthSub runH curY color hardBreakAfter acc merged nextX rest
+
+/-- Tail-recursive wrap. Uses word/run boundaries first; falls back to grapheme-safe emergency breaks
+    when a single run starting at `x = 0` exceeds `maxWidthSub > 0`. -/
 def wrapInlineRunsGo (maxWidthSub defaultLineHeight : SubPx)
     (curGlyphs : Array PositionedGlyph) (curX curLineH curY : SubPx)
     (acc : Array WrapAcc) (runs : List InlineRun) : Array WrapAcc :=
@@ -115,18 +234,29 @@ def wrapInlineRunsGo (maxWidthSub defaultLineHeight : SubPx)
         heightSub := completedH
         ySub := curY
       }
-      let (placed, nextX) := placeGlyphsInto #[] 0 nextY r.style.color r.glyphs
-      if r.hardBreakAfter then
-        let acc'' := acc'.push {
-          hardBreakAfter := true
-          glyphs := placed
-          widthSub := nextX
-          heightSub := runH
-          ySub := nextY
-        }
-        wrapInlineRunsGo maxWidthSub defaultLineHeight #[] 0 0 (nextY + runH) acc'' rs
+      if maxWidthSub > 0 && runAdv > maxWidthSub then
+        let (remG, remX, remH, remY, acc'') :=
+          placeOversizedChunks maxWidthSub runH nextY r.style.color r.hardBreakAfter acc' #[] 0
+            (groupClusterChunks r.glyphs)
+        wrapInlineRunsGo maxWidthSub defaultLineHeight remG remX remH remY acc'' rs
       else
-        wrapInlineRunsGo maxWidthSub defaultLineHeight placed nextX runH nextY acc' rs
+        let (placed, nextX) := placeGlyphsInto #[] 0 nextY r.style.color r.glyphs
+        if r.hardBreakAfter then
+          let acc'' := acc'.push {
+            hardBreakAfter := true
+            glyphs := placed
+            widthSub := nextX
+            heightSub := runH
+            ySub := nextY
+          }
+          wrapInlineRunsGo maxWidthSub defaultLineHeight #[] 0 0 (nextY + runH) acc'' rs
+        else
+          wrapInlineRunsGo maxWidthSub defaultLineHeight placed nextX runH nextY acc' rs
+    else if maxWidthSub > 0 && curX == 0 && runAdv > maxWidthSub then
+      let (remG, remX, remH, remY, acc') :=
+        placeOversizedChunks maxWidthSub runH curY r.style.color r.hardBreakAfter acc curGlyphs 0
+          (groupClusterChunks r.glyphs)
+      wrapInlineRunsGo maxWidthSub defaultLineHeight remG remX remH remY acc' rs
     else
       let lineH' := max curLineH runH
       let (merged, nextX) := placeGlyphsInto curGlyphs curX curY r.style.color r.glyphs
@@ -167,37 +297,53 @@ def wrapInlineRuns (maxWidthSub defaultLineHeight : SubPx) (runs : List InlineRu
 
 /-- Insertion stops of a displayed editor row, in logical scalar and pixel coordinates. -/
 structure EditorRow where
-  endX : SubPx := 0
   start : Nat
   stops : List (Nat × SubPx)
   top : SubPx
   height : SubPx
+  /-- Total visual width (`line.widthSub`) of the displayed line, used for full-glyph soft-wrap selections. -/
+  widthSub : SubPx := 0
   deriving Inhabited
 
-/-- Coalesce consecutive positioned glyphs sharing an identical `cluster` (e.g. base + combining mark)
-    and subdivide multi-scalar ligature spans (`c1 > c0 + 1`, e.g. `"->"` in `Lilex`) into monotone
-    per-scalar visual stops (`ClusterCaretSpec.subdivideClusterSpan`). -/
-private def expandRowStops (rawStops : List (Nat × SubPx)) : List (Nat × SubPx) := Id.run do
-  -- 1. Deduplicate consecutive equal cluster IDs, keeping the leading glyph's visual X
-  let mut dedup : Array (Nat × SubPx) := #[]
-  for p in rawStops do
-    match dedup.back? with
-    | some prev => if prev.1 != p.1 then dedup := dedup.push p
-    | none => dedup := dedup.push p
-  -- 2. Subdivide monotone multi-scalar ligature intervals `(c0, x0) .. (c1, x1)`
-  let n := dedup.size
-  if n ≤ 1 then return dedup.toList
+@[inline] def EditorRow.endX (r : EditorRow) : SubPx :=
+  r.widthSub
+
+/-- Build visual insertion stops for one `WrappedLine`:
+    1. Coalesces consecutive positioned glyphs sharing an identical `cluster` (e.g. base + combining mark
+       or ZWJ sequence), keeping the leading glyph's `relX` and summing the cluster's total visual width.
+    2. Subdivides ONLY explicit multi-grapheme ligatures (`innerStops` non-empty, e.g. `"->"`) across the
+       cluster's visual width, never splitting single-grapheme multi-scalar clusters (`"e\u0301"`,
+       `"👨‍👩‍👧‍👦"`) and never interpolating across RTL/LTR cluster jumps.
+    3. Deduplicates scalar offsets so every visual stop in `EditorRow.stops` has a unique logical scalar ID. -/
+def expandLineStops (glyphs : List PositionedGlyph) (ends : List (Nat × SubPx)) :
+    List (Nat × SubPx) := Id.run do
+  let mut groups : Array (Nat × SubPx × SubPx × List Nat) := #[]
+  for pg in glyphs do
+    let c := pg.glyph.cluster
+    let adv := pg.glyph.xAdvance
+    match groups.back? with
+    | some (prevC, prevX, prevAdv, prevInner) =>
+      if prevC == c then
+        groups := groups.pop.push (prevC, prevX, prevAdv + adv, prevInner)
+      else
+        groups := groups.push (c, pg.relX, adv, pg.glyph.innerStops)
+    | none =>
+      groups := groups.push (c, pg.relX, adv, pg.glyph.innerStops)
+  let mut raw : Array (Nat × SubPx) := #[]
+  for (c0, x0, advSum, inner) in groups.toList do
+    raw := raw.push (c0, x0)
+    if !inner.isEmpty then
+      let m := inner.length + 1
+      let mut idx := 1
+      for s in inner do
+        raw := raw.push (s, x0 + (advSum * idx) / m)
+        idx := idx + 1
+  for e in ends do
+    raw := raw.push e
   let mut out : Array (Nat × SubPx) := #[]
-  for i in [0 : n - 1] do
-    let (c0, x0) := dedup[i]!
-    let (c1, x1) := dedup[i + 1]!
-    if c1 > c0 + 1 && x1 ≥ x0 && c1 - c0 ≤ 16 then
-      let k := c1 - c0
-      for j in [0 : k] do
-        out := out.push (c0 + j, x0 + ((x1 - x0) * j) / k)
-    else
-      out := out.push (c0, x0)
-  out := out.push dedup[n - 1]!
+  for p in raw.toList do
+    if !out.toList.any (fun q => q.1 == p.1) then
+      out := out.push p
   return out.toList
 
 /-- Resolve empty lines and soft-wrap boundaries against the displayed glyph clusters.
@@ -208,17 +354,24 @@ def editorRows (lines : List WrappedLine) (length : Nat) : List EditorRow := Id.
   for line in lines.reverse do
     let last := rows.isEmpty
     let stop := next - (if !last && line.hardBreakAfter then 1 else 0)
-    -- Subdivide the final cluster before giving the shared insertion stop
-    -- to the next row. Its visual right edge still belongs to this row.
-    let expanded := expandRowStops (line.glyphs.map (fun g => (g.glyph.cluster, g.relX)) ++ [(stop, line.widthSub)])
+    let ends := if last || line.hardBreakAfter then [(stop, line.widthSub)] else []
+    let expanded := expandLineStops line.glyphs ends
     let stops := if last || line.hardBreakAfter then expanded else expanded.filter (·.1 != stop)
     let first := stops.foldl (fun n p => min n p.1) stop
-    rows := { start := first, endX := line.widthSub, stops, top := line.ySub, height := line.heightSub } :: rows
+    rows := {
+      start := first, stops,
+      top := line.ySub, height := line.heightSub, widthSub := line.widthSub
+    } :: rows
     next := first
   return rows
 
+/-- Resolve the displayed `EditorRow` index owning logical scalar `caret`:
+    matches an exact visual stop `p.1 == caret` first (preserving row ownership across emergency-wrapped
+    RTL runs where `row.start` is descending), falling back to ascending `row.start ≤ caret`. -/
 def editorRowIndex (rows : List EditorRow) (caret : Nat) : Nat :=
-  (rows.takeWhile (·.start ≤ caret)).length - 1
+  match rows.findIdx? (fun r => r.stops.any (fun p => p.1 == caret)) with
+  | some idx => idx
+  | none => (rows.takeWhile (·.start ≤ caret)).length - 1
 
 /-- Hit-test a content-relative X coordinate (`relXSub` in `SubPx`) against one `EditorRow`,
     returning the scalar offset of the closest visual insertion stop (`ClusterCaretSpec.clickXToPos`). -/
@@ -239,36 +392,58 @@ def hitTestEditorRows (rows : List EditorRow) (relXSub relYSub : Int) : Nat :=
   | none => 0
   | some row => hitTestEditorRowX row relXSub
 
-/-- Compute content-relative `SubPx` selection highlight rectangles across `rows` for scalar
-    range `[selMin, selMax)` (`selMin < selMax`). -/
-def selectionRectsForRows (rows : List EditorRow) (selMin selMax : Nat) : List Rect := Id.run do
-  if selMin ≥ selMax || rows.isEmpty then return []
-  let mut rects : Array Rect := #[]
-  let n := rows.length
-  for i in [0 : n] do
-    let row := rows[i]!
-    let rowEnd : Nat :=
-      if i + 1 < n then rows[i + 1]!.start
-      else match row.stops.getLast? with | some (p, _) => max row.start p | none => row.start
+/-- Resolve the visual `SubPx` X coordinate of scalar `pos` on `row`:
+    matches an exact stop `p.1 == pos` first (preserving non-monotone RTL/bidi visual stops such as
+    `(scalar 0, xSub 2312)` in `"مرحبا hello"` so click-to-caret and painted caret round-trip),
+    falling back to the first stop `p.1 > pos`, or the trailing row stop. -/
+def resolveRowCaretX (row : EditorRow) (pos : Nat) : SubPx :=
+  match row.stops.find? (fun p => p.1 == pos) with
+  | some (_, x) => x
+  | none =>
+    match row.stops.find? (fun p => p.1 > pos) with
+    | some (_, x) => x
+    | none =>
+      match row.stops.getLast? with
+      | some (_, x) => x
+      | none => 0
+
+def maxEditorStopScalar (rows : List EditorRow) (init : Nat) : Nat :=
+  rows.foldl (fun m r => r.stops.foldl (fun k p => max k p.1) m) init
+
+def selectionRectsForRowsGo (selMin selMax tailMax : Nat) : List EditorRow → List Rect
+  | [] => []
+  | row :: rest =>
+    let hasNext := !rest.isEmpty
+    let rowEnd : Nat := match rest with
+      | nxt :: _ => nxt.start
+      | [] => max row.start tailMax
+    let restRects := selectionRectsForRowsGo selMin selMax tailMax rest
     if selMax > row.start && selMin < max (row.start + 1) rowEnd then
-      let xFor (pos : Nat) : SubPx :=
-        match row.stops.find? (fun p => p.1 ≥ pos) with
-        | some (_, x) => x
-        | none => match row.stops.getLast? with | some (_, x) => x | none => 0
-      let x0 : SubPx := xFor (max selMin row.start)
-      let x1 : SubPx :=
-        if selMax ≥ rowEnd && i + 1 < n then
-          if Nat.blt x0 row.endX then row.endX else x0 + pxToSub 4
+      let xFor (pos : Nat) : SubPx := resolveRowCaretX row pos
+      let x0 := xFor (max selMin row.start)
+      let rowRight := max row.endX row.widthSub
+      let x1 :=
+        if selMax ≥ rowEnd && hasNext then
+          let endStopX := match row.stops.getLast? with | some (_, x) => x | none => x0
+          max (x0 + pxToSub 4) (max rowRight endStopX)
         else
           xFor selMax
       let w := max (pxToSub 2) (max x0 x1 - min x0 x1)
-      rects := rects.push {
-        x := Int.ofNat (min x0 x1)
+      { x := Int.ofNat (min x0 x1)
         y := Int.ofNat row.top
         w := Int.ofNat w
-        h := Int.ofNat (max (pxToSub 2) row.height)
-      }
-  return rects.toList
+        h := Int.ofNat (max (pxToSub 2) row.height) } :: restRects
+    else
+      restRects
+
+/-- Compute content-relative `SubPx` selection highlight rectangles across `rows` for scalar
+    range `[selMin, selMax)` (`selMin < selMax`) in single-pass `O(rows)` structural recursion. -/
+def selectionRectsForRows (rows : List EditorRow) (selMin selMax : Nat) : List Rect :=
+  if selMin ≥ selMax then []
+  else
+    match rows with
+    | [] => []
+    | first :: _ => selectionRectsForRowsGo selMin selMax (maxEditorStopScalar rows first.start) rows
 
 /-- Scroll state for a 2D or vertical scroll container in `SubPx`. -/
 structure ScrollSpec where
@@ -416,10 +591,15 @@ def measureNode (availWidthSub : SubPx) : LayoutNode → SubPx × SubPx
     let marW := s.margin.horizontal
     let marH := s.margin.vertical
     let innerAvailW := availWidthSub - (padW + marW)
-    -- A single run starts at x=0, so it never wraps internally. Intrinsic
-    -- measurement only needs its extent, not a freshly positioned glyph list.
+    -- A single run that fits within `innerAvailW` (or when unconstrained) needs no glyph placement;
+    -- an oversized single run (e.g. a 200-char unbroken URL) wraps via `wrapInlineRuns`.
     let (textW, textH) := match runs with
-      | [r] => (r.advance, if r.glyphs.isEmpty && !r.hardBreakAfter then 0 else max r.style.lineHeightSub lineHeightSub)
+      | [r] =>
+        let rAdv := r.advance
+        if innerAvailW == 0 || rAdv ≤ innerAvailW then
+          (rAdv, if r.glyphs.isEmpty && !r.hardBreakAfter then 0 else max r.style.lineHeightSub lineHeightSub)
+        else
+          let (_, w, h) := wrapInlineRuns innerAvailW lineHeightSub runs; (w, h)
       | _ => let (_, w, h) := wrapInlineRuns innerAvailW lineHeightSub runs; (w, h)
     let rawW := max s.basis (textW + padW)
     let rawH := max (textH + padH) s.minHeight
@@ -645,7 +825,7 @@ def layoutNode (scale120 : Nat) (focusOwner : Option EntityId) (focusColor : Col
         let lines := (wrapInlineRuns (contentW - textStyle.padding.horizontal) lineH runs).1
         let rows := editorRows lines length
         match rows[editorRowIndex rows caret]? with
-        | some row => max (min sc.offsetY row.top) (row.top + row.height - vpH)
+        | some row => max (min sc.offsetY row.top) (min row.top (row.top + row.height - vpH))
         | none => sc.offsetY
       | _, _ => sc.offsetY
     let limX := scrollLimit contentW vpW
@@ -687,13 +867,14 @@ where
         (curMain + m + stepGap) stepGap cs ms mws
     | _, _, _ => []
 
-/-- Content-addressed layout cache key combining node identity/hash, viewport bounds, and scale. -/
+/-- Content-addressed layout cache key combining node identity/hash, viewport bounds, scale, and focus chrome. -/
 structure LayoutCacheKey where
   nodeHash : UInt64
   availW : SubPx
   availH : SubPx
   scale120 : Nat
   focusOwner : Option EntityId
+  focusColor : Color := 0
   deriving DecidableEq, Repr, Inhabited
 
 /-- FNV-1a 64-bit hash combiner for `LayoutCacheKey`. -/
@@ -709,31 +890,116 @@ structure LayoutCacheKey where
   let focusVal : UInt64 := match k.focusOwner with
     | none => 0
     | some eid => eid.toUInt64 + 1
-  mixU64 h4 focusVal
+  mixU64 (mixU64 h4 focusVal) k.focusColor.toUInt64
 
-/-- Structural 64-bit hash of a `LayoutNode` for `LayoutCache`. -/
+@[inline] def mixBool (h : UInt64) (b : Bool) : UInt64 :=
+  mixU64 h (if b then 1 else 0)
+
+@[inline] def mixInt (h : UInt64) (z : Int) : UInt64 :=
+  let tag : UInt64 := if z < 0 then 1 else 0
+  mixU64 (mixU64 h tag) z.natAbs.toUInt64
+
+@[inline] def mixOptNat (h : UInt64) (o : Option Nat) : UInt64 :=
+  match o with
+  | none => mixU64 h 0
+  | some n => mixU64 (mixU64 h 1) n.toUInt64
+
+@[inline] def hashEdges (h : UInt64) (e : Edges) : UInt64 :=
+  mixU64 (mixU64 (mixU64 (mixU64 h e.top.toUInt64) e.right.toUInt64) e.bottom.toUInt64) e.left.toUInt64
+
+@[inline] def hashRect (h : UInt64) (r : Rect) : UInt64 :=
+  mixInt (mixInt (mixInt (mixInt h r.x) r.y) r.w) r.h
+
+@[inline] def hashCornerRadii (h : UInt64) (c : CornerRadii) : UInt64 :=
+  mixU64 (mixU64 (mixU64 (mixU64 h c.topLeft.toUInt64) c.topRight.toUInt64)
+    c.bottomRight.toUInt64) c.bottomLeft.toUInt64
+
+@[inline] def hashBorderStyle (h : UInt64) (b : BorderStyle) : UInt64 :=
+  mixU64 (hashEdges h b.widths) b.color.toUInt64
+
+@[inline] def hashShadowStyle (h : UInt64) (sh : ShadowStyle) : UInt64 :=
+  let h1 := mixInt (mixInt h sh.offsetX) sh.offsetY
+  let h2 := mixInt (mixU64 h1 sh.blur.toUInt64) sh.spread
+  mixU64 h2 sh.color.toUInt64
+
+@[inline] def hashTextStyle (h : UInt64) (ts : TextStyle) : UInt64 :=
+  let roleTag : UInt64 := match ts.role with
+    | .uiChrome => 1 | .editorialProse => 2 | .monoCode => 3 | .iconGlyph => 4
+  let h1 := mixU64 (mixU64 (mixU64 (mixU64 (mixU64 h ts.fontId.toUInt64) ts.sizeSub.toUInt64)
+    ts.lineHeightSub.toUInt64) ts.weight.toUInt64) ts.color.toUInt64
+  let h2 := mixBool (mixBool (mixBool h1 ts.monospace) ts.italic) ts.underline
+  mixBool (mixBool (mixU64 h2 roleTag) ts.tabularNums) ts.ligatures
+
+/-- Mix every geometry- and `ComputedBox`-determining field of `BoxStyle` into `LayoutCache` node hashes (`W7-4` cure:
+prevents false cache hits when `minHeight`/`maxHeight`/`minWidth`/`maxWidth`/padding/margin/align/paint change). -/
+@[inline] def hashBoxStyleLayout (h : UInt64) (s : BoxStyle) : UInt64 :=
+  let axisTag : UInt64 := match s.axis with | .row => 1 | .column => 2
+  let alignTag : UInt64 := match s.align with
+    | .start => 1 | .center => 2 | .«end» => 3 | .stretch => 4
+  let justifyTag : UInt64 := match s.justify with
+    | .start => 1 | .center => 2 | .end_ => 3 | .spaceBetween => 4
+  let h1 := mixU64 (mixU64 (mixU64 h axisTag) alignTag) justifyTag
+  let h2 := hashEdges (hashEdges h1 s.padding) s.margin
+  let h3 := mixU64 (mixU64 (mixU64 (mixU64 h2 s.gap.toUInt64) s.basis.toUInt64) s.grow.toUInt64) s.shrink.toUInt64
+  let h4 := mixU64 (mixU64 (mixU64 (mixU64 h3 s.minWidth.toUInt64) s.maxWidth.toUInt64)
+    s.minHeight.toUInt64) s.maxHeight.toUInt64
+  let h5 := hashShadowStyle (hashBorderStyle (hashCornerRadii (mixU64 h4 s.background.toUInt64) s.radii) s.border) s.shadow
+  mixBool (mixBool (mixU64 h5 s.opacity.toUInt64) s.clip) s.clipRounded
+
+def hashNatList (h : UInt64) : List Nat → UInt64
+  | [] => mixU64 h 0
+  | n :: ns => hashNatList (mixU64 (mixU64 h 1) n.toUInt64) ns
+
+def hashShapedGlyphs (h : UInt64) : List ShapedGlyph → UInt64
+  | [] => mixU64 h 0
+  | g :: gs =>
+    let h1 := mixU64 (mixU64 (mixU64 (mixU64 h 1) g.glyphId.toUInt64) g.cluster.toUInt64) g.xAdvance.toUInt64
+    let h2 := mixInt (mixInt (mixInt h1 g.yAdvance) g.xOffset) g.yOffset
+    let h3 := mixU64 (mixU64 (mixU64 (hashRect h2 g.atlasSrc) g.atlasPage.toUInt64)
+      g.sizePx.1.toUInt64) g.sizePx.2.toUInt64
+    let h4 := mixInt (mixInt h3 g.bearingPx.1) g.bearingPx.2
+    let h5 := mixBool (mixBool (mixBool h4 g.isColor) g.isBreakOpportunity) g.isHardBreak
+    let h6 := hashNatList h5 g.innerStops
+    hashShapedGlyphs h6 gs
+
+def hashInlineRuns (h : UInt64) : List InlineRun → UInt64
+  | [] => mixU64 h 0
+  | r :: rs =>
+    let h1 := mixOptNat (mixOptNat (mixU64 h 1) r.editorStart) r.scalarLen
+    let h2 := hashTextStyle h1 r.style
+    let h3 := mixBool (mixBool (mixBool h2 r.allowBreakAfter) r.hardBreakAfter) r.isSynthetic
+    let h4 := hashShapedGlyphs h3 r.glyphs
+    hashInlineRuns h4 rs
+
+@[inline] def hashScrollSpec (h : UInt64) (sc : ScrollSpec) : UInt64 :=
+  let h1 := mixU64 (mixU64 (mixU64 (mixU64 h sc.offsetX.toUInt64) sc.offsetY.toUInt64)
+    sc.contentWidth.toUInt64) sc.contentHeight.toUInt64
+  let h2 := match sc.revealCaret with
+    | none => mixU64 h1 0
+    | some (c, l) => mixU64 (mixU64 (mixU64 h1 1) c.toUInt64) l.toUInt64
+  mixU64 (mixBool h2 sc.showScrollbar) sc.scrollbarOpacity.toUInt64
+
+/-- Structural 64-bit hash of a `LayoutNode` for `LayoutCache`, covering all layout-affecting
+`BoxStyle`, `ScrollSpec`, and `InlineRun`/`ShapedGlyph` geometry inputs (`W7-4`). -/
 def hashLayoutNode : LayoutNode → UInt64
   | .box id s children =>
     let h0 := mixU64 14695981039346656037 (match id with | none => 0 | some i => i.toUInt64 + 1)
-    let h1 := mixU64 h0 s.basis.toUInt64
-    let h2 := mixU64 h1 s.grow.toUInt64
-    let h3 := mixU64 h2 s.gap.toUInt64
-    hashLayoutNodeList h3 children
+    let h1 := hashBoxStyleLayout (mixU64 h0 11) s
+    hashLayoutNodeList h1 children
   | .text id s lh runs =>
     let h0 := mixU64 14695981039346656037 (match id with | none => 0 | some i => i.toUInt64 + 2)
-    let h1 := mixU64 h0 s.basis.toUInt64
+    let h1 := hashBoxStyleLayout (mixU64 h0 23) s
     let h2 := mixU64 h1 lh.toUInt64
-    mixU64 h2 runs.length.toUInt64
+    hashInlineRuns h2 runs
   | .scroll id s sc child =>
     let h0 := mixU64 14695981039346656037 (match id with | none => 0 | some i => i.toUInt64 + 3)
-    let h1 := mixU64 h0 sc.offsetX.toUInt64
-    let h2 := mixU64 h1 sc.offsetY.toUInt64
-    let h3 := mixU64 h2 s.basis.toUInt64
-    mixU64 (mixU64 h3 (hash sc.revealCaret)) (hashLayoutNode child)
+    let h1 := hashBoxStyleLayout (mixU64 h0 37) s
+    let h2 := hashScrollSpec h1 sc
+    mixU64 h2 (hashLayoutNode child)
 where
   hashLayoutNodeList (acc : UInt64) : List LayoutNode → UInt64
-    | [] => acc
-    | n :: ns => hashLayoutNodeList (mixU64 acc (hashLayoutNode n)) ns
+    | [] => mixU64 acc 0
+    | n :: ns => hashLayoutNodeList (mixU64 (mixU64 acc 1) (hashLayoutNode n)) ns
 
 /-- Deterministic 64-bit FNV-1a/Mix64 of content plus constraints. Same bits as `hashLayoutCacheKey`. -/
 @[inline] def hashLayoutKey (k : LayoutCacheKey) : UInt64 :=
@@ -777,6 +1043,7 @@ def layoutWithCache (cache : LayoutCache) (scale120 : Nat) (focusOwner : Option 
     availH := availH
     scale120 := scale120
     focusOwner := focusOwner
+    focusColor := focusColor
   }
   match cache.lookup hashLayoutKey key with
   | some computed =>

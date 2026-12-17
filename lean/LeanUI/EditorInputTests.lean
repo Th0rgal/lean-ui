@@ -7,10 +7,10 @@ open Widgets WebView Kit.CommandPalette
 
 def editorInputSelfTest : IO Unit := do
   let check (ok : Bool) (msg : String) : IO Unit := unless ok do throw (IO.userError msg)
-  let glyph (cluster x : Nat) : PositionedGlyph :=
-    { glyph := { glyphId := 1, cluster, xAdvance := 640 }, relX := x, relY := 0, color := 0 }
+  let glyph (cluster x : Nat) (adv : SubPx := 640) (innerStops : List Nat := []) : PositionedGlyph :=
+    { glyph := { glyphId := 1, cluster, xAdvance := adv, innerStops }, relX := x, relY := 0, color := 0 }
   let lines : List WrappedLine :=
-    [{ glyphs := [glyph 0 0, glyph 1 640], widthSub := 1920, heightSub := 1024 },
+    [{ glyphs := [glyph 0 0, glyph 1 640 1280 [2]], widthSub := 1920, heightSub := 1024 },
      { glyphs := [glyph 3 0], widthSub := 640, ySub := 1024, heightSub := 1024 }]
   let rows := editorRows lines 4
   check (rows[0]!.stops == [(0,0),(1,640),(2,1280)]) "wrapped ligature scalar or boundary ownership"

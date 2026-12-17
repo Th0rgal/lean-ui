@@ -112,33 +112,41 @@ lean_obj_res lean_ui_icon_mask(b_lean_obj_arg segments, size_t w, size_t h, uint
   return out;
 }
 
-/* Separable RGBA8 box pass; the Lean caller checks dimensions and limits
- * radius to 65535 so the exact integer channel sum fits in uint32_t. */
-lean_obj_res lean_ui_box_axis(b_lean_obj_arg src, size_t w, size_t h,
-                              size_t r, uint8_t horizontal) {
-  size_t size = lean_sarray_size(src);
-  if (!w || !h || !r || r > 65535 || w > SIZE_MAX / 4 / h || w*h*4 != size) {
-    lean_inc(src); return src;
+static void box_a8(const uint8_t *s, uint8_t *d, size_t w, size_t h, size_t r, int hz) {
+  size_t ln = hz ? h : w, n = hz ? w : h, st = hz ? 1 : w; uint32_t win = (uint32_t)(2*r+1);
+  for (size_t l = 0; l < ln; ++l) {
+    size_t b = l * (hz ? w : 1); uint32_t sum = 0;
+    for (size_t k = 0; k < win; ++k) sum += s[b + (k<=r ? 0 : k-r<n ? k-r : n-1)*st];
+    for (size_t i = 0; i < n; ++i) {
+      d[b + i*st] = (uint8_t)((sum + (uint32_t)r) / win);
+      sum = sum - s[b + (i<r ? 0 : i-r)*st] + s[b + (i+r+1<n ? i+r+1 : n-1)*st];
+    }
+  }
+}
+/* Separable RGBA8 box pass (or 3-pass alpha-only shadow blur when r & 0x10000). */
+lean_obj_res lean_ui_box_axis(b_lean_obj_arg src, size_t w, size_t h, size_t r, uint8_t horizontal) {
+  size_t size = lean_sarray_size(src), sig = r & 0xffffu;
+  if (!w || !h || !sig || (r & ~0x1ffffu) || w > SIZE_MAX / 4 / h || w*h*4 != size) { lean_inc(src); return src; }
+  const uint8_t *pixels = lean_sarray_cptr(src);
+  if (r & 0x10000u) {
+    size_t n = w*h, rs[3] = {sig-1, sig-1, sig}; uint8_t *wk = (uint8_t *)malloc(2*n);
+    if (!wk) return lean_alloc_sarray(1, 0, 0);
+    for (size_t i = 0; i < n; ++i) wk[i] = pixels[4*i+3];
+    for (int p = 0; p < 3; ++p) if (rs[p]) { box_a8(wk, wk+n, w, h, rs[p], 1); box_a8(wk+n, wk, w, h, rs[p], 0); }
+    lean_obj_res out = lean_alloc_sarray(1, size, size); uint8_t *dst = lean_sarray_cptr(out);
+    for (size_t i = 0; i < n; ++i) dst[4*i] = dst[4*i+1] = dst[4*i+2] = dst[4*i+3] = wk[i];
+    free(wk); return out;
   }
   lean_obj_res out = lean_alloc_sarray(1, size, size);
   uint8_t *dst = lean_sarray_cptr(out);
-  const uint8_t *pixels = lean_sarray_cptr(src);
-  size_t lines = horizontal ? h : w, len = horizontal ? w : h;
-  size_t stride = horizontal ? 4 : w*4;
-  uint32_t width = 2*r+1;
+  size_t lines = horizontal ? h : w, len = horizontal ? w : h, stride = horizontal ? 4 : w*4;
+  uint32_t width = (uint32_t)(2*r+1);
   for (size_t line=0; line<lines; ++line) {
-    size_t base = line * (horizontal ? w*4 : 4);
-    uint32_t sum[4] = {0};
-    for (size_t k=0; k<width; ++k) {
-      size_t i = k <= r ? 0 : k-r < len ? k-r : len-1;
-      for (size_t c=0; c<4; ++c) sum[c] += pixels[base+i*stride+c];
-    }
+    size_t base = line * (horizontal ? w*4 : 4); uint32_t sum[4] = {0};
+    for (size_t k=0; k<width; ++k) { size_t i = k <= r ? 0 : k-r < len ? k-r : len-1; for (size_t c=0; c<4; ++c) sum[c] += pixels[base+i*stride+c]; }
     for (size_t i=0; i<len; ++i) {
       size_t old = i<r ? 0 : i-r, next = i+r+1<len ? i+r+1 : len-1;
-      for (size_t c=0; c<4; ++c) {
-        dst[base+i*stride+c] = (sum[c]+r)/width;
-        sum[c] = sum[c]-pixels[base+old*stride+c]+pixels[base+next*stride+c];
-      }
+      for (size_t c=0; c<4; ++c) { dst[base+i*stride+c] = (uint8_t)((sum[c]+(uint32_t)r)/width); sum[c] = sum[c]-pixels[base+old*stride+c]+pixels[base+next*stride+c]; }
     }
   }
   return out;
