@@ -62,6 +62,15 @@ structure ContextMenuState where
   sub2Hovered : Option Nat := none
   inSub : Bool := false
   inSub2 : Bool := false
+  scrollPrimaryPx : Int := 0
+  scrollSecondaryPx : Int := 0
+  scrollTertiaryPx : Int := 0
+  manualScrollPrimary : Bool := false
+  manualScrollSecondary : Bool := false
+  manualScrollTertiary : Bool := false
+  navAnchor : Option Nat := none
+  subNavAnchor : Option Nat := none
+  sub2NavAnchor : Option Nat := none
   deriving Repr, BEq, Inhabited
 
 def primaryMenuWidthPx : Int := 204
@@ -70,39 +79,95 @@ def menuPadYPx : Int := 4
 def menuRowHeightPx : Int := 28
 def menuSepHeightPx : Int := 9
 
-def panelHeightPx (items : Array MenuItem) : Int :=
-  items.foldl (fun acc it => acc + (if it.isSeparator then menuSepHeightPx else menuRowHeightPx))
-    (menuPadYPx * 2)
+@[inline] def menuItemHeightPx (it : MenuItem) : Int :=
+  if it.isSeparator then menuSepHeightPx else menuRowHeightPx
 
-def itemOffsetYPx (items : Array MenuItem) (targetIdx : Nat) : Int := Id.run do
-  let mut y : Int := menuPadYPx
-  for i in [:min targetIdx items.size] do
-    if let some it := items[i]? then
-      y := y + (if it.isSeparator then menuSepHeightPx else menuRowHeightPx)
-  return y
+def panelHeightPx (items : Array MenuItem) : Int :=
+  items.foldl (fun acc it => acc + menuItemHeightPx it) (menuPadYPx * 2)
+
+/-- Maximum height available for a context-menu panel inside a `winH`-tall window (`4px` margin each side). -/
+@[inline] def maxMenuPanelHeightPx (winH : Int) : Int :=
+  max 0 (winH - 8)
+
+/-- Viewport-clamped height of a menu panel (`W7-3` cure: prevents tall panels from extending past `winH - 4`). -/
+@[inline] def clampedPanelHeightPx (items : Array MenuItem) (winH : Int) : Int :=
+  min (panelHeightPx items) (maxMenuPanelHeightPx winH)
+
+def itemOffsetYPxAux (acc : Int) : List MenuItem → Nat → Int
+  | [], _ => acc
+  | _, 0 => acc
+  | it :: rest, k + 1 => itemOffsetYPxAux (acc + menuItemHeightPx it) rest k
+
+def itemOffsetYPx (items : Array MenuItem) (targetIdx : Nat) : Int :=
+  itemOffsetYPxAux menuPadYPx items.toList targetIdx
+
+/-- Compute clamped vertical scroll offset (`≥ 0`) for an overflow menu panel, auto-revealing `focusIdx`
+when `manualScroll = false` (keyboard / initial focus) without snapping back after manual wheel scrolling (`0px`). -/
+def panelScrollYPx (items : Array MenuItem) (panelH storedScrollPx : Int)
+    (focusIdx : Option Nat) (manualScroll : Bool := false) : Int :=
+  let fullH := panelHeightPx items
+  if fullH ≤ panelH then 0
+  else
+    let innerH := max 1 (panelH - menuPadYPx * 2)
+    let contentH := max 0 (fullH - menuPadYPx * 2)
+    let maxScroll := max 0 (contentH - innerH)
+    let base := max 0 (min storedScrollPx maxScroll)
+    if manualScroll then base
+    else match focusIdx with
+      | none => base
+      | some idx =>
+        match items[idx]? with
+        | none => base
+        | some it =>
+          let rowTop := itemOffsetYPx items idx - menuPadYPx
+          let rowH := menuItemHeightPx it
+          let revealed :=
+            if rowTop < base then rowTop
+            else if rowTop + rowH > base + innerH then min rowTop (rowTop + rowH - innerH)
+            else base
+          max 0 (min revealed maxScroll)
 
 /-- Clamped primary menu rectangle inside `(winW, winH)` logical pixels. -/
 def primaryRect (cm : ContextMenuState) (winW winH : Int) : Rect :=
-  let mh := panelHeightPx cm.items
+  let mh := clampedPanelHeightPx cm.items winH
   let mx := max 4 (min cm.x (max 4 (winW - primaryMenuWidthPx - 4)))
   let my := max 4 (min cm.y (max 4 (winH - mh - 4)))
   ⟨mx, my, primaryMenuWidthPx, mh⟩
 
-/-- Clamped secondary submenu rectangle when `cm.subOpen` points to a non-empty submenu. -/
+@[inline] def primaryScrollYPx (cm : ContextMenuState) (winW winH : Int) : Int :=
+  let r := primaryRect cm winW winH
+  panelScrollYPx cm.items r.h cm.scrollPrimaryPx
+    (cm.hovered.orElse fun _ => cm.subOpen) cm.manualScrollPrimary
+
+/-- Clamped secondary submenu rectangle when `cm.subOpen` points to a visible non-empty submenu row. -/
 def secondaryRect (cm : ContextMenuState) (winW winH : Int) : Option Rect := do
   let pIdx ← cm.subOpen
   let parent ← cm.items[pIdx]?
   if parent.submenu.isEmpty then none
   else
     let r := primaryRect cm winW winH
-    let sh := panelHeightPx parent.submenu
-    let sx :=
-      if r.right + 2 + subMenuWidthPx ≤ winW - 4 then r.right + 2
-      else max 4 (r.x - subMenuWidthPx - 2)
-    let sy := max 4 (min (r.y + itemOffsetYPx cm.items pIdx - menuPadYPx) (max 4 (winH - sh - 4)))
-    some ⟨sx, sy, subMenuWidthPx, sh⟩
+    let pScroll := primaryScrollYPx cm winW winH
+    let rowTop := itemOffsetYPx cm.items pIdx - pScroll
+    let rowBot := rowTop + menuItemHeightPx parent
+    let innerTop := menuPadYPx
+    let innerBot := r.h - menuPadYPx
+    if rowBot ≤ innerTop || rowTop ≥ innerBot then none
+    else
+      let sh := clampedPanelHeightPx parent.submenu winH
+      let sx :=
+        if r.right + 2 + subMenuWidthPx ≤ winW - 4 then r.right + 2
+        else max 4 (r.x - subMenuWidthPx - 2)
+      let sy := max 4 (min (r.y + rowTop - menuPadYPx) (max 4 (winH - sh - 4)))
+      some ⟨sx, sy, subMenuWidthPx, sh⟩
 
-/-- Clamped tertiary submenu rectangle when `cm.sub2Open` points to a non-empty submenu. -/
+@[inline] def secondaryScrollYPx (cm : ContextMenuState) (winW winH : Int) : Int :=
+  match secondaryRect cm winW winH, cm.subOpen.bind (cm.items[·]?) with
+  | some sr, some parent =>
+    panelScrollYPx parent.submenu sr.h cm.scrollSecondaryPx
+      (cm.subHovered.orElse fun _ => cm.sub2Open) cm.manualScrollSecondary
+  | _, _ => 0
+
+/-- Clamped tertiary submenu rectangle when `cm.sub2Open` points to a visible non-empty submenu row. -/
 def tertiaryRect (cm : ContextMenuState) (winW winH : Int) : Option Rect := do
   let pIdx ← cm.subOpen
   let parent ← cm.items[pIdx]?
@@ -111,40 +176,61 @@ def tertiaryRect (cm : ContextMenuState) (winW winH : Int) : Option Rect := do
   if subParent.submenu.isEmpty then none
   else
     let sr ← secondaryRect cm winW winH
-    let mr := primaryRect cm winW winH
-    let sh := panelHeightPx subParent.submenu
-    let preferRight := sr.x ≥ mr.x
-    let rightX := sr.right + 2
-    let leftX := sr.x - subMenuWidthPx - 2
-    let sx :=
-      if preferRight then
-        if rightX + subMenuWidthPx ≤ winW - 4 then rightX else max 4 leftX
-      else
-        if leftX ≥ 4 then leftX else min (max 4 (winW - subMenuWidthPx - 4)) rightX
-    let sy := max 4 (min (sr.y + itemOffsetYPx parent.submenu sIdx - menuPadYPx) (max 4 (winH - sh - 4)))
-    some ⟨sx, sy, subMenuWidthPx, sh⟩
+    let sScroll := secondaryScrollYPx cm winW winH
+    let rowTop := itemOffsetYPx parent.submenu sIdx - sScroll
+    let rowBot := rowTop + menuItemHeightPx subParent
+    let innerTop := menuPadYPx
+    let innerBot := sr.h - menuPadYPx
+    if rowBot ≤ innerTop || rowTop ≥ innerBot then none
+    else
+      let mr := primaryRect cm winW winH
+      let sh := clampedPanelHeightPx subParent.submenu winH
+      let preferRight := sr.x ≥ mr.x
+      let rightX := sr.right + 2
+      let leftX := sr.x - subMenuWidthPx - 2
+      let sx :=
+        if preferRight then
+          if rightX + subMenuWidthPx ≤ winW - 4 then rightX else max 4 leftX
+        else
+          if leftX ≥ 4 then leftX else min (max 4 (winW - subMenuWidthPx - 4)) rightX
+      let sy := max 4 (min (sr.y + rowTop - menuPadYPx) (max 4 (winH - sh - 4)))
+      some ⟨sx, sy, subMenuWidthPx, sh⟩
 
-private def hitPanelAt (r : Rect) (items : Array MenuItem) (lx ly : Int) : Option Nat := Id.run do
-  if !r.contains lx ly then return none
-  let relY := ly - (r.y + menuPadYPx)
-  if relY < 0 then return none
-  let mut cur : Int := 0
-  for i in [:items.size] do
-    if let some it := items[i]? then
-      let ih : Int := if it.isSeparator then menuSepHeightPx else menuRowHeightPx
-      if relY < cur + ih then
-        return if it.isSeparator || it.disabled then none else some i
-      cur := cur + ih
-  return none
+@[inline] def tertiaryScrollYPx (cm : ContextMenuState) (winW winH : Int) : Int :=
+  match tertiaryRect cm winW winH,
+      cm.subOpen.bind (cm.items[·]?) |>.bind (fun p => cm.sub2Open.bind (p.submenu[·]?)) with
+  | some s2r, some subParent =>
+    panelScrollYPx subParent.submenu s2r.h cm.scrollTertiaryPx
+      cm.sub2Hovered cm.manualScrollTertiary
+  | _, _ => 0
+
+def hitPanelRowsAux (relY cur : Int) (idx : Nat) : List MenuItem → Option Nat
+  | [] => none
+  | it :: rest =>
+    let ih := menuItemHeightPx it
+    if relY < cur + ih then
+      if it.isSeparator || it.disabled then none else some idx
+    else
+      hitPanelRowsAux relY (cur + ih) (idx + 1) rest
+
+private def hitPanelAt (r : Rect) (items : Array MenuItem) (scrollYPx lx ly : Int) : Option Nat :=
+  if !r.contains lx ly then none
+  else
+    let innerTop := r.y + menuPadYPx
+    let innerBot := r.bottom - menuPadYPx
+    if ly < innerTop || ly ≥ innerBot then none
+    else
+      let relY := (ly - innerTop) + scrollYPx
+      if relY < 0 then none else hitPanelRowsAux relY 0 0 items.toList
 
 def hitPrimaryAt (cm : ContextMenuState) (winW winH lx ly : Int) : Option Nat :=
-  hitPanelAt (primaryRect cm winW winH) cm.items lx ly
+  hitPanelAt (primaryRect cm winW winH) cm.items (primaryScrollYPx cm winW winH) lx ly
 
 def hitSecondaryAt (cm : ContextMenuState) (winW winH lx ly : Int) : Option Nat := do
   let pIdx ← cm.subOpen
   let parent ← cm.items[pIdx]?
   let sr ← secondaryRect cm winW winH
-  hitPanelAt sr parent.submenu lx ly
+  hitPanelAt sr parent.submenu (secondaryScrollYPx cm winW winH) lx ly
 
 def hitTertiaryAt (cm : ContextMenuState) (winW winH lx ly : Int) : Option Nat := do
   let pIdx ← cm.subOpen
@@ -152,40 +238,139 @@ def hitTertiaryAt (cm : ContextMenuState) (winW winH lx ly : Int) : Option Nat :
   let sIdx ← cm.sub2Open
   let subParent ← parent.submenu[sIdx]?
   let s2r ← tertiaryRect cm winW winH
-  hitPanelAt s2r subParent.submenu lx ly
+  hitPanelAt s2r subParent.submenu (tertiaryScrollYPx cm winW winH) lx ly
 
-/-- Update hover + open submenus as the pointer moves to logical `(lx, ly)`. -/
+/-- Scroll an overflow context-menu panel physically containing `(lx, ly)` (`r2 -> r1 -> r0`, ignoring
+wheel events outside all open panels) by `dySub` (`SubPx`) with symmetric `Int.tdiv` step (`Quorum P2-17, P2-18, Muse F4`). -/
+def onScroll (cm : ContextMenuState) (winW winH lx ly dySub : Int) : ContextMenuState :=
+  if dySub == 0 then cm
+  else
+    let deltaPx : Int :=
+      let d := Int.tdiv dySub (Int.ofNat subPerPx)
+      if d != 0 then d else if dySub > 0 then 14 else -14
+    let stepPanel (items : Array MenuItem) (r : Rect) (curEff : Int) : Int :=
+      let fullH := panelHeightPx items
+      if fullH ≤ r.h then 0
+      else
+        let innerH := max 1 (r.h - menuPadYPx * 2)
+        let maxS := max 0 ((fullH - menuPadYPx * 2) - innerH)
+        max 0 (min maxS (curEff + deltaPx))
+    let r0 := primaryRect cm winW winH
+    let s0 := primaryScrollYPx cm winW winH
+    let r1? := secondaryRect cm winW winH
+    let p1? := cm.subOpen.bind (cm.items[·]?)
+    let r2? := tertiaryRect cm winW winH
+    let p2? := p1?.bind (fun p => cm.sub2Open.bind (p.submenu[·]?))
+    match r2?, p2? with
+    | some r2, some sp =>
+      if r2.contains lx ly then
+        let next2 := stepPanel sp.submenu r2 (tertiaryScrollYPx cm winW winH)
+        { cm with scrollTertiaryPx := next2, manualScrollTertiary := true }
+      else
+        match r1?, p1? with
+        | some r1, some p =>
+          if r1.contains lx ly then
+            let next1 := stepPanel p.submenu r1 (secondaryScrollYPx cm winW winH)
+            { cm with scrollSecondaryPx := next1, manualScrollSecondary := true }
+          else if r0.contains lx ly then
+            let next0 := stepPanel cm.items r0 s0
+            { cm with scrollPrimaryPx := next0, manualScrollPrimary := true }
+          else cm
+        | _, _ =>
+          if r0.contains lx ly then
+            let next0 := stepPanel cm.items r0 s0
+            { cm with scrollPrimaryPx := next0, manualScrollPrimary := true }
+          else cm
+    | _, _ =>
+      match r1?, p1? with
+      | some r1, some p =>
+        if r1.contains lx ly then
+          let next1 := stepPanel p.submenu r1 (secondaryScrollYPx cm winW winH)
+          { cm with scrollSecondaryPx := next1, manualScrollSecondary := true }
+        else if r0.contains lx ly then
+          let next0 := stepPanel cm.items r0 s0
+          { cm with scrollPrimaryPx := next0, manualScrollPrimary := true }
+        else cm
+      | _, _ =>
+        if r0.contains lx ly then
+          let next0 := stepPanel cm.items r0 s0
+          { cm with scrollPrimaryPx := next0, manualScrollPrimary := true }
+        else cm
+
+/-- Update hover + open submenus as the pointer moves to logical `(lx, ly)`, locking current
+panel scroll positions so hover never causes keyboard-scrolled panels to jump (`Quorum P2-16, P2-20`). -/
 def onPointerMove (cm : ContextMenuState) (winW winH lx ly : Int) : ContextMenuState :=
+  let s0 := primaryScrollYPx cm winW winH
+  let s1 := secondaryScrollYPx cm winW winH
+  let s2 := tertiaryScrollYPx cm winW winH
   if let some idx2 := hitTertiaryAt cm winW winH lx ly then
-    { cm with sub2Hovered := some idx2, inSub := true, inSub2 := true }
+    { cm with
+      sub2Hovered := some idx2
+      sub2NavAnchor := some idx2
+      scrollTertiaryPx := s2
+      manualScrollTertiary := true
+      inSub := true
+      inSub2 := true }
   else if (tertiaryRect cm winW winH).any (·.contains lx ly) then
-    { cm with sub2Hovered := none, inSub := true, inSub2 := true }
+    { cm with
+      sub2Hovered := none
+      scrollTertiaryPx := s2
+      manualScrollTertiary := true
+      inSub := true
+      inSub2 := true }
   else if let some idx1 := hitSecondaryAt cm winW winH lx ly then
     let hasSub2 := match cm.subOpen.bind (cm.items[·]?) |>.bind (·.submenu[idx1]?) with
       | some it => !it.submenu.isEmpty
       | none => false
+    let keepSub2 := hasSub2 && cm.sub2Open == some idx1
     { cm with
-      subHovered := some idx1,
-      sub2Open := if hasSub2 then some idx1 else none,
-      sub2Hovered := none,
-      inSub := true,
+      subHovered := some idx1
+      subNavAnchor := some idx1
+      sub2Open := if hasSub2 then some idx1 else none
+      sub2Hovered := none
+      sub2NavAnchor := if keepSub2 then cm.sub2NavAnchor else none
+      scrollSecondaryPx := s1
+      manualScrollSecondary := true
+      scrollTertiaryPx := if keepSub2 then s2 else 0
+      manualScrollTertiary := keepSub2 && cm.manualScrollTertiary
+      inSub := true
       inSub2 := false }
   else if (secondaryRect cm winW winH).any (·.contains lx ly) then
-    { cm with subHovered := none, inSub := true, inSub2 := false }
+    { cm with
+      subHovered := none
+      scrollSecondaryPx := s1
+      manualScrollSecondary := true
+      inSub := true
+      inSub2 := false }
   else if let some idx0 := hitPrimaryAt cm winW winH lx ly then
     let hasSub1 := match cm.items[idx0]? with
       | some it => !it.submenu.isEmpty
       | none => false
+    let keepSub1 := hasSub1 && cm.subOpen == some idx0
     { cm with
-      hovered := some idx0,
-      subOpen := if hasSub1 then some idx0 else none,
-      subHovered := none,
-      sub2Open := none,
-      sub2Hovered := none,
-      inSub := false,
+      hovered := some idx0
+      navAnchor := some idx0
+      subOpen := if hasSub1 then some idx0 else none
+      subHovered := none
+      subNavAnchor := if keepSub1 then cm.subNavAnchor else none
+      sub2Open := none
+      sub2Hovered := none
+      sub2NavAnchor := none
+      scrollPrimaryPx := s0
+      manualScrollPrimary := true
+      scrollSecondaryPx := if keepSub1 then s1 else 0
+      manualScrollSecondary := keepSub1 && cm.manualScrollSecondary
+      scrollTertiaryPx := 0
+      manualScrollTertiary := false
+      inSub := false
       inSub2 := false }
   else
-    { cm with hovered := none, inSub := false, inSub2 := false }
+    { cm with
+      hovered := none
+      scrollPrimaryPx := s0
+      manualScrollPrimary := true
+      inSub := false
+      inSub2 := false }
 
 /-- Handle a primary/secondary click at logical `(lx, ly)`: returns `(nextMenu?, activatedItem?)`.
 Clicking outside all open panels dismisses the menu (`(none, none)`). -/
@@ -201,7 +386,17 @@ def onPointerClick (cm : ContextMenuState) (winW winH lx ly : Int) :
     match cm.subOpen.bind (cm.items[·]?) |>.bind (·.submenu[idx1]?) with
     | some it =>
       if !it.submenu.isEmpty then
-        (some { cm with subHovered := some idx1, sub2Open := some idx1, inSub := true }, none)
+        let next : ContextMenuState := {
+          cm with
+          subHovered := some idx1
+          subNavAnchor := some idx1
+          sub2Open := some idx1
+          sub2NavAnchor := none
+          scrollTertiaryPx := 0
+          manualScrollTertiary := false
+          inSub := true
+        }
+        (some next, none)
       else
         (none, some it)
     | none => (some cm, none)
@@ -211,7 +406,22 @@ def onPointerClick (cm : ContextMenuState) (winW winH lx ly : Int) :
     match cm.items[idx0]? with
     | some it =>
       if !it.submenu.isEmpty then
-        (some { cm with hovered := some idx0, subOpen := some idx0, subHovered := none, sub2Open := none }, none)
+        let next : ContextMenuState := {
+          cm with
+          hovered := some idx0
+          navAnchor := some idx0
+          subOpen := some idx0
+          subHovered := none
+          subNavAnchor := none
+          sub2Open := none
+          sub2Hovered := none
+          sub2NavAnchor := none
+          scrollSecondaryPx := 0
+          manualScrollSecondary := false
+          scrollTertiaryPx := 0
+          manualScrollTertiary := false
+        }
+        (some next, none)
       else
         (none, some it)
     | none => (some cm, none)
@@ -223,56 +433,131 @@ def onPointerClick (cm : ContextMenuState) (winW winH lx ly : Int) :
 private def isSelectable (it : MenuItem) : Bool :=
   !it.isSeparator && !it.disabled
 
+private def firstSelectableIdxAux (idx : Nat) : List MenuItem → Option Nat
+  | [] => none
+  | it :: rest => if isSelectable it then some idx else firstSelectableIdxAux (idx + 1) rest
+
 private def firstSelectableIdx (items : Array MenuItem) : Option Nat :=
-  items.findIdx? isSelectable
+  firstSelectableIdxAux 0 items.toList
 
-private def lastSelectableIdx (items : Array MenuItem) : Option Nat := Id.run do
-  let mut res : Option Nat := none
-  for i in [:items.size] do
-    if let some it := items[i]? then
-      if isSelectable it then res := some i
-  return res
+private def lastSelectableIdxAux (idx : Nat) (best : Option Nat) : List MenuItem → Option Nat
+  | [] => best
+  | it :: rest =>
+    lastSelectableIdxAux (idx + 1) (if isSelectable it then some idx else best) rest
 
-private def stepSelectableIdx (items : Array MenuItem) (cur : Option Nat) (up : Bool) : Option Nat := Id.run do
-  let valid := (List.range items.size).filter fun i =>
-    match items[i]? with | some it => isSelectable it | none => false
-  if valid.isEmpty then return none
-  let vArr := valid.toArray
-  match cur.bind (fun c => vArr.findIdx? (· == c)) with
-  | none => return if up then vArr[vArr.size - 1]? else vArr[0]?
-  | some pos =>
-    let nextPos := (pos + (if up then vArr.size - 1 else 1)) % vArr.size
-    return vArr[nextPos]?
+private def lastSelectableIdx (items : Array MenuItem) : Option Nat :=
+  lastSelectableIdxAux 0 none items.toList
+
+private def selectableIndicesAux (idx : Nat) : List MenuItem → List Nat
+  | [] => []
+  | it :: rest =>
+    if isSelectable it then idx :: selectableIndicesAux (idx + 1) rest
+    else selectableIndicesAux (idx + 1) rest
+
+private def findNatPosAux (target pos : Nat) : List Nat → Option Nat
+  | [] => none
+  | x :: xs => if x == target then some pos else findNatPosAux target (pos + 1) xs
+
+private def stepSelectableIdx (items : Array MenuItem) (cur : Option Nat) (up : Bool) : Option Nat :=
+  let valid := selectableIndicesAux 0 items.toList
+  match valid with
+  | [] => none
+  | first :: _ =>
+    let len := valid.length
+    match cur.bind (fun c => findNatPosAux c 0 valid) with
+    | none => if up then valid[len - 1]? else some first
+    | some pos =>
+      let nextPos := (pos + (if up then len - 1 else 1)) % len
+      valid[nextPos]?
 
 /-- Pure keyboard navigation step (`Escape`, `Left`, `Right`, `Up`, `Down`, `Home`, `End`, `Return`). -/
 def onKey (cm : ContextMenuState) (sym : UInt32) : Option ContextMenuState × Option MenuItem :=
+  let priAnchor := cm.hovered.orElse (fun _ => cm.navAnchor.orElse (fun _ => cm.subOpen))
+  let subAnchor := cm.subHovered.orElse (fun _ => cm.subNavAnchor.orElse (fun _ => cm.sub2Open))
+  let sub2Anchor := cm.sub2Hovered.orElse (fun _ => cm.sub2NavAnchor)
   if sym == 0xff1b then (none, none)
   else if sym == 0xff51 then -- Left
     if cm.inSub2 || cm.sub2Open.isSome then
-      (some { cm with
-        subHovered := cm.subHovered.orElse (fun _ => cm.sub2Open),
-        sub2Open := none, sub2Hovered := none, inSub := true, inSub2 := false }, none)
+      let backHov := cm.subHovered.orElse (fun _ => cm.sub2Open.orElse (fun _ => cm.subNavAnchor))
+      let next : ContextMenuState := {
+        cm with
+        subHovered := backHov
+        subNavAnchor := backHov
+        sub2Open := none
+        sub2Hovered := none
+        sub2NavAnchor := none
+        scrollTertiaryPx := 0
+        manualScrollTertiary := false
+        manualScrollSecondary := false
+        inSub := true
+        inSub2 := false
+      }
+      (some next, none)
     else if cm.inSub || cm.subOpen.isSome then
-      (some { cm with
-        hovered := cm.hovered.orElse (fun _ => cm.subOpen),
-        subOpen := none, subHovered := none, sub2Open := none, sub2Hovered := none,
-        inSub := false, inSub2 := false }, none)
+      let backHov := cm.hovered.orElse (fun _ => cm.subOpen.orElse (fun _ => cm.navAnchor))
+      let next : ContextMenuState := {
+        cm with
+        hovered := backHov
+        navAnchor := backHov
+        subOpen := none
+        subHovered := none
+        subNavAnchor := none
+        sub2Open := none
+        sub2Hovered := none
+        sub2NavAnchor := none
+        scrollSecondaryPx := 0
+        manualScrollSecondary := false
+        scrollTertiaryPx := 0
+        manualScrollTertiary := false
+        manualScrollPrimary := false
+        inSub := false
+        inSub2 := false
+      }
+      (some next, none)
     else (some cm, none)
   else if sym == 0xff53 then -- Right
     if cm.inSub && !cm.inSub2 then
-      match cm.subOpen.bind (cm.items[·]?) |>.bind (fun p => cm.subHovered.bind (p.submenu[·]?)) with
+      match cm.subOpen.bind (cm.items[·]?) |>.bind (fun p => subAnchor.bind (p.submenu[·]?)) with
       | some subIt =>
         if !subIt.submenu.isEmpty then
-          (some { cm with sub2Open := cm.subHovered, inSub2 := true, sub2Hovered := firstSelectableIdx subIt.submenu }, none)
+          let first2 := firstSelectableIdx subIt.submenu
+          let next : ContextMenuState := {
+            cm with
+            subHovered := subAnchor
+            subNavAnchor := subAnchor
+            sub2Open := subAnchor
+            inSub2 := true
+            scrollTertiaryPx := 0
+            manualScrollTertiary := false
+            sub2Hovered := first2
+            sub2NavAnchor := first2
+          }
+          (some next, none)
         else (some cm, none)
       | none => (some cm, none)
     else if !cm.inSub then
-      match cm.hovered.bind (cm.items[·]?) with
+      match priAnchor.bind (cm.items[·]?) with
       | some it =>
         if !it.submenu.isEmpty then
-          (some { cm with
-            subOpen := cm.hovered, inSub := true, inSub2 := false,
-            subHovered := firstSelectableIdx it.submenu, sub2Open := none, sub2Hovered := none }, none)
+          let first1 := firstSelectableIdx it.submenu
+          let next : ContextMenuState := {
+            cm with
+            hovered := priAnchor
+            navAnchor := priAnchor
+            subOpen := priAnchor
+            inSub := true
+            inSub2 := false
+            scrollSecondaryPx := 0
+            manualScrollSecondary := false
+            scrollTertiaryPx := 0
+            manualScrollTertiary := false
+            subHovered := first1
+            subNavAnchor := first1
+            sub2Open := none
+            sub2Hovered := none
+            sub2NavAnchor := none
+          }
+          (some next, none)
         else (some cm, none)
       | none => (some cm, none)
     else (some cm, none)
@@ -281,59 +566,159 @@ def onKey (cm : ContextMenuState) (sym : UInt32) : Option ContextMenuState × Op
     if cm.inSub2 then
       match cm.subOpen.bind (cm.items[·]?) |>.bind (fun p => cm.sub2Open.bind (p.submenu[·]?)) with
       | some subParent =>
-        (some { cm with sub2Hovered := stepSelectableIdx subParent.submenu cm.sub2Hovered up }, none)
+        let next2 := stepSelectableIdx subParent.submenu sub2Anchor up
+        let next : ContextMenuState := {
+          cm with
+          sub2Hovered := next2
+          sub2NavAnchor := next2
+          manualScrollTertiary := false
+        }
+        (some next, none)
       | none => (some { cm with inSub2 := false }, none)
     else if cm.inSub then
       match cm.subOpen.bind (cm.items[·]?) with
       | some parent =>
-        let nextSubHov := stepSelectableIdx parent.submenu cm.subHovered up
-        (some { cm with subHovered := nextSubHov, sub2Open := none, sub2Hovered := none }, none)
+        let nextSubHov := stepSelectableIdx parent.submenu subAnchor up
+        let next : ContextMenuState := {
+          cm with
+          subHovered := nextSubHov
+          subNavAnchor := nextSubHov
+          sub2Open := none
+          sub2Hovered := none
+          sub2NavAnchor := none
+          manualScrollSecondary := false
+          scrollTertiaryPx := 0
+          manualScrollTertiary := false
+        }
+        (some next, none)
       | none => (some { cm with inSub := false }, none)
     else
-      let nextHov := stepSelectableIdx cm.items cm.hovered up
-      (some { cm with hovered := nextHov, subOpen := none, subHovered := none, sub2Open := none, sub2Hovered := none }, none)
+      let nextHov := stepSelectableIdx cm.items priAnchor up
+      let next : ContextMenuState := {
+        cm with
+        hovered := nextHov
+        navAnchor := nextHov
+        subOpen := none
+        subHovered := none
+        subNavAnchor := none
+        sub2Open := none
+        sub2Hovered := none
+        sub2NavAnchor := none
+        manualScrollPrimary := false
+        scrollSecondaryPx := 0
+        manualScrollSecondary := false
+        scrollTertiaryPx := 0
+        manualScrollTertiary := false
+      }
+      (some next, none)
   else if sym == 0xff50 || sym == 0xff57 then -- Home / End
     let pick := if sym == 0xff50 then firstSelectableIdx else lastSelectableIdx
     if cm.inSub2 then
       match cm.subOpen.bind (cm.items[·]?) |>.bind (fun p => cm.sub2Open.bind (p.submenu[·]?)) with
-      | some subParent => (some { cm with sub2Hovered := pick subParent.submenu }, none)
+      | some subParent =>
+        let p2 := pick subParent.submenu
+        let next : ContextMenuState := {
+          cm with
+          sub2Hovered := p2
+          sub2NavAnchor := p2
+          manualScrollTertiary := false
+        }
+        (some next, none)
       | none => (some cm, none)
     else if cm.inSub then
       match cm.subOpen.bind (cm.items[·]?) with
-      | some parent => (some { cm with subHovered := pick parent.submenu, sub2Open := none, sub2Hovered := none }, none)
+      | some parent =>
+        let p1 := pick parent.submenu
+        let next : ContextMenuState := {
+          cm with
+          subHovered := p1
+          subNavAnchor := p1
+          sub2Open := none
+          sub2Hovered := none
+          sub2NavAnchor := none
+          manualScrollSecondary := false
+          scrollTertiaryPx := 0
+          manualScrollTertiary := false
+        }
+        (some next, none)
       | none => (some cm, none)
     else
-      (some { cm with hovered := pick cm.items, subOpen := none, subHovered := none, sub2Open := none, sub2Hovered := none }, none)
+      let p0 := pick cm.items
+      let next : ContextMenuState := {
+        cm with
+        hovered := p0
+        navAnchor := p0
+        subOpen := none
+        subHovered := none
+        subNavAnchor := none
+        sub2Open := none
+        sub2Hovered := none
+        sub2NavAnchor := none
+        manualScrollPrimary := false
+        scrollSecondaryPx := 0
+        manualScrollSecondary := false
+        scrollTertiaryPx := 0
+        manualScrollTertiary := false
+      }
+      (some next, none)
   else if sym == 0xff0d || sym == 0xff8d then -- Return
     if cm.inSub2 then
       match cm.subOpen.bind (cm.items[·]?) |>.bind (fun p => cm.sub2Open.bind (p.submenu[·]?))
-          |>.bind (fun sp => cm.sub2Hovered.bind (sp.submenu[·]?)) with
+          |>.bind (fun sp => sub2Anchor.bind (sp.submenu[·]?)) with
       | some leaf => if isSelectable leaf then (none, some leaf) else (some cm, none)
       | none => (some cm, none)
     else if cm.inSub then
-      match cm.subOpen.bind (cm.items[·]?) |>.bind (fun p => cm.subHovered.bind (p.submenu[·]?)) with
+      match cm.subOpen.bind (cm.items[·]?) |>.bind (fun p => subAnchor.bind (p.submenu[·]?)) with
       | some subIt =>
         if !isSelectable subIt then (some cm, none)
         else if !subIt.submenu.isEmpty then
-          (some { cm with sub2Open := cm.subHovered, inSub2 := true, sub2Hovered := firstSelectableIdx subIt.submenu }, none)
+          let first2 := firstSelectableIdx subIt.submenu
+          let next : ContextMenuState := {
+            cm with
+            subHovered := subAnchor
+            subNavAnchor := subAnchor
+            sub2Open := subAnchor
+            inSub2 := true
+            scrollTertiaryPx := 0
+            manualScrollTertiary := false
+            sub2Hovered := first2
+            sub2NavAnchor := first2
+          }
+          (some next, none)
         else (none, some subIt)
       | none => (some cm, none)
     else
-      match cm.hovered.bind (cm.items[·]?) with
+      match priAnchor.bind (cm.items[·]?) with
       | some it =>
         if !isSelectable it then (some cm, none)
         else if !it.submenu.isEmpty then
-          (some { cm with
-            subOpen := cm.hovered, inSub := true, inSub2 := false,
-            subHovered := firstSelectableIdx it.submenu, sub2Open := none, sub2Hovered := none }, none)
+          let first1 := firstSelectableIdx it.submenu
+          let next : ContextMenuState := {
+            cm with
+            hovered := priAnchor
+            navAnchor := priAnchor
+            subOpen := priAnchor
+            inSub := true
+            inSub2 := false
+            scrollSecondaryPx := 0
+            manualScrollSecondary := false
+            scrollTertiaryPx := 0
+            manualScrollTertiary := false
+            subHovered := first1
+            subNavAnchor := first1
+            sub2Open := none
+            sub2Hovered := none
+            sub2NavAnchor := none
+          }
+          (some next, none)
         else (none, some it)
       | none => (some cm, none)
   else (some cm, none)
 
 /-- Build a declarative `WidgetNode` for one menu panel (`r.w × r.h` logical px), fully adaptive
-to both Dark and Light `LeanUI.Theme` palettes. -/
+to both Dark and Light `LeanUI.Theme` palettes and vertically scrollable when `panelHeightPx items > r.h`. -/
 def buildMenuPanelWidget (theme : LeanUI.Theme) (r : Rect) (items : Array MenuItem)
-    (hovered : Option Nat) (baseHitId : Option Nat := none) : WidgetNode :=
+    (hovered : Option Nat) (baseHitId : Option Nat := none) (scrollYPx : Int := 0) : WidgetNode :=
   let pal := theme.palette
   let innerW := (max 32 (r.w - 8)).toNat
   let baseStyle : TextStyle := { (uiText theme pal.textPrimary) with
@@ -403,6 +788,22 @@ def buildMenuPanelWidget (theme : LeanUI.Theme) (r : Rect) (items : Array MenuIt
     color := pal.shadowColor
   }
   let panelBg : Color := if theme.isDark then pal.elevatedSurface else 0xFFFFFFFA
+  let fullH := panelHeightPx items
+  let bodyChildren : List WidgetNode :=
+    if fullH ≤ r.h then rows
+    else
+      let innerH : Nat := (max menuRowHeightPx (r.h - menuPadYPx * 2)).toNat
+      let contentH : Nat := (max menuRowHeightPx (fullH - menuPadYPx * 2)).toNat
+      let rowsBox :=
+        WidgetNode.box
+          (BoxStyle.col 0 |>.withFixedSize (pxToSub innerW) (pxToSub contentH))
+          rows
+      [WidgetNode.scrollClip
+        (BoxStyle.col 0 |>.withFixedSize (pxToSub innerW) (pxToSub innerH))
+        { offsetY := pxToSub (max 0 scrollYPx).toNat, showScrollbar := true }
+        rowsBox
+        none
+        (hitTestable := false)]
   WidgetNode.box
     (BoxStyle.col 0
       |>.withPadding (Edges.xy (pxToSub 4) (pxToSub menuPadYPx.toNat))
@@ -411,22 +812,25 @@ def buildMenuPanelWidget (theme : LeanUI.Theme) (r : Rect) (items : Array MenuIt
       |>.withRadius (pxToSub 10)
       |>.withBorder theme.borderWidth pal.border
       |>.withShadow sh)
-    rows
+    bodyChildren
 
 /-- Collect `(rect, WidgetNode)` panels for the primary menu and any open secondary/tertiary submenus. -/
 def buildContextMenuPanels (theme : LeanUI.Theme) (cm : ContextMenuState) (winW winH : Int)
     (baseHitId : Nat := 850000) : List (Rect × WidgetNode) :=
   let r0 := primaryRect cm winW winH
-  let p0 := buildMenuPanelWidget theme r0 cm.items (cm.hovered.orElse fun _ => cm.subOpen) (some baseHitId)
+  let s0 := primaryScrollYPx cm winW winH
+  let p0 := buildMenuPanelWidget theme r0 cm.items (cm.hovered.orElse fun _ => cm.subOpen) (some baseHitId) s0
   let sub1 : List (Rect × WidgetNode) :=
     match secondaryRect cm winW winH, cm.subOpen.bind (cm.items[·]?) with
     | some r1, some parent =>
+      let s1 := secondaryScrollYPx cm winW winH
       let p1 := buildMenuPanelWidget theme r1 parent.submenu
-        (cm.subHovered.orElse fun _ => cm.sub2Open) (some (baseHitId + 1000))
+        (cm.subHovered.orElse fun _ => cm.sub2Open) (some (baseHitId + 1000)) s1
       let sub2 : List (Rect × WidgetNode) :=
         match tertiaryRect cm winW winH, cm.sub2Open.bind (parent.submenu[·]?) with
         | some r2, some subParent =>
-          [(r2, buildMenuPanelWidget theme r2 subParent.submenu cm.sub2Hovered (some (baseHitId + 2000)))]
+          let s2 := tertiaryScrollYPx cm winW winH
+          [(r2, buildMenuPanelWidget theme r2 subParent.submenu cm.sub2Hovered (some (baseHitId + 2000)) s2)]
         | _, _ => []
       (r1, p1) :: sub2
     | _, _ => []

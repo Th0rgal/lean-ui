@@ -20,6 +20,8 @@ structure TextCaretSpec where
   /-- Optional selection anchor (Unicode scalar offset); draws selection quads when `anchor ≠ some pos`. -/
   anchor : Option Nat := none
   selectionColor : Color := 0x2D6FD144
+  /-- Suppresses only the vertical caret bar while preserving `emitTextSelection` highlights (`Orb #2843`). -/
+  hideBar : Bool := false
   deriving DecidableEq, Repr, Inhabited
 
 /-- Visual payload carried by a declarative `WidgetNode`. -/
@@ -245,10 +247,12 @@ def emitTextSelection (scale120 : Nat) (box : ComputedBox) : Option TextCaretSpe
 
 /-- Emit a crisp vertical caret bar at the logical scalar insertion point when `owner` is focused. -/
 def emitTextCaret (scale120 : Nat) (focusState : FocusState) (box : ComputedBox)
-    (lineH : SubPx) : Option TextCaretSpec → List Prim
+    (lineH : SubPx) (caret : Option TextCaretSpec) : List Prim :=
+  let focusedOwner := FocusState.owner focusState
+  match caret with
   | none => []
   | some c =>
-    if focusState.owner != some c.owner then []
+    if c.hideBar || focusedOwner != some c.owner then []
     else
       let barW : Int := Int.ofNat (max 1 (scaleSubPx scale120 (pxToSub 1 + pxToSub 1 / 2)))
       if c.length == 0 then
@@ -263,12 +267,7 @@ def emitTextCaret (scale120 : Nat) (focusState : FocusState) (box : ComputedBox)
         let rows := editorRows box.lines c.length
         let row := rows[editorRowIndex rows c.pos]?.getD
           { start := 0, stops := [(0, 0)], top := 0, height := lineH }
-        let relX : SubPx :=
-          match row.stops.find? (fun p => p.1 >= c.pos) with
-          | some (_, x) => x
-          | none => match row.stops.getLast? with
-            | some (_, x) => x
-            | none => 0
+        let relX : SubPx := resolveRowCaretX row c.pos
         let r : Rect := {
           x := roundDev scale120 (box.contentRectSub.x + Int.ofNat relX),
           y := roundDev scale120 (box.contentRectSub.y + Int.ofNat row.top + pxToSub 1),
@@ -390,9 +389,10 @@ def nodeShowsFocusRing (id : Option WidgetId) (style : BoxStyle) (payload : Widg
     | some wid => isTextInputEntity wid
     | none => false
   let hasVisibleBorder : Bool :=
-    match payload with
-    | .rrect _ _ border => border.isVisible
-    | _ => style.border.isVisible
+    if id.any isKitModalTextInputEntity then false
+    else match payload with
+      | .rrect _ _ border => border.isVisible
+      | _ => style.border.isVisible
   isFocused && (if isTextInput then hasVisibleBorder else focusVisible)
 
 /-- Fingerprint paint-affecting node content without including child nodes, which are tracked by
@@ -681,6 +681,20 @@ def scrollbarGeometry (boundsSub : Rect) (limitY offsetY : SubPx) : Option Scrol
     some { trackRectSub, thumbRectSub, thumbHitRectSub, trackTopSub := trackTop, travelSub := travel, limitY }
 
 namespace ScrollbarGeometry
+
+/-- True when the scrollbar has positive vertical thumb travel (`travelSub > 0 ∧ limitY > 0`).
+    A zero-travel short scrollbar (`usableH ≤ minThumb`) remains a passive visual indicator only. -/
+@[inline] def isDraggable (g : ScrollbarGeometry) : Bool :=
+  g.limitY > 0 && g.travelSub > 0
+
+/-- True when two scrollbar geometries share identical track/thumb sizing and `limitY`
+    (differing only in the scrolled `thumbRectSub.y` position). -/
+@[inline] def sameTrackMetrics (a b : ScrollbarGeometry) : Bool :=
+  a.trackRectSub == b.trackRectSub &&
+  a.thumbRectSub.h == b.thumbRectSub.h &&
+  a.trackTopSub == b.trackTopSub &&
+  a.travelSub == b.travelSub &&
+  a.limitY == b.limitY
 
 /-- Compute clamped vertical scroll offset (`[0, limitY]`) for a desired thumb top coordinate. -/
 def offsetForThumbTop (g : ScrollbarGeometry) (desiredThumbTopSub : Int) : SubPx :=

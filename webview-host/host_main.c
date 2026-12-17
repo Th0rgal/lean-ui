@@ -47,10 +47,15 @@ static void dispatch(uint32_t type, const uint8_t *p, size_t n) {
         if (n >= 12) orb_view_resize(u32_at(p), u32_at(p + 4), u32_at(p + 8));
         break;
     case ORB_WV_LOAD_URI:
+        g_clear_pointer(&orb_host.inline_html, g_free);
+        orb_view_begin_load();
         webkit_web_view_load_uri(orb_host.web, s = str_at(p, n));
         break;
     case ORB_WV_LOAD_HTML:
-        webkit_web_view_load_html(orb_host.web, s = str_at(p, n), NULL);
+        g_free(orb_host.inline_html);
+        orb_host.inline_html = str_at(p, n);
+        orb_view_begin_load();
+        webkit_web_view_load_html(orb_host.web, orb_host.inline_html, NULL);
         break;
     case ORB_WV_EVAL_JS:
         if (n >= 4) orb_view_eval(u32_at(p), s = str_at(p + 4, n - 4));

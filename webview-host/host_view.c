@@ -164,12 +164,31 @@ void orb_view_eval(uint32_t id, const char *script) {
                                         id ? on_eval : NULL, id ? GUINT_TO_POINTER(id) : NULL);
 }
 
-void orb_view_post(const char *message) {
+static GQueue pending_posts = G_QUEUE_INIT;
+static int load_pending;
+
+static void dispatch_post_now(const char *message) {
     GVariantDict args;
     g_variant_dict_init(&args, NULL);
     g_variant_dict_insert(&args, "m", "s", message);
     webkit_web_view_call_async_javascript_function(orb_host.web, "window.__orbReceive && window.__orbReceive(m)", -1,
                                                    g_variant_dict_end(&args), NULL, NULL, NULL, NULL, NULL);
+}
+
+void orb_view_begin_load(void) {
+    char *old;
+    while ((old = g_queue_pop_head(&pending_posts)) != NULL) g_free(old);
+    load_pending = 1;
+}
+
+void orb_view_post(const char *message) {
+    if (!message) return;
+    if (load_pending) {
+        if (g_queue_get_length(&pending_posts) >= 64) g_free(g_queue_pop_head(&pending_posts));
+        g_queue_push_tail(&pending_posts, g_strdup(message));
+        return;
+    }
+    dispatch_post_now(message);
 }
 
 static void sync_window_focus_js(WebKitWebView *web) {
@@ -184,21 +203,44 @@ static void sync_window_focus_js(WebKitWebView *web) {
 static void on_load(WebKitWebView *web, WebKitLoadEvent ev, gpointer data) {
     (void)data;
     if (ev == WEBKIT_LOAD_STARTED || ev == WEBKIT_LOAD_COMMITTED) orb_view_apply_zoom();
-    if (ev == WEBKIT_LOAD_COMMITTED) sync_window_focus_js(web);
+    if (ev == WEBKIT_LOAD_COMMITTED) {
+        const char *uri = webkit_web_view_get_uri(web);
+        if (uri && *uri && strcmp(uri, "about:blank") != 0)
+            g_clear_pointer(&orb_host.inline_html, g_free);
+        sync_window_focus_js(web);
+    }
     send_u32(ORB_WV_LOAD_STATE, (uint32_t)ev);
     if (ev == WEBKIT_LOAD_FINISHED) {
+        load_pending = 0;
         orb_view_apply_zoom();
         sync_window_focus_js(web);
+        char *queued;
+        while ((queued = g_queue_pop_head(&pending_posts)) != NULL) {
+            dispatch_post_now(queued);
+            g_free(queued);
+        }
         static const char loaded[] = "{\"command\":\"__leanui_loaded\"}";
         orb_host_send(ORB_WV_MESSAGE, loaded, sizeof loaded - 1, NULL, 0, NULL, 0);
     }
 }
 
+static gboolean on_load_failed(WebKitWebView *web, WebKitLoadEvent ev, char *uri, GError *err, gpointer data) {
+    (void)web; (void)ev; (void)uri; (void)err; (void)data;
+    load_pending = 0;
+    char *old;
+    while ((old = g_queue_pop_head(&pending_posts)) != NULL) g_free(old);
+    return FALSE;
+}
+
 static void on_crash(WebKitWebView *web, WebKitWebProcessTerminationReason reason, gpointer data) {
     (void)data;
+    orb_input_reset_resize();
+    orb_ime_reset_crash();
     send_u32(ORB_WV_CRASHED, (uint32_t)reason);
     for (int i = 0; i < ORB_WV_MAX_HELD; i++) g_clear_object(&orb_host.held[i].buffer);
-    webkit_web_view_reload(web);
+    load_pending = 1;
+    if (orb_host.inline_html) webkit_web_view_load_html(web, orb_host.inline_html, NULL);
+    else webkit_web_view_reload(web);
 }
 
 void orb_view_apply_zoom(void) {
@@ -211,6 +253,9 @@ void orb_view_apply_zoom(void) {
 
 void orb_view_resize(uint32_t width, uint32_t height, uint32_t scale120) {
     WPEToplevel *top = wpe_view_get_toplevel(orb_host.view);
+    /* Release held buttons and reset input state BEFORE updating `wpe_scale` so any synthetic
+     * POINTER_UP uses the coordinate space in which the button was originally pressed. */
+    orb_input_reset_resize();
     uint32_t s = scale120 ? scale120 : 120;
     orb_host.scale = s / 120.0;
     /* Keep WPEToplevel on an integer device scale (1.0 when scale120 is fractional) and apply the
@@ -225,7 +270,6 @@ void orb_view_resize(uint32_t width, uint32_t height, uint32_t scale120) {
     int lw = (int)(width / orb_host.wpe_scale + 0.5);
     int lh = (int)(height / orb_host.wpe_scale + 0.5);
     wpe_toplevel_resize(top, lw > 0 ? lw : 1, lh > 0 ? lh : 1);
-    orb_input_reset_resize();
 }
 
 /* WebKit's cursor (a CSS name) reaches LeanUI as an orbNative-style message, which LeanUI maps to
@@ -287,13 +331,41 @@ int orb_view_start(uint32_t width, uint32_t height, uint32_t scale120) {
     g_signal_connect(ucm, "script-message-received::leanuiNative", G_CALLBACK(on_message), NULL);
     webkit_user_content_manager_register_script_message_handler(ucm, "leanuiNative", NULL);
     /* Under fractional pageZoomFactor (e.g. 1.6x at scale120 = 192), WebKit 2.54's native
-     * Element.prototype.scrollBy({behavior:'instant'}) shifts composited paint layers by zoom*delta
-     * while updating RenderBox::scrollTop by 1*delta, desyncing paint from hit-testing/selection. */
+     * Element.prototype.scrollBy / scrollTo scale composited paint by zoom*delta while RenderBox
+     * scroll offsets move by 1*delta. Route instant scrolls through scrollLeft/scrollTop and keep
+     * subpixel remainders so fractional deltas are not truncated away. */
     static const char zoom_scroll_guard_js[] =
-        "(()=>{const sb=Element.prototype.scrollBy;if(!sb||sb.__orbZoomSafe)return;"
-        "const p=function(a,b){if(typeof a==='number'){if(a)this.scrollLeft+=a;if(b)this.scrollTop+=b;return;}"
-        "if(a&&typeof a==='object'&&a.behavior!=='smooth'){if(a.left)this.scrollLeft+=a.left;if(a.top)this.scrollTop+=a.top;return;}"
-        "if(a!==undefined)sb.call(this,a);};p.__orbZoomSafe=true;Element.prototype.scrollBy=p;})();";
+        "(()=>{if(typeof Element==='undefined')return;const p=Element.prototype;"
+        "if(p.scrollBy&&p.scrollBy.__orbSubpixelScrollSafe)return;"
+        "const remainders=new WeakMap();"
+        "const stepAxis=(el,axis,delta)=>{"
+        "if(!delta||!Number.isFinite(delta))return;const sign=delta>0?1:-1;let rem=remainders.get(el);"
+        "if(!rem){rem={rx:0,ry:0,lx:el.scrollLeft,ly:el.scrollTop,sx:0,sy:0};remainders.set(el,rem);}"
+        "if(axis==='y'){const cur=el.scrollTop;"
+        "if(Math.abs(cur-rem.ly)>0.01||(rem.sy!==0&&rem.sy!==sign))rem.ry=0;"
+        "rem.sy=sign;const total=rem.ry+delta;el.scrollTop=cur+total;const next=el.scrollTop;"
+        "const sh=el.scrollHeight,ch=el.clientHeight;"
+        "const hitEdge=(typeof sh==='number'&&typeof ch==='number'&&sh<=ch)||(delta<0&&next<=0)||(delta>0&&typeof sh==='number'&&typeof ch==='number'&&next+ch>=sh-0.5);"
+        "const rawRy=total-(next-cur);rem.ry=(hitEdge||Math.abs(rawRy)>=1)?0:rawRy;rem.ly=next;"
+        "}else{const cur=el.scrollLeft;"
+        "if(Math.abs(cur-rem.lx)>0.01||(rem.sx!==0&&rem.sx!==sign))rem.rx=0;"
+        "rem.sx=sign;const total=rem.rx+delta;el.scrollLeft=cur+total;const next=el.scrollLeft;"
+        "const sw=el.scrollWidth,cw=el.clientWidth;"
+        "const hitEdge=(typeof sw==='number'&&typeof cw==='number'&&sw<=cw)||(delta<0&&next<=0)||(delta>0&&typeof sw==='number'&&typeof cw==='number'&&next+cw>=sw-0.5);"
+        "const rawRx=total-(next-cur);rem.rx=(hitEdge||Math.abs(rawRx)>=1)?0:rawRx;rem.lx=next;}};"
+        "const origBy=p.scrollBy;"
+        "const patchedBy=function(a,b){"
+        "if(typeof a==='number'){if(a)stepAxis(this,'x',a);if(b)stepAxis(this,'y',b);return;}"
+        "if(a&&typeof a==='object'&&a.behavior!=='smooth'){if(a.left)stepAxis(this,'x',a.left);if(a.top)stepAxis(this,'y',a.top);return;}"
+        "if(a!==undefined&&origBy)return origBy.apply(this,arguments);};"
+        "patchedBy.__orbZoomSafe=true;patchedBy.__orbSubpixelScrollSafe=true;p.scrollBy=patchedBy;"
+        "const origTo=p.scrollTo;"
+        "const patchedTo=function(a,b){"
+        "if(arguments.length>=2&&typeof a==='number'){this.scrollLeft=a;if(b!==undefined)this.scrollTop=b;remainders.delete(this);return;}"
+        "if(a&&typeof a==='object'&&a.behavior!=='smooth'){"
+        "if(a.left!==undefined)this.scrollLeft=a.left;if(a.top!==undefined)this.scrollTop=a.top;remainders.delete(this);return;}"
+        "if(origTo)return origTo.apply(this,arguments);};"
+        "patchedTo.__orbZoomSafe=true;patchedTo.__orbSubpixelScrollSafe=true;p.scrollTo=patchedTo;p.scroll=patchedTo;})();";
     WebKitUserScript *zoom_guard = webkit_user_script_new(
         zoom_scroll_guard_js, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
         WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, NULL, NULL);
@@ -320,6 +392,7 @@ int orb_view_start(uint32_t width, uint32_t height, uint32_t scale120) {
     orb_ime_attach(orb_host.web);
     if (!orb_host.view) return 1;
     g_signal_connect(orb_host.web, "load-changed", G_CALLBACK(on_load), NULL);
+    g_signal_connect(orb_host.web, "load-failed", G_CALLBACK(on_load_failed), NULL);
     g_signal_connect(orb_host.web, "web-process-terminated", G_CALLBACK(on_crash), NULL);
     g_signal_connect(orb_host.web, "context-menu", G_CALLBACK(on_context_menu), NULL);
     orb_view_resize(width, height, scale120);

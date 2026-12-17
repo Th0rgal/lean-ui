@@ -52,9 +52,18 @@ structure FlexItem where
 abbrev EntityId := Nat
 
 /-- Widget IDs that host editable text and Wayland `zwp-text-input-v3` IME sessions:
-    composer / inline rename / directory editor (`1`), search palette input (`701`),
-    and settings URL input (`604`). -/
+    composer / directory editor (`1`), search palette input (`701`), settings URL input (`604`),
+    `SidebarTree` inline rename field (`810098`), and `CommandPalette` query card (`910000`). -/
 @[inline] def isTextInputEntity (id : EntityId) : Bool :=
+  id == 1 || id == 701 || id == 604 || id == 810098 || id == 910000
+
+/-- `LeanUI.Kit` modal text inputs (`InlineRenameState` `810098`, `CommandPalette` `910000`) whose
+    `Return` key is handled directly by their own `.key` reducers rather than `.composerReturn`. -/
+@[inline] def isKitModalTextInputEntity (id : EntityId) : Bool :=
+  id == 810098 || id == 910000
+
+/-- Text-input entities that synthesize `Event.composerReturn` on `Return` (`1`, `701`, `604`). -/
+@[inline] def isComposerReturnEntity (id : EntityId) : Bool :=
   id == 1 || id == 701 || id == 604
 
 /-- Backend-agnostic scene primitive, already in device pixels. Paint order is array order. -/

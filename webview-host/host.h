@@ -21,6 +21,7 @@ typedef struct {
     double user_zoom;      /* User Ctrl+=/Ctrl+-/Ctrl+0 multiplier (default 1.0) */
     int dmabuf_ok;         /* LeanUI announced ORB_WV_CAP_DMABUF */
     int focused;           /* Latest ORB_WV_IN_FOCUS state, re-applied across page navigations */
+    char *inline_html;     /* Latest ORB_WV_LOAD_HTML document (NULL after ORB_WV_LOAD_URI) for crash reload */
 } OrbHost;
 
 extern OrbHost orb_host;
@@ -36,6 +37,7 @@ void orb_view_apply_zoom(void);
 void orb_view_frame_shown(uint32_t id);
 void orb_view_frame_done(uint32_t id);
 void orb_view_eval(uint32_t id, const char *script);
+void orb_view_begin_load(void);
 void orb_view_post(const char *message);
 
 /* host_shell.c: the GTK shell's web setup (ORB_UI_ROOT); NULL / -1 outside shell mode */
@@ -59,6 +61,7 @@ void orb_input_reset_resize(void);
 /* host_ime.c: text-input-v3 batches from LeanUI as the web view's input method context */
 void orb_ime_attach(WebKitWebView *web);
 void orb_ime_input(uint32_t kind, uint32_t a, uint32_t b, const char *text, size_t len);
+void orb_ime_reset_crash(void);
 
 /* host_clipboard.c: Wayland clipboard bridge (wl-copy / wl-paste) */
 void orb_clipboard_init(WPEDisplay *display);

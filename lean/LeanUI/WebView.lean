@@ -1,5 +1,6 @@
 import LeanUI.FFI
 import LeanUI.Defs
+import LeanUI.WebView.Session
 
 /-!
 # LeanUI.WebView — Portable WebView widget (WPE WebKit DMA-BUF/Vulkan on Linux, WKWebView/WebView2 ready)
@@ -149,6 +150,24 @@ def Frame.toRasterImage (gen : Nat) : Frame → Option RasterImage
   | .dmabuf _ w h fourcc modifier planes =>
     some { width := w.toNat, height := h.toNat, rgba := ByteArray.empty, generation := gen,
            dmabuf := some { fourcc, modifier, planes } }
+
+/-- Spawn a replacement `Handle` and replay a `WebViewRecoveryPlan` (active URL/HTML, unsaved draft
+message `"restore-draft:<payload>"`, and subpixel scroll offset `"restore-scroll:<x>:<y>"`, `W11-1`). -/
+def respawnFromPlan (plan : WebViewRecoveryPlan) : IO Handle := do
+  let h ← create plan.widthDev plan.heightDev plan.scale120 plan.zeroCopy
+  try
+    match plan.source with
+    | .none => pure ()
+    | .url uri => loadURL h uri
+    | .html markup => loadHTML h markup
+    if let some draft := plan.draftPayload then
+      postMessage h s!"restore-draft:{draft}"
+    if plan.scrollXSub != 0 || plan.scrollYSub != 0 then
+      postMessage h s!"restore-scroll:{plan.scrollXSub}:{plan.scrollYSub}"
+    return h
+  catch e =>
+    destroy h
+    throw e
 
 def selfTest : IO Unit := do
   let h ← create 64 32 240

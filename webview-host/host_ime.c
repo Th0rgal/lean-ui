@@ -96,6 +96,17 @@ void orb_ime_attach(WebKitWebView *web) {
     webkit_web_view_set_input_method_context(web, WEBKIT_INPUT_METHOD_CONTEXT(ime));
 }
 
+void orb_ime_reset_crash(void) {
+    g_clear_pointer(&preedit, g_free);
+    preedit_cursor = 0;
+    forget();
+    memset(area, 0, sizeof area);
+    if (focused) {
+        focused = 0;
+        send_state();
+    }
+}
+
 void orb_ime_input(uint32_t kind, uint32_t a, uint32_t b, const char *text, size_t len) {
     if (!ime) return;
     char *s = g_utf8_make_valid(text, (gssize)len);
