@@ -39,6 +39,76 @@ def mixedScrollSelfTest : IO Unit := do
   unless result.app == #[(0, 1), (1, 5), (0, 4)] && result.wayland.axisSource == 2 do
     throw <| IO.userError s!"mixed scroll: {result.app}, final source {result.wayland.axisSource}"
 
+/-- Wayland `zwp_pointer_gesture_pinch_v1` and `zwp_pointer_gesture_swipe_v1` wire records translate
+to `.pinchBegin`/`.pinchUpdate`/`.pinchEnd` and `.swipeBegin`/`.swipeUpdate`/`.swipeEnd`, brake kinetic
+scroll on `begin`, and coalesce consecutive updates within a frame while preserving cumulative scale. -/
+def pointerGesturesSelfTest : IO Unit := do
+  let pinch (opcode : UInt32) (args : Array Wayland.WlWireArg) : Wayland.WlWireEvent :=
+    { tag := Wayland.tagPointerPinch, proxy := 0, opcode, args }
+  let swipe (opcode : UInt32) (args : Array Wayland.WlWireArg) : Wayland.WlWireEvent :=
+    { tag := Wayland.tagPointerSwipe, proxy := 0, opcode, args }
+  let ptrMotion (ms : UInt32) (fx fy : Int) : Wayland.WlWireEvent :=
+    { tag := Wayland.tagPointer, proxy := 0, opcode := 2, args := #[.uint ms, .fixed fx, .fixed fy] }
+  let wire := #[
+    ptrMotion 10 (100 * 256) (200 * 256),
+    pinch 0 #[.uint 1, .uint 11, .obj 0, .uint 2],
+    pinch 1 #[.uint 12, .fixed 8, .fixed (-12), .fixed 288, .fixed 16],
+    pinch 1 #[.uint 13, .fixed 4, .fixed (-4), .fixed 320, .fixed 8],
+    pinch 2 #[.uint 2, .uint 14, .int 0],
+    swipe 0 #[.uint 3, .uint 20, .obj 0, .uint 3],
+    swipe 1 #[.uint 21, .fixed (-40), .fixed 8],
+    swipe 1 #[.uint 22, .fixed (-20), .fixed 4],
+    swipe 2 #[.uint 4, .uint 23, .int 1]
+  ]
+  let (wl, runs) ← Wayland.translateEventRuns {} wire 25
+  let rt : Runtime.RuntimeState (Array String) := { app := #[], wayland := wl }
+  let result := Runtime.applyEventRuns rt (Runtime.coalesceEventRuns runs) fun _ seen ev =>
+    let tag? : Option String := match ev with
+      | .scrollStop f => some s!"stop:{f}"
+      | .pinchBegin x y n => some s!"pb:{x},{y},{n}"
+      | .pinchUpdate x y dx dy sc rot => some s!"pu:{x},{y},{dx},{dy},{sc},{rot}"
+      | .pinchEnd c => some s!"pe:{c}"
+      | .swipeBegin x y n => some s!"sb:{x},{y},{n}"
+      | .swipeUpdate x y dx dy => some s!"su:{x},{y},{dx},{dy}"
+      | .swipeEnd c => some s!"se:{c}"
+      | _ => none
+    match tag? with
+    | some s => (seen.push s, none)
+    | none => (seen, none)
+  let expected := #[
+    "stop:false",
+    "pb:6400,12800,2",
+    "pu:6400,12800,3,-4,320,24",
+    "pe:false",
+    "stop:false",
+    "sb:6400,12800,3",
+    "su:6400,12800,-15,3",
+    "se:true"
+  ]
+  unless result.app == expected do
+    throw <| IO.userError s!"pointer gestures: got {result.app}, expected {expected}"
+  -- Verify `stepFrameWithRegions` refreshes `vulkan.images` after `onEvent` mutates `st.app`.
+  let mkImg (gen : Nat) (r : UInt8) : RasterImage :=
+    { width := 2, height := 2, rgba := ByteArray.mk #[r, 0, 0, 255, r, 0, 0, 255, r, 0, 0, 255, r, 0, 0, 255], generation := gen }
+  let imgA := mkImg 1 40
+  let imgB := mkImg 2 220
+  let rtImg0 : Runtime.RuntimeState Nat := {
+    app := 1
+    wayland := { headless := true, pendingW := 4, pendingH := 4, scale120 := 120 }
+    vulkan := { width := 4, height := 4, images := #[imgA] }
+    damage := some ⟨0, 0, 4, 4⟩
+  }
+  let rtImg1 := Runtime.applyEventBatch rtImg0 #[.key 0x20 0 .pressed] fun _ gen ev =>
+    match ev with
+    | .key 0x20 0 .pressed => (2, some ⟨0, 0, 4, 4⟩)
+    | _ => (gen, none)
+  let rtImg2 ← Runtime.stepFrameWithRegions rtImg1 (fun _ s _ => (s, none))
+    (fun st => pure ((st.atlas, 0x000000FF, #[.image 0 ⟨0, 0, 0, 0⟩ ⟨0, 0, 4, 4⟩ 0 st.app], [], []), []))
+    (images := some fun gen => if gen == 2 then #[imgB] else #[imgA])
+  unless rtImg2.vulkan.framebuffer.size == 64 && rtImg2.vulkan.framebuffer.get! 0 == 220 do
+    throw <| IO.userError s!"stepFrameWithRegions images sync failed: byte0={rtImg2.vulkan.framebuffer.get! 0}"
+  IO.println "lean-ui self-test: Wayland pinch/swipe gestures and stepFrameWithRegions image sync"
+
 def hoverDamageSelfTest : IO Unit := do
   let rt : Runtime.RuntimeState Unit := {
     app := ()
@@ -323,6 +393,7 @@ def main : IO UInt32 := do
     unless same && !other do throw (IO.userError s!"fdSameFile: dup {same}, other buffer {other}")
     LeanUI.editorInputSelfTest
     LeanUI.SelfTest.mixedScrollSelfTest
+    LeanUI.SelfTest.pointerGesturesSelfTest
     LeanUI.SelfTest.hoverDamageSelfTest
     LeanUI.SelfTest.indexedLruSelfTest
     LeanUI.jsonSelfTest

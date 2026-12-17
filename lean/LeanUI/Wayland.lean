@@ -54,6 +54,11 @@ namespace LeanUI.Wayland
 @[inline] def wlFixedToSub (fixed256 : Int) : Int :=
   fixed256 / 4
 
+/-- Convert a signed `wl_fixed_t` delta into `Sub` (`1/64` px), preserving non-zero micro-movements. -/
+@[inline] def wlFixedDeltaToSub (fixed256 : Int) : Int :=
+  let q := wlFixedToSub fixed256
+  if q != 0 then q else if fixed256 > 0 then 1 else if fixed256 < 0 then -1 else 0
+
 /-- One Wayland message signature specification (`name`, `signature`, and per-arg `wl_interface*`). -/
 structure WlMsgSpec where
   name : String
@@ -256,6 +261,8 @@ def tagFrameCallback : UInt64 := 13
 def tagShmBufferA : UInt64 := 14
 def tagShmBufferB : UInt64 := 15
 def tagPointerHold : UInt64 := 16
+def tagPointerPinch : UInt64 := 17
+def tagPointerSwipe : UInt64 := 18
 
 /-- Registered core + extension `wl_interface*` pointers for a Wayland session. -/
 structure ProtocolInterfaces where
@@ -281,6 +288,8 @@ structure ProtocolInterfaces where
   zwpTextInputManager : USize := 0
   zwpTextInput : USize := 0
   zwpPointerGestures : USize := 0
+  zwpPointerGestureSwipe : USize := 0
+  zwpPointerGesturePinch : USize := 0
   zwpPointerGestureHold : USize := 0
   deriving Repr, Inhabited
 
@@ -434,6 +443,26 @@ def initProtocolInterfaces (loadCore : Bool := true) : IO ProtocolInterfaces := 
     ]
     events := #[]
   }
+  let zwpPointerGestureSwipe ← makeInterface {
+    name := "zwp_pointer_gesture_swipe_v1"
+    version := 3
+    methods := #[{ name := "destroy", signature := "" }]
+    events := #[
+      { name := "begin", signature := "uuou", types := #[0, 0, wlSurface, 0] },
+      { name := "update", signature := "uff" },
+      { name := "end", signature := "uui" }
+    ]
+  }
+  let zwpPointerGesturePinch ← makeInterface {
+    name := "zwp_pointer_gesture_pinch_v1"
+    version := 3
+    methods := #[{ name := "destroy", signature := "" }]
+    events := #[
+      { name := "begin", signature := "uuou", types := #[0, 0, wlSurface, 0] },
+      { name := "update", signature := "uffff" },
+      { name := "end", signature := "uui" }
+    ]
+  }
   let zwpPointerGestureHold ← makeInterface {
     name := "zwp_pointer_gesture_hold_v1"
     version := 3
@@ -447,8 +476,8 @@ def initProtocolInterfaces (loadCore : Bool := true) : IO ProtocolInterfaces := 
     name := "zwp_pointer_gestures_v1"
     version := 3
     methods := #[
-      { name := "get_swipe_gesture", signature := "no", types := #[0, wlPointer] },
-      { name := "get_pinch_gesture", signature := "no", types := #[0, wlPointer] },
+      { name := "get_swipe_gesture", signature := "no", types := #[zwpPointerGestureSwipe, wlPointer] },
+      { name := "get_pinch_gesture", signature := "no", types := #[zwpPointerGesturePinch, wlPointer] },
       { name := "release", signature := "2" },
       { name := "get_hold_gesture", signature := "3no", types := #[zwpPointerGestureHold, wlPointer] }
     ]
@@ -459,7 +488,7 @@ def initProtocolInterfaces (loadCore : Bool := true) : IO ProtocolInterfaces := 
     wlShmPool, wlBuffer, wpCursorShapeManager, wpCursorShapeDevice,
     xdgWmBase, xdgSurface, xdgToplevel, wpFractionalScaleManager, wpFractionalScale,
     wpViewporter, wpViewport, zwpTextInputManager, zwpTextInput,
-    zwpPointerGestures, zwpPointerGestureHold
+    zwpPointerGestures, zwpPointerGestureSwipe, zwpPointerGesturePinch, zwpPointerGestureHold
   }
 
 /-- Decoded XKB key translation packet from `FFI.xkbKey` (`13 + utf8_len` bytes). -/
@@ -582,6 +611,8 @@ structure WindowHandles where
   cursorDevice : USize := 0
   pointerGestures : USize := 0
   pointerGesturesVersion : UInt32 := 0
+  pointerSwipe : USize := 0
+  pointerPinch : USize := 0
   pointerHold : USize := 0
   seatVersion : UInt32 := 1
   pointer : USize := 0
@@ -1010,10 +1041,16 @@ def stepWireEvent (c : WaylandClient) (ev : WlWireEvent) (nowMs : Nat := 0) : IO
         let cursorDevice ← if st.window.cursorManager != 0 then
           marshalRequest st.window.cursorManager 1 st.ifaces.wpCursorShapeDevice 1 0 0 #[.newId, .obj p]
         else pure 0
+        let pointerSwipe ← if st.window.pointerGestures != 0 && st.window.pointerGesturesVersion ≥ 1 then
+          marshalRequest st.window.pointerGestures 0 st.ifaces.zwpPointerGestureSwipe st.window.pointerGesturesVersion 0 tagPointerSwipe #[.newId, .obj p]
+        else pure 0
+        let pointerPinch ← if st.window.pointerGestures != 0 && st.window.pointerGesturesVersion ≥ 1 then
+          marshalRequest st.window.pointerGestures 1 st.ifaces.zwpPointerGesturePinch st.window.pointerGesturesVersion 0 tagPointerPinch #[.newId, .obj p]
+        else pure 0
         let pointerHold ← if st.window.pointerGestures != 0 && st.window.pointerGesturesVersion ≥ 3 then
           marshalRequest st.window.pointerGestures 3 st.ifaces.zwpPointerGestureHold st.window.pointerGesturesVersion 0 tagPointerHold #[.newId, .obj p]
         else pure 0
-        st := { st with window := { st.window with pointer := p, cursorDevice, pointerHold } }
+        st := { st with window := { st.window with pointer := p, cursorDevice, pointerSwipe, pointerPinch, pointerHold } }
       if caps &&& 2 != 0 && st.window.keyboard == 0 then
         let k ← marshalRequest ev.proxy 1 st.ifaces.wlKeyboard st.window.seatVersion 0 tagKeyboard #[.newId]
         st := { st with window := { st.window with keyboard := k } }
@@ -1057,8 +1094,7 @@ def stepWireEvent (c : WaylandClient) (ev : WlWireEvent) (nowMs : Nat := 0) : IO
         out := out.push (.pointerButton st.pointerXSub st.pointerYSub btn.toNat (bst != 0))
     else if ev.opcode == 4 then
       if let (some (WlWireArg.uint ms), some (WlWireArg.uint axis), some (WlWireArg.fixed v)) := (ev.arg? 0, ev.arg? 1, ev.arg? 2) then
-        let q := wlFixedToSub v
-        let d := if q != 0 then q else if v > 0 then 1 else if v < 0 then -1 else 0
+        let d := wlFixedDeltaToSub v
         -- Ignore zero-delta axis events: compositors emit `axis(0)` on secondary axes or during
         -- finger lift-off, and treating them as non-finger stops destroys kinetic inertia.
         if d != 0 then
@@ -1099,6 +1135,37 @@ def stepWireEvent (c : WaylandClient) (ev : WlWireEvent) (nowMs : Nat := 0) : IO
     if ev.opcode == 0 then
       -- Multi-finger touchpad hold (`zwp_pointer_gesture_hold_v1.begin`): brake kinetic scroll immediately.
       out := out.push (.scrollStop false)
+  else if ev.tag == tagPointerPinch then
+    if ev.opcode == 0 then
+      if let (some (WlWireArg.uint ms), some (WlWireArg.uint fingers)) := (ev.arg? 1, ev.arg? 3) then
+        out := out.push (.time ms)
+        out := out.push (.scrollStop false)
+        out := out.push (.pinchBegin st.pointerXSub st.pointerYSub fingers.toNat)
+    else if ev.opcode == 1 then
+      if let (some (WlWireArg.uint ms), some (WlWireArg.fixed dxF), some (WlWireArg.fixed dyF),
+          some (WlWireArg.fixed scaleF), some (WlWireArg.fixed rotF)) :=
+          (ev.arg? 0, ev.arg? 1, ev.arg? 2, ev.arg? 3, ev.arg? 4) then
+        out := out.push (.time ms)
+        out := out.push (.pinchUpdate st.pointerXSub st.pointerYSub (wlFixedDeltaToSub dxF) (wlFixedDeltaToSub dyF) scaleF rotF)
+    else if ev.opcode == 2 then
+      if let (some (WlWireArg.uint ms), some (WlWireArg.int canc)) := (ev.arg? 1, ev.arg? 2) then
+        out := out.push (.time ms)
+        out := out.push (.pinchEnd (canc != 0))
+  else if ev.tag == tagPointerSwipe then
+    if ev.opcode == 0 then
+      if let (some (WlWireArg.uint ms), some (WlWireArg.uint fingers)) := (ev.arg? 1, ev.arg? 3) then
+        out := out.push (.time ms)
+        out := out.push (.scrollStop false)
+        out := out.push (.swipeBegin st.pointerXSub st.pointerYSub fingers.toNat)
+    else if ev.opcode == 1 then
+      if let (some (WlWireArg.uint ms), some (WlWireArg.fixed dxF), some (WlWireArg.fixed dyF)) :=
+          (ev.arg? 0, ev.arg? 1, ev.arg? 2) then
+        out := out.push (.time ms)
+        out := out.push (.swipeUpdate st.pointerXSub st.pointerYSub (wlFixedDeltaToSub dxF) (wlFixedDeltaToSub dyF))
+    else if ev.opcode == 2 then
+      if let (some (WlWireArg.uint ms), some (WlWireArg.int canc)) := (ev.arg? 1, ev.arg? 2) then
+        out := out.push (.time ms)
+        out := out.push (.swipeEnd (canc != 0))
   else if ev.tag == tagKeyboard then
     if ev.opcode == 0 then
       if let (some (WlWireArg.fd fd), some (WlWireArg.uint sz)) := (ev.arg? 1, ev.arg? 2) then
