@@ -456,7 +456,7 @@ def runLiveKitWindow (isDark : Bool := true) (width : Nat := 1280) (height : Nat
         paletteItems := filtered
         focus := rt.focus
       }
-      let fv ← composeAppShellScene (toTreeShaper fonts) rt.atlas devW devH sc spec
+      let fv ← composeAppShellScene (toTreeShaper fonts) rt.atlas devW devH sc spec rt.frameStats
       return (fv, [])
     let focusChg (prev next : LiveKitState) (_ : Event) : Option Nat :=
       if !prev.palette.isOpen && next.palette.isOpen then some paletteCardHitId

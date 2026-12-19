@@ -1333,7 +1333,7 @@ Returns `(ctx', atlas', handledByVulkan, didPresent)`:
 - `(false, false)`: runtime `DEVICE_LOST` fell back to `cpuShm` (caller renders CPU + `wl_shm`). -/
 def renderAndPresentGpu (ctx : VulkanContext) (clearColor : Color) (atlas : Text.GlyphAtlasCache)
     (scene : Scene) (dirty : Option Rect) (prePresent onPresentAborted : IO Unit)
-    (forceFull : Bool := false) :
+    (forceFull : Bool := false) (probe : FrameStats.Probe := none) :
     IO (VulkanContext × Text.GlyphAtlasCache × Bool × Bool) := do
   let some sess := ctx.gpuSession | return (ctx, atlas, false, false)
   match ctx.backend, sess.pipe with
@@ -1341,7 +1341,7 @@ def renderAndPresentGpu (ctx : VulkanContext) (clearColor : Color) (atlas : Text
     -- Backdrop blur, opacity layers, and explicit full-repaint overrides present the whole surface.
     let presentDirty := if forceFull || hasGlobalEffect scene then none else dirty
     let (wsi', pipe', outcome, primCount, ssboBytes, atlasBytes) ←
-      Vk.presentInstancedScene sess.wsi pipe ctx.width ctx.height clearColor atlas scene presentDirty prePresent onPresentAborted ctx.images
+      Vk.presentInstancedScene sess.wsi pipe ctx.width ctx.height clearColor atlas scene presentDirty prePresent onPresentAborted ctx.images probe
     let allocBytes ← wsi'.dev.allocatedBytes.get
     match outcome with
     | .presented _ acqNs upNs subNs presNs =>
@@ -1374,7 +1374,7 @@ def renderAndPresentGpu (ctx : VulkanContext) (clearColor : Color) (atlas : Text
       | some d => renderFrameDamage ctx clearColor atlas d scene forceFull
       | none => renderFrame ctx clearColor atlas scene
     let (wsi', outcome) ←
-      Vk.presentCpuDirty sess.wsi ctx1.framebuffer ctx1.width ctx1.height ctx1.lastUploadedDirtyRect prePresent onPresentAborted
+      Vk.presentCpuDirty sess.wsi ctx1.framebuffer ctx1.width ctx1.height ctx1.lastUploadedDirtyRect prePresent onPresentAborted probe
     let allocBytes ← wsi'.dev.allocatedBytes.get
     match outcome with
     | .presented upBytes acqNs upNs subNs presNs =>

@@ -1,4 +1,5 @@
 import LeanUI.EditorInputTests
+import LeanUI.RetainedTests
 import LeanUI.Defs
 import LeanUI.FFI
 import LeanUI.Json
@@ -26,6 +27,15 @@ Exit code 0 = pass.
 namespace LeanUI.SelfTest
 
 open LeanUI
+
+def frameStatsSelfTest : IO Unit := do
+  let base := "12  0 3 0 24"
+  unless FrameStats.parseRow base == some ([12, 0, 3, 0, 24], none) &&
+      FrameStats.parseRow (base ++ " 1 2 0 1 0 NA NA NA 12000000") ==
+        some ([12, 0, 3, 0, 24], some [some 1, some 2, some 0, some 1, some 0,
+          none, none, none, some 12000000]) &&
+      (FrameStats.parseRow (base ++ " 1")).isNone do
+    throw (IO.userError "frame stats must distinguish unavailable stages, zeros and truncated rows")
 
 /-- One pump, same coordinates and direction, late source announcements, and a final
 source-only update. Only the two consecutive finger frames should merge. -/
@@ -587,6 +597,7 @@ def imageTextureSelfTest : IO Unit := do
         IO.println "lean-ui self-test: image texture: DMA-BUF import unavailable on this Vulkan device, skipped"
     finally
       Vk.destroyOffscreenReadback (← rbRef.get)
+    LeanUI.RetainedTests.run
   else if (← IO.getEnv "LEANUI_REQUIRE_GPU") == some "1" then
     throw (IO.userError "image texture: no Vulkan device for the GPU readback")
   else
@@ -1017,6 +1028,7 @@ def main : IO UInt32 := do
     let other ← LeanUI.FFI.fdSameFile a b
     for fd in [a, b, a2] do LeanUI.FFI.fdClose fd
     unless same && !other do throw (IO.userError s!"fdSameFile: dup {same}, other buffer {other}")
+    LeanUI.SelfTest.frameStatsSelfTest
     LeanUI.editorInputSelfTest
     LeanUI.SelfTest.mixedScrollSelfTest
     LeanUI.SelfTest.pointerGesturesSelfTest

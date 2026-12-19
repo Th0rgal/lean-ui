@@ -1,3 +1,4 @@
+import LeanUI.FrameStats
 import LeanUI.Defs
 import LeanUI.Style
 import LeanUI.Layout
@@ -198,13 +199,17 @@ abbrev TreeShaper (α : Type) := α → Nat → WidgetNode → IO (α × WidgetN
 /-- Shape, lay out, and lower a `WidgetNode` placed at logical `(originX, originY)` of size `(wPx, hPx)`. -/
 def renderPlacedWidget {α : Type} (shape : TreeShaper α) (atlas : α) (scale120 : Nat)
     (theme : LeanUI.Theme) (focus : FocusState) (originXPx originYPx : Int) (wPx hPx : Nat)
-    (node : WidgetNode) : IO (α × SceneOutput) := do
+    (node : WidgetNode) (probe : FrameStats.Probe := none) : IO (α × SceneOutput) := do
+  let t0 ← FrameStats.start probe
   let (ac, shaped) ← shape atlas scale120 node
+  let t1 ← FrameStats.start probe
   let oxSub : SubPx := pxToSub (max 0 originXPx).toNat
   let oySub : SubPx := pxToSub (max 0 originYPx).toNat
   let box := layoutNode scale120 focus.owner theme.palette.focusRing
     oxSub oySub (pxToSub (max 1 wPx)) (pxToSub (max 1 hPx)) shaped.toLayoutNode
+  let t2 ← FrameStats.start probe
   let out := buildSceneFromLayout scale120 focus theme shaped box (recordNodes := false)
+  if let some ref := probe then FrameStats.addWidget ref t0 t1 t2 (← IO.monoNanosNow)
   return (ac, out)
 
 /-- Full declarative specification passed to `composeAppShellScene`. -/
@@ -233,7 +238,7 @@ equal to `Runtime.FrameView` when `α = Text.GlyphAtlasCache`) for an `AppShellF
   compositor blur, while painting the `100%` opaque main-stage background behind `stageWidget` /
   `stageCustomPrims`! -/
 def composeAppShellScene {α : Type} (shape : TreeShaper α) (atlas0 : α)
-    (devW devH scale120 : Nat) (spec : AppShellFrameSpec) :
+    (devW devH scale120 : Nat) (spec : AppShellFrameSpec) (probe : FrameStats.Probe := none) :
     IO (α × Color × Scene × List (EntityId × Rect) × List EntityId) := do
   let sc := max 1 scale120
   let logW : Nat := max 1 ((devW * 120) / sc)
@@ -257,7 +262,7 @@ def composeAppShellScene {α : Type} (shape : TreeShaper α) (atlas0 : α)
   if spec.layout.sidebarVisible && sbLogW > 0 then
     let sbNode := buildKitSidebar spec.theme sbLogW logH spec.topbar spec.sidebarRows
       spec.sidebarSelection spec.sidebarScrollYPx spec.hoveredHitId spec.inlineRename spec.spinnerPhase
-    let (ac1, sbOut) ← renderPlacedWidget shape atlas sc spec.theme spec.focus 0 0 sbLogW logH sbNode
+    let (ac1, sbOut) ← renderPlacedWidget shape atlas sc spec.theme spec.focus 0 0 sbLogW logH sbNode probe
     atlas := ac1
     let divW : Int := max 1 ((sc : Int) / 120)
     let divPrim : Prim := .quad ⟨max 0 ((sbDevW : Int) - divW), 0, divW, (devH : Int)⟩ pal.borderSubtle 0 0 0
@@ -269,7 +274,7 @@ def composeAppShellScene {α : Type} (shape : TreeShaper α) (atlas0 : α)
   if let some stg := spec.stageWidget then
     if stageDevW > 0 then
       let (ac2, stgOut) ← renderPlacedWidget shape atlas sc spec.theme spec.focus
-        (sbLogW : Int) 0 stageLogW logH stg
+        (sbLogW : Int) 0 stageLogW logH stg probe
       atlas := ac2
       scene := scene ++ #[.clipPush ⟨(sbDevW : Int), 0, (stageDevW : Int), (devH : Int)⟩] ++
         stgOut.prims ++ #[.clipPop]
@@ -288,7 +293,7 @@ def composeAppShellScene {α : Type} (shape : TreeShaper α) (atlas0 : α)
     let mut menuHits : List (EntityId × Rect) := []
     for (r, pNode) in panels do
       let (acM, mOut) ← renderPlacedWidget shape atlas sc spec.theme spec.focus
-        r.x r.y r.w.toNat r.h.toNat pNode
+        r.x r.y r.w.toNat r.h.toNat pNode probe
       atlas := acM
       scene := scene ++ mOut.prims
       menuHits := menuHits ++ mOut.hitRegionsSub
@@ -298,7 +303,7 @@ def composeAppShellScene {α : Type} (shape : TreeShaper α) (atlas0 : α)
   -- 6. Full-window `560px` `CommandPalette` modal overlay (`Cmd+K` / `Cmd+Shift+F`)
   if spec.palette.isOpen then
     let palNode := buildCommandPaletteWidget spec.theme logW logH spec.palette spec.paletteItems
-    let (acP, pOut) ← renderPlacedWidget shape atlas sc spec.theme spec.focus 0 0 logW logH palNode
+    let (acP, pOut) ← renderPlacedWidget shape atlas sc spec.theme spec.focus 0 0 logW logH palNode probe
     atlas := acP
     scene := scene ++ pOut.prims
     -- While modal palette is open, palette hit regions take exclusive top priority

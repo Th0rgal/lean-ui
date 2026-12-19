@@ -128,6 +128,21 @@ syscall wrapper, needed because Lean's bundled link sysroot has an older libc wi
 - **Trusted:** That it is right. It is ordinary Lean code with no theorems about its output.
 - **Not tested:** Pixel-exact agreement with any GPU (only SSIM at least `0.985` is required).
 
+## Vulkan retained redraw
+
+`lean/LeanUI/VulkanPipeline.lean` (1733 lines) and
+`lean/LeanUI/VulkanSwapchain.lean` (695 lines)
+
+- **Does:** Compares ordered draw lists, clears and replays a bounded area in a
+  device image, then copies the whole image to the acquired swapchain image.
+- **Trusted:** The changed spans cover every changed output pixel. This relies
+  on conservative primitive bounds, stable clip state, reported atlas uploads,
+  independent shadow masks, correct scissor and render area encoding, and the
+  previous successful frame surviving in the same backing image. Image draws,
+  layers and backdrop filters disable reuse. The pixel model does not verify
+  the detector, resource lifetime, synchronization or compiled shader behavior.
+- **Not tested:** Every driver, device-loss timing and possible surface format.
+
 ## `partial def`
 
 Six definitions are `partial` (no termination proof, so Lean assumes totality for them):
@@ -137,6 +152,15 @@ parser used by the web view bridge), and `shapeKitWidgetTree` in `lean/LeanUI/Ki
 
 - **Trusted:** That they terminate on the inputs the program gives them. The JSON parser reads
   messages from the web view host, so it is exposed to that host's output.
+
+## Live frame diagnostics
+
+`lean/LeanUI/FrameStats.lean` (77 lines) and probes in Runtime, Kit and Vulkan.
+
+- **Does** — emits opt-in host timings and reads current and legacy samples.
+- **Trusted** — Lean's monotonic clock, Linux LP64 POSIX `clock()` via the existing
+  native call bridge, and placement of timing boundaries in the single-owner loop.
+- **Not tested** — clock failure and wraparound, or correspondence to physical scanout.
 
 ## System libraries and drivers
 

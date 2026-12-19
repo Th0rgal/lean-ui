@@ -89,6 +89,51 @@ Text input arrives as `Event.text`, `Event.preedit`, `Event.imeBatch`; the multi
 `FrameView := (atlas, clearColor, scene, hitRegions, focusOrder)`. `LeanUIDemo/Main.lean` is the full
 worked example; `Runtime.runMain` is the minimal one.
 
+### Live frame timings
+
+Set `LEANUI_STATS=/path/to/frames.log` before starting a `Runtime.runWindow` app.
+`1` selects `$XDG_RUNTIME_DIR/leanui-stats.log` (fallback directory `/tmp`).
+Unset, empty, `0` or an open failure disables logging. With logging off, the probes skip
+clock reads, accumulation, CPU sampling and log I/O. Existing runtime and Vulkan counters
+still run. Logging flushes every row and can affect the next frame.
+
+For example, run `LEANUI_STATS=1 lean/.lake/build/bin/leanui-kit-goldens --live`
+on Wayland. The file starts with this whitespace-separated header.
+
+```text
+t_ms poll_us render_us since_prev_us damage_px pump_us view_us shape_us layout_us scene_us vk_record_us vk_present_us cpu_pct t_ns
+```
+
+Each row describes one successful presentation. Idle, deferred and aborted frames produce
+no rows. Durations truncate to whole microseconds, so short work can measure zero. `NA`
+means unavailable. `FrameStats.parseRow` returns the five base values and an optional
+extension in header order. For an old five-field log the entire extension is `none`.
+Old CPU timestamps preceded presentation and old damage was sampled before the event pump.
+
+- `t_ns` is monotonic time at return from the Vulkan queue-present wrapper or Wayland
+  shared-memory commit and flush. Compositor display and GPU completion can happen later.
+  `t_ms` is the same timestamp in milliseconds. `since_prev_us` includes waits between
+  presentations and is zero for the first row.
+- `poll_us` covers the app poll callback. `pump_us` covers Wayland dispatch, coalescing,
+  event reduction and redraw checks on the presenting iteration. Both precede `render_us`.
+  `damage_px` is the requested bounding rectangle area after events, before backend expansion.
+- `render_us` includes the whole `view_us` callback, interaction geometry updates and
+  rendering, including Vulkan acquisition, recording, submission and presentation when
+  applicable. On CPU shared memory the separate Wayland present is outside this timer.
+- Pass `rt.frameStats` as the final argument to `Kit.AppShell.composeAppShellScene` or
+  `renderPlacedWidget` as in the live Kit demo. Within `view_us`, the three widget columns
+  sum the tree shaper, layout including tree conversion, and scene lowering respectively
+  across placements. Other view work such as constructing widgets stays in the parent.
+  Custom views without these probes report `NA` for those columns.
+- `vk_record_us` covers the main command buffer from reset through end, including instanced
+  scene preparation. The CPU-upload backend excludes earlier staging strips.
+  `vk_present_us` covers present-info preparation and the queue call, excluding submission.
+  Both are host times nested in render and unavailable on shared memory. Avoid adding
+  nested columns to their parents.
+- `cpu_pct` is the integer change in Linux process CPU time across all threads divided by
+  elapsed presentation time, expressed as a percentage of one core. It can exceed 100.
+  Sampling occurs just after each present. The first row and unavailable intervals use `NA`.
+
 ## Headless, tests and demos (`Headless.lean`)
 
 `Headless.Options`, `layoutFrame`, `writePng`, `hitAt`, `treeJson`, `layoutJson`, `frameJson` (the

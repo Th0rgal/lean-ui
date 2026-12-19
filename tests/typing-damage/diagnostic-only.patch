@@ -1,0 +1,18 @@
+--- a/lean/LeanUI/VulkanPipeline.lean
++++ b/lean/LeanUI/VulkanPipeline.lean
+@@ -489,6 +489,7 @@
+   for i in [:common - start] do
+     if old[old.size - 1 - i]? != new[new.size - 1 - i]? then break
+     tail := i + 1
++  dbg_trace "span {start} {tail} {old.size} {new.size} {repr (new.extract start (min (start+12) (new.size-tail)))}"
+   let mut damage : Damage := none
+   for draws in [old, new] do
+     for i in [start:draws.size - tail] do
+@@ -1311,6 +1312,7 @@
+       else vp
+     | none => vp
+   let preserve := area != vp
++  IO.eprintln s!"replay {preserve} {area.x} {area.y} {area.w} {area.h} eligible={snapshot.isSome} reuse={reuse} uploads={atlasBytes} prims={scene.size} layers={lowered.needsLayers}"
+   cmdTransitionImage dev cb targetImg
+     (if preserve then VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT else targetSrcStage) VK_ACCESS_2_NONE
+     VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT
