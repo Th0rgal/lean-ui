@@ -318,7 +318,7 @@ jobs:
               EXTRA="-ffp-contract=off"
             fi
             OBJ="lean/.lake/build/c/$(basename "${f%.c}.o")"
-            cc -std=gnu11 -O2 -Wall -Wextra -Werror $EXTRA -fPIC -I"$LEAN_INC" -Ic $CFLAGS -c "$f" -o "$OBJ"
+            /usr/bin/cc -std=gnu11 -O2 -Wall -Wextra -Werror $EXTRA -fPIC -I"$LEAN_INC" -Ic $CFLAGS -c "$f" -o "$OBJ"
             OBJS+=("$OBJ")
           done
           ar rcs lean/.lake/build/lib/liblean_ui_c.a "${OBJS[@]}"
@@ -329,6 +329,10 @@ jobs:
         run: |
           set -euo pipefail
           export PATH="$HOME/.elan/bin:$PATH"
+          # Runner images can put a compiler with a private sysroot ahead of
+          # Ubuntu's compiler. Lake's native shims use the apt headers above.
+          export LEAN_CC=/usr/bin/cc
+          export LIBRARY_PATH="$(cd lean && lean --print-prefix)/lib:${LIBRARY_PATH:-}"
           JOBS=2
           export TURBO_LEAN_JOBS="$JOBS"
           export LEAN_NUM_THREADS=1
@@ -637,6 +641,10 @@ jobs:
         run: |
           set -euo pipefail
           export PATH="$HOME/.elan/bin:$PATH"
+          # Runner images can put a compiler with a private sysroot ahead of
+          # Ubuntu's compiler. Lake's native shims use the apt headers above.
+          export LEAN_CC=/usr/bin/cc
+          export LIBRARY_PATH="$(cd lean && lean --print-prefix)/lib:${LIBRARY_PATH:-}"
           JOBS=2
           export TURBO_LEAN_JOBS="$JOBS"
           export LEAN_NUM_THREADS=1
@@ -660,7 +668,7 @@ jobs:
               EXTRA="-ffp-contract=off"
             fi
             OBJ="lean/.lake/build/c/$(basename "${f%.c}.o")"
-            cc -std=gnu11 -O2 -Wall -Wextra -Werror $EXTRA -fPIC -I"$LEAN_INC" -Ic $CFLAGS -c "$f" -o "$OBJ"
+            /usr/bin/cc -std=gnu11 -O2 -Wall -Wextra -Werror $EXTRA -fPIC -I"$LEAN_INC" -Ic $CFLAGS -c "$f" -o "$OBJ"
             OBJS+=("$OBJ")
           done
           ar rcs lean/.lake/build/lib/liblean_ui_c.a "${OBJS[@]}"
