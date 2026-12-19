@@ -76,12 +76,16 @@ unavailable metadata null. Only accept 50 work units and zero errors.
   It cannot test that web recovery path.
 - `effective_scale` is Sway's floating-point scale. `app_scale120` is the
   Wayland client's scale in 120ths. Both must match the requested mode.
-- `device` comes from the active Vulkan session. `driver` matches its name to
-  the driver name and version in `vulkaninfo --summary` under the same ICD
-  environment. Missing or conflicting driver identities fail the run.
-- `rss_kib` and `peak_rss_kib` are the window process's Linux `VmRSS` and
-  `VmHWM` at the final check, in KiB. Peak covers the process lifetime,
-  including startup. Sway and observer processes are excluded.
+- `renderer` records the verified `vkInstanced` backend. `device` comes from
+  that Vulkan session. The lab matches the device name to `vulkaninfo --summary`
+  under the same ICD environment and records `driver`, `driver_version`,
+  `driver_info` and `vulkan_api_version`. Missing or conflicting driver
+  identities fail the run. `compositor` includes the Sway version.
+- Each key records the window process's Linux `VmRSS` and `VmHWM` in KiB
+  as `rss_kib` and `peak_rss_kib`. The run summary reports the final RSS
+  and the maximum of both counters across startup, every warmup and measured
+  key, and the final check. This retains a brief peak even when the last
+  high-water reading is lower. Sway and observer processes are excluded.
 
 ## Frame telemetry
 
@@ -92,17 +96,40 @@ whitespace-separated header and flush one newline-terminated row per present.
 t_ms poll_us render_us since_prev_us damage_px pump_us view_us shape_us layout_us scene_us vk_record_us vk_present_us cpu_pct t_ns
 ```
 
-All fields are nonnegative integers except `cpu_pct`, which also accepts
-fractional percentages. The observer matches `t_ns` (CLOCK_MONOTONIC at the
-end of present) to the inclusive injection-to-observation interval. Each key
-requires at least one frame. Multiple frames may match. Visible ink remains
-mandatory.
+The [stats writer](https://github.com/lfglabs-dev/lean-ui/blob/70ed5982657bbf5145d031d417a8fbb7e00df08e/lean/LeanUI/FrameStats.lean)
+emits `NA` for `shape_us`, `layout_us` and `scene_us` in Orb's custom view
+because it does not forward the Kit probe. The first frame and intervals
+without CPU samples also have `cpu_pct=NA`. The reader preserves these as
+JSON `null` and keeps measured zeros. CPU may be a nonnegative integer or
+decimal percentage, including values above 100. All other fields require
+nonnegative integers. The lab requires both Vulkan timings because the
+window must use Vulkan instancing.
+
+The reader checks that `t_ms` equals `t_ns` truncated to milliseconds. Only
+`t_ns` (CLOCK_MONOTONIC at the end of present) is used for matching extended
+rows. Each key requires a frame in the inclusive injection-to-observation
+interval. Multiple frames may match. Visible ink remains mandatory.
 
 The baseline writer emits only the first five columns. For these rows the
 observer accounts for millisecond truncation in `t_ms` and emits JSON `null`
 for all nine absent fields, including `cpu_pct` and `t_ns`. The process CPU
 summary still comes from Linux ticks. The archive retains the original
 whitespace stats and normalizes each key's telemetry to the full field set.
+
+### Writer compatibility
+
+[Raw compatibility runs](typing-orb-writers.jsonl.gz) cover each scale once
+with the five-column writer at `41a11eb` and once with the 14-column writer
+from [PR #48](https://github.com/lfglabs-dev/lean-ui/pull/48) at `70ed598`.
+Each object includes the untouched stats text and the per-key records. The
+extended writer produced integer CPU percentages and unavailable samples.
+Unit tests also cover fractional percentages. Use these runs to check
+parsing and association only.
+
+To repeat the extended check, create a detached worktree at the writer
+commit and copy the lab's `build-typing`, `Typing.lean` and `typing_keyboard.c`
+into its `vm-lab/`. Run that copy of `build-typing` with a fresh build directory,
+then pass its window binary to this branch's observer with `--repetitions 1`.
 
 ## Local software baseline, 2026-12-19
 

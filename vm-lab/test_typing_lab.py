@@ -5,7 +5,7 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw
 
-from typing_lab import associate, driver_info, focused, matches, memory, rings, summarize, view
+from typing_lab import associate, driver_info, focused, matches, memory, rings, summarize, update_memory, view
 
 
 class TypingLab(unittest.TestCase):
@@ -37,8 +37,41 @@ class TypingLab(unittest.TestCase):
     def test_legacy_stats(self):
         row, = self.read_stats(self.base + "\n15 1 4 200 3\n")
         self.assertEqual(row["damage_px"], 3)
+        for t_ms in (14, 16):
+            with self.assertRaises(RuntimeError):
+                self.read_stats(f"{self.base}\n{t_ms} 1 4 200 3\n")
         for field in self.stages.split():
             self.assertIsNone(row[field])
+
+    def test_orb_missing_stages_and_cpu(self):
+        header = self.base + " " + self.stages + "\n"
+        values = "15 1 4 200 3 6 7 NA NA NA 0 12 "
+        first, second = self.read_stats(header + values + "NA 15500000\n"
+                                       + values + "183.75 15500001\n")
+        for field in ("shape_us", "layout_us", "scene_us"):
+            self.assertIsNone(second[field])
+        self.assertIsNone(first["cpu_pct"])
+        self.assertEqual(second["cpu_pct"], 183.75)
+        self.assertEqual(second["vk_record_us"], 0)
+
+    def test_required_stats(self):
+        header = self.base + " " + self.stages + "\n"
+        values = "15 1 4 200 3 6 7 NA NA NA 11 12 NA 15500000".split()
+        for index in (0, 1, 2, 3, 4, 5, 6, 10, 11, 13):
+            for bad in ("NA", "-1", "1.5", "1_0"):
+                row = values.copy()
+                row[index] = bad
+                with self.subTest(index=index, bad=bad), self.assertRaises(RuntimeError):
+                    self.read_stats(header + " ".join(row) + "\n")
+        for bad in ("inf", "-0.1", "null", "1e3000", "9"*400):
+            row = values.copy()
+            row[12] = bad
+            with self.subTest(cpu=bad), self.assertRaises(RuntimeError):
+                self.read_stats(header + " ".join(row) + "\n")
+        with self.assertRaises(RuntimeError):
+            self.read_stats(header + "16 " + " ".join(values[1:]) + "\n")
+        with self.assertRaises(RuntimeError):
+            self.read_stats(self.base + "\n15 1 NA 200 3\n")
 
     def test_present_ns_boundaries(self):
         header = self.base + " " + self.stages + "\n"
@@ -62,9 +95,12 @@ class TypingLab(unittest.TestCase):
                 self.read_stats(bad)
 
     def test_driver_for_selected_device(self):
-        first = "GPU0:\n deviceName = A\n driverName = iris\n driverVersion = 2\n"
-        second = "GPU1:\n deviceName = B\n driverName = llvmpipe\n driverVersion = 25.2.8\n"
-        self.assertEqual(driver_info(first + second, "B"), "llvmpipe 25.2.8")
+        first = "GPU0:\n deviceName = A\n driverName = iris\n driverVersion = 2\n apiVersion = 1.3.0\n"
+        second = "GPU1:\n deviceName = B\n driverName = llvmpipe\n driverVersion = 25.2.8\n apiVersion = 1.4.318\n"
+        info = driver_info(first + second, "B")
+        self.assertEqual(info["driver"], "llvmpipe 25.2.8")
+        self.assertEqual(info["driver_version"], "25.2.8")
+        self.assertEqual(info["vulkan_api_version"], "1.4.318")
         with self.assertRaises(RuntimeError):
             driver_info(first, "B")
         with self.assertRaises(RuntimeError):
@@ -87,6 +123,12 @@ class TypingLab(unittest.TestCase):
         counters = memory(os.getpid())
         self.assertGreater(counters["rss_kib"], 0)
         self.assertGreaterEqual(counters["peak_rss_kib"], counters["rss_kib"])
+
+    def test_peak_survives_lower_final_reading(self):
+        result = dict(peak_rss_kib=None)
+        update_memory(result, dict(rss_kib=282400, peak_rss_kib=282400))
+        update_memory(result, dict(rss_kib=252948, peak_rss_kib=281712))
+        self.assertEqual(result, dict(rss_kib=252948, peak_rss_kib=282400))
 
     def test_percentiles(self):
         rows = [dict(cpu_ms=1, latency_ms=i) for i in range(50, 0, -1)]

@@ -131,6 +131,10 @@ BASE_FIELDS = "t_ms poll_us render_us since_prev_us damage_px".split()
 FRAME_FIELDS = BASE_FIELDS + (
     "pump_us view_us shape_us layout_us scene_us vk_record_us vk_present_us cpu_pct t_ns"
 ).split()
+# Orb's custom view does not forward the Kit widget probe. The process CPU
+# clock can be unavailable, including on the first frame. This lab requires
+# vkInstanced, so both Vulkan timers are mandatory for the extended writer.
+OPTIONAL_FIELDS = {"shape_us", "layout_us", "scene_us", "cpu_pct"}
 
 
 def frames(path):
@@ -139,16 +143,26 @@ def frames(path):
     header, *rows = data.splitlines()
     fields = header.split()
     require(fields in (BASE_FIELDS, FRAME_FIELDS), "unknown LEANUI_STATS header")
+    require(rows, "empty LEANUI_STATS")
     previous = -1
     for line in rows:
         record = dict.fromkeys(FRAME_FIELDS)
         for field, value in zip(fields, line.split(), strict=True):
-            number = float(value) if field == "cpu_pct" else int(value)
-            require(isfinite(number) and number >= 0, f"invalid {field}")
-            record[field] = number
+            if value == "NA" and field in OPTIONAL_FIELDS:
+                continue
+            if field == "cpu_pct":
+                require(re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", value), "invalid cpu_pct")
+                record[field] = float(value)
+                require(isfinite(record[field]), "non-finite cpu_pct")
+            else:
+                require(value.isascii() and value.isdecimal(), f"invalid {field}")
+                record[field] = int(value)
         stamp = record["t_ns"]
-        if stamp is None:
+        if fields == BASE_FIELDS:
             stamp = record["t_ms"] * 1_000_000
+        else:
+            require(stamp > 0 and stamp // 1_000_000 == record["t_ms"],
+                    "invalid or inconsistent presentation timestamp")
         require(stamp >= previous, "out-of-order LEANUI_STATS")
         previous = stamp
         yield stamp, record
@@ -237,11 +251,13 @@ def driver_info(summary, device):
         props = dict(line.strip().split("=", 1) for line in block.splitlines() if "=" in line)
         props = {k.strip(): v.strip() for k, v in props.items()}
         if props.get("deviceName") == device:
-            matches.add((props.get("driverName"), props.get("driverVersion")))
+            matches.add((props.get("driverName"), props.get("driverVersion"),
+                         props.get("apiVersion"), props.get("driverInfo")))
     require(len(matches) == 1, "missing or ambiguous Vulkan driver")
-    name, version = matches.pop()
-    require(name and version, "incomplete Vulkan driver information")
-    return f"{name} {version}"
+    name, version, api, info = matches.pop()
+    require(name and version and api, "incomplete Vulkan driver information")
+    return dict(driver=f"{name} {version}", driver_version=version, driver_info=info,
+                vulkan_api_version=api)
 
 
 def memory(pid):
@@ -252,6 +268,13 @@ def memory(pid):
             require(unit == "kB" and int(value) > 0, "invalid memory counter")
             fields[key] = int(value)
     return dict(rss_kib=fields["VmRSS:"], peak_rss_kib=fields["VmHWM:"])
+
+
+def update_memory(result, usage):
+    # A later /proc reading can fall below an earlier sample. Include warmups.
+    result["rss_kib"] = usage["rss_kib"]
+    result["peak_rss_kib"] = max(result["peak_rss_kib"] or 0, usage["rss_kib"],
+                                 usage["peak_rss_kib"])
 
 
 def view(out, result):
@@ -271,10 +294,13 @@ def measure(out, binary, scale, gpu, warmup, result):
                       if r.startswith("device "))
         require(bool(device) and ("llvmpipe" in device.lower()) == (gpu == "lavapipe"),
                 "unexpected Vulkan device")
-        result.update(device=device, **memory(app.pid))
+        result["device"] = device
+        update_memory(result, memory(app.pid))
         summary = run("vulkaninfo", "--summary").decode()
         (out / "vulkaninfo.txt").write_text(summary)
-        result["driver"] = driver_info(summary, device)
+        # Typing.lean emits the device only after verifying the active backend.
+        result.update(renderer="vkInstanced", compositor=run("sway", "--version").decode().strip(),
+                      **driver_info(summary, device))
         box, draft = view(out, result)
         require(draft == "o" and box[1] > MODES[scale][1]*120/scale*.8, "wrong initial draft")
         wait(lambda: len(rings(capture(run, scale, box)[1], scale)) == 1, app)
@@ -302,18 +328,21 @@ def measure(out, binary, scale, gpu, warmup, result):
                         break
                 after = cpu_ticks(app.pid)
                 require(end > start and view(out, result) == (box, draft) and focus(), "draft/focus mismatch")
+                usage = memory(app.pid)
+                update_memory(result, usage)
                 image.save(out / f"key-{index}.png")
                 sample = dict(index=index, warmup=index <= warmup, key="o", attempts=attempts,
                               injected_ns=start, observed_ns=end, latency_ms=(end-start)/1e6,
                               cpu_ticks=after-before, cpu_ms=(after-before)*1000/hz,
-                              telemetry=associate(out / "stats", start, end))
+                              telemetry=associate(out / "stats", start, end), **usage)
                 print(json.dumps(sample), file=raw, flush=True)
                 if index > warmup:
                     samples.append(sample)
                     result["work_units"] = len(samples)
         run("grim", "-s", str(scale/120), out / "final.png")
         require(focus() and view(out, result) == (box, draft), "final draft mismatch")
-        result.update(summarize(samples), clock_ticks=hz, **memory(app.pid))
+        update_memory(result, memory(app.pid))
+        result.update(summarize(samples), clock_ticks=hz)
 
 
 def main():
@@ -339,7 +368,9 @@ def main():
                 result = dict(repetition=rep, workload="orb-native", warmup=args.warmup,
                               scale120=scale, mode=MODES[scale], gpu=args.gpu, work_units=0,
                               error_count=0, device=None, driver=None, effective_scale=None,
-                              app_scale120=None, turns=None, rss_kib=None, peak_rss_kib=None)
+                              renderer=None, compositor=None, driver_version=None, driver_info=None,
+                              vulkan_api_version=None, app_scale120=None, turns=None,
+                              rss_kib=None, peak_rss_kib=None)
                 try:
                     measure(folder, args.window.resolve(), scale, args.gpu, args.warmup, result)
                 except Exception as exc:
