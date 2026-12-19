@@ -37,6 +37,12 @@ mode pins Mesa's lvp ICD. Hardware mode rejects CPU Vulkan devices. A missing
 device, failed key or missing telemetry invalidates the run and exits nonzero.
 Check the exit status and expected number of rows before using a batch.
 
+For a persistent Wayland connection, build the [screencopy helper](../../vm-lab/typing_capture.md)
+and select `--observer screencopy`. This records the ready callback time before
+conversion. The default `--observer grim` records receipt of the crop. Keep
+the observer fixed within each comparison. Both methods include compositor
+cadence and neither measures physical display latency.
+
 ## Measurement
 
 A persistent virtual keyboard timestamps each US O press immediately before
@@ -56,9 +62,9 @@ can reject a run. Keep the 1–10 warmup keys and 50 measured keys on one line.
 - `runs.jsonl` contains nearest-rank p50 and p95 in ms per repetition.
   CPU sums Linux process user and system ticks around each measured key,
   including lavapipe worker threads and excluding Sway and the observer.
-  Percent is relative to one core, divided by summed observation intervals.
-  Tick resolution on this host was 10 ms. CPU sampling brackets the visual
-  check, so the intervals are slightly longer than the latency intervals.
+  Percent is relative to one core, divided by the summed wall intervals
+  bracketing the tick reads (`cpu_wall_ms`). Tick resolution here was 10 ms.
+  The earlier archives used summed visual latency as an approximate denominator.
 - Each subdirectory contains `keys.jsonl`, screenshots, per-key crops,
   output metadata, logs, config and the original `stats` file.
 
@@ -102,13 +108,22 @@ because it does not forward the Kit probe. The first frame and intervals
 without CPU samples also have `cpu_pct=NA`. The reader preserves these as
 JSON `null` and keeps measured zeros. CPU may be a nonnegative integer or
 decimal percentage, including values above 100. All other fields require
-nonnegative integers. The lab requires both Vulkan timings because the
-window must use Vulkan instancing.
+nonnegative integers when present. The reader accepts `NA` for both Vulkan
+timings in CPU logs. The live lab requires both timings on every matched
+extended row because the window must use Vulkan instancing.
 
 The reader checks that `t_ms` equals `t_ns` truncated to milliseconds. Only
-`t_ns` (CLOCK_MONOTONIC at the end of present) is used for matching extended
-rows. Each key requires a frame in the inclusive injection-to-observation
-interval. Multiple frames may match. Visible ink remains mandatory.
+`t_ns` (CLOCK_MONOTONIC at the end of present) is used to check extended
+row times. Before warmup the observer waits for one second without presents.
+Each view attempt records the number of successful frames plus one.
+Swapchain retries replace the previous attempt at the same ordinal. Only
+the final attempt pairs with the flushed presentation. The observer selects
+the first new frame with the expected draft. A missing presentation times
+out. The cursor advances after each key. Archived logs without ordinals
+require exactly one view per presentation.
+The writer can finish after the screenshot. Waiting for its row does not
+change the visual timestamp. Earlier archives used interval matching, so
+their first warmup can include an in-flight startup frame.
 
 The baseline writer emits only the first five columns. For these rows the
 observer accounts for millisecond truncation in `t_ms` and emits JSON `null`

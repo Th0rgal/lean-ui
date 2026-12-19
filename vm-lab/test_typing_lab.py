@@ -1,3 +1,4 @@
+import io
 import os
 import tempfile
 import unittest
@@ -6,6 +7,8 @@ from pathlib import Path
 from PIL import Image, ImageDraw
 
 from typing_lab import associate, driver_info, focused, matches, memory, rings, summarize, update_memory, view
+from typing_lab import capture, key_frame, startup_ready, view_attempts
+from unittest.mock import patch
 
 
 class TypingLab(unittest.TestCase):
@@ -27,6 +30,20 @@ class TypingLab(unittest.TestCase):
 
     base = "t_ms poll_us render_us since_prev_us damage_px"
     stages = "pump_us view_us shape_us layout_us scene_us vk_record_us vk_present_us cpu_pct t_ns"
+
+    def test_adjacent_caret(self):
+        for scale, height, width in [(120, 18, 2), (192, 29, 3)]:
+            image = Image.new("L", (48, height), 30)
+            draw = ImageDraw.Draw(image)
+            draw.ellipse((2, 6, 9, 13), outline=215, width=2)
+            seed, = rings(image, scale)
+            draw.rectangle((10, 0, 9+width, height-1), fill=215)
+            self.assertTrue(matches(image, scale, seed, 1))
+            self.assertFalse(matches(image, scale, seed, 2))
+            draw.rectangle((10, 0, 9+width, height-1), fill=30)
+            draw.ellipse((12, 6, 19, 13), outline=215, width=2)
+            draw.rectangle((20, 0, 19+width, height-1), fill=215)
+            self.assertTrue(matches(image, scale, seed, 2))
 
     def read_stats(self, data):
         with tempfile.TemporaryDirectory() as tmp:
@@ -54,11 +71,48 @@ class TypingLab(unittest.TestCase):
         self.assertEqual(second["cpu_pct"], 183.75)
         self.assertEqual(second["vk_record_us"], 0)
 
+    def test_cpu_and_vulkan_writer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stats = Path(tmp) / "stats"
+            stats.write_text(self.base + " " + self.stages + "\n"
+                             "12 3 13 0 0 0 5 NA NA NA 2 5 NA 12345678\n"
+                             "13 1 24 1000 0 0 8 3 0 2 NA NA 0 13345678\n")
+            gpu, = associate(stats, 12345678, 12345678, require_vulkan=True)
+            self.assertIsNone(gpu["cpu_pct"])
+            cpu, = associate(stats, 13345678, 13345678)
+            self.assertIsNone(cpu["vk_record_us"])
+            self.assertIsNone(cpu["vk_present_us"])
+            self.assertEqual(cpu["layout_us"], 0)
+            self.assertEqual(cpu["cpu_pct"], 0)
+            with self.assertRaises(RuntimeError):
+                associate(stats, 13345678, 13345678, require_vulkan=True)
+
+    def test_live_requires_each_vulkan_timer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            (out / "app.log").write_text("view 0 0 1 1 1000 120 oo\n")
+            for timers in ("NA 2", "1 NA", "NA NA", "0 0"):
+                with self.subTest(timers=timers):
+                    stats = out / "stats"
+                    stats.write_text(self.base + " " + self.stages + "\n"
+                                     f"15 1 4 200 3 6 7 NA NA NA {timers} NA 15500000\n")
+                    if timers == "0 0":
+                        cursor, row = key_frame(out, 0, "oo", 15_500_000)
+                        self.assertEqual((cursor, row["vk_present_us"]), (1, 0))
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "missing Vulkan timings"):
+                            key_frame(out, 0, "oo", 15_500_000)
+                        with self.assertRaisesRegex(RuntimeError, "missing Vulkan timings"):
+                            associate(stats, 15_500_000, 15_500_000, require_vulkan=True)
+
     def test_required_stats(self):
         header = self.base + " " + self.stages + "\n"
         values = "15 1 4 200 3 6 7 NA NA NA 11 12 NA 15500000".split()
-        for index in (0, 1, 2, 3, 4, 5, 6, 10, 11, 13):
-            for bad in ("NA", "-1", "1.5", "1_0"):
+        for index in (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13):
+            invalid = ["-1", "1.5", "1_0"]
+            if index not in (7, 8, 9, 10, 11):
+                invalid.append("NA")
+            for bad in invalid:
                 row = values.copy()
                 row[index] = bad
                 with self.subTest(index=index, bad=bad), self.assertRaises(RuntimeError):
@@ -101,6 +155,10 @@ class TypingLab(unittest.TestCase):
         self.assertEqual(info["driver"], "llvmpipe 25.2.8")
         self.assertEqual(info["driver_version"], "25.2.8")
         self.assertEqual(info["vulkan_api_version"], "1.4.318")
+        for kind in ("", "PHYSICAL_DEVICE_TYPE_CPU", "PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU"):
+            with self.assertRaises(RuntimeError):
+                driver_info(first + f" deviceType = {kind}\n", "A", hardware=True)
+        driver_info(first + " deviceType = PHYSICAL_DEVICE_TYPE_DISCRETE_GPU\n", "A", hardware=True)
         with self.assertRaises(RuntimeError):
             driver_info(first, "B")
         with self.assertRaises(RuntimeError):
@@ -136,6 +194,57 @@ class TypingLab(unittest.TestCase):
             summarize(rows[1:])
         result = summarize(rows)
         self.assertEqual((result["p50_ms"], result["p95_ms"], result["cpu_ms"]), (25, 48, 50))
+        self.assertEqual(summarize([dict(row, cpu_wall_ms=10) for row in rows])["cpu_pct"], 10)
+
+    def test_present_after_capture_and_old_draft(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            log, stats = out / "app.log", out / "stats"
+            log.write_text("view 0 0 1 1 1000 120 o\n")
+            data = self.base + "\n10 1 4 200 3\n"
+            stats.write_text(data)
+            self.assertTrue(startup_ready(out))
+            log.write_text(log.read_text() + "view 0 0 1 1 1000 120 oo\n")
+            self.assertIsNone(key_frame(out, 0, "oo", 10_500_000))
+            stats.write_text(data + "11 1 4 200 3")
+            self.assertIsNone(key_frame(out, 0, "oo", 10_500_000))
+            stats.write_text(stats.read_text() + "\n")
+            cursor, row = key_frame(out, 0, "oo", 10_500_000)
+            self.assertEqual((cursor, row["t_ms"]), (2, 11))
+            self.assertIsNone(key_frame(out, cursor, "oo", 11_100_000))
+            with self.assertRaises(RuntimeError):
+                key_frame(out, 0, "oo", 12_000_000)
+
+    def test_recreated_swapchain_retries_same_slot(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("typing_lab.now", return_value=2_000_000_000):
+            out = Path(tmp)
+            log, stats = out / "app.log", out / "stats"
+            prefix = "view 0 0 1 1 1000 120 "
+            log.write_text(prefix + "1 o\n" + prefix + "1 o\n")
+            data = self.base + " " + self.stages + "\n10 1 2 0 1 1 1 NA NA NA 0 0 NA 10000000\n"
+            stats.write_text(data)
+            self.assertTrue(startup_ready(out))
+            log.write_text(log.read_text() + prefix + "2 o\n" + prefix + "2 oo\n")
+            self.assertIsNone(key_frame(out, 1, "oo", 15_000_000))
+            stats.write_text(data + "15 1 2 5000 1 1 1 NA NA NA 0 0 0 15000000\n")
+            self.assertEqual(key_frame(out, 1, "oo", 15_000_000)[0], 2)
+            self.assertIsNone(key_frame(out, 1, "o", 15_000_000))
+            with self.assertRaises(RuntimeError):
+                key_frame(out, 1, "oo", 15_000_001)
+            with patch("typing_lab.now", return_value=14_999_999), self.assertRaises(RuntimeError):
+                key_frame(out, 1, "oo", 15_000_000)
+            for suffix in ("0 o", "1 o", "4 o", "o"):
+                with self.subTest(suffix=suffix), self.assertRaises(RuntimeError):
+                    view_attempts(log.read_text() + prefix + suffix)
+
+    def test_fractional_capture(self):
+        def fake(*args):
+            self.assertEqual(args[args.index("-g")+1], "230,915 425x25")
+            buf = io.BytesIO()
+            Image.new("RGB", (680, 40)).save(buf, "PPM")
+            return buf.getvalue()
+        _, crop = capture(fake, 192, (232, 918, 420, 18))
+        self.assertEqual(crop.size, (672, 29))
 
     def test_focus(self):
         node = dict(pid=3, focused=True, visible=True)

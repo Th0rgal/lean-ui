@@ -66,7 +66,8 @@ def session(out, binary, scale, gpu, result):
                    WLR_HEADLESS_OUTPUTS="1", WLR_LIBINPUT_NO_DEVICES="1",
                    WLR_RENDERER="pixman" if gpu == "lavapipe" else "gles2")
         for key in ("SWAYSOCK", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "DISPLAY",
-                    "I3SOCK", "LEANUI_STATS", "WAYLAND_DEBUG"):
+                    "I3SOCK", "LEANUI_STATS", "WAYLAND_DEBUG", "VK_DRIVER_FILES",
+                    "VK_ICD_FILENAMES", "VK_ADD_DRIVER_FILES"):
             env.pop(key, None)
         if gpu == "lavapipe":
             icd = next(Path("/usr/share/vulkan/icd.d").glob("lvp_icd*.json"), None)
@@ -124,7 +125,13 @@ def session(out, binary, scale, gpu, result):
 
         window = wait(focus, sway, app, keyboard)
         require(window["rect"] == mode["rect"], "wrong window size")
-        yield run, app, focus, inject
+        def observer(box):
+            if result.get("observer") == "screencopy":
+                from typing_capture import capture_client
+                return stack.enter_context(capture_client(env, binary, scale, box))
+            return lambda: capture(run, scale, box)
+
+        yield run, app, focus, inject, (sway, app, keyboard), observer
 
 
 BASE_FIELDS = "t_ms poll_us render_us since_prev_us damage_px".split()
@@ -132,13 +139,16 @@ FRAME_FIELDS = BASE_FIELDS + (
     "pump_us view_us shape_us layout_us scene_us vk_record_us vk_present_us cpu_pct t_ns"
 ).split()
 # Orb's custom view does not forward the Kit widget probe. The process CPU
-# clock can be unavailable, including on the first frame. This lab requires
-# vkInstanced, so both Vulkan timers are mandatory for the extended writer.
-OPTIONAL_FIELDS = {"shape_us", "layout_us", "scene_us", "cpu_pct"}
+# clock can be unavailable, including on the first frame. CPU frames have no
+# Vulkan timings. Enforce the lab's backend separately from decoding the log.
+OPTIONAL_FIELDS = {"shape_us", "layout_us", "scene_us", "cpu_pct", "vk_record_us", "vk_present_us"}
 
 
 def frames(path):
-    data = path.read_text()
+    yield from parse_frames(path.read_text())
+
+
+def parse_frames(data):
     require(data.endswith("\n"), "incomplete LEANUI_STATS")
     header, *rows = data.splitlines()
     fields = header.split()
@@ -168,12 +178,77 @@ def frames(path):
         yield stamp, record
 
 
-def associate(path, start, end):
+def associate(path, start, end, *, require_vulkan=False):
     # Only the legacy timestamp represents a truncated millisecond interval.
     matched = [r for t, r in frames(path)
                if start - (999_999 if r["t_ns"] is None else 0) <= t <= end]
     require(matched, "no LEANUI_STATS in key interval")
+    if require_vulkan:
+        for row in matched:
+            if row["t_ns"] is not None:
+                require(row["vk_record_us"] is not None and row["vk_present_us"] is not None,
+                        "missing Vulkan timings in vkInstanced run")
     return matched
+
+
+def view_attempts(data):
+    """Keep the last attempt per presentation. Old logs have no retry metadata."""
+    attempts = []
+    numbered = None
+    for line in data.splitlines():
+        if not line.startswith("view "):
+            continue
+        fields = line.split()
+        require(len(fields) in (8, 9), "invalid view log")
+        current = len(fields) == 9
+        require(numbered is None or numbered == current, "mixed view formats")
+        numbered = current
+        slot = int(fields[-2]) if numbered else len(attempts) + 1
+        require(slot > 0 and slot in (len(attempts), len(attempts)+1), "invalid presentation slot")
+        if slot == len(attempts):
+            attempts[-1] = fields
+        else:
+            attempts.append(fields)
+    return attempts
+
+
+def synced_frames(out):
+    """A slot becomes visible to the observer only after its stats row is flushed."""
+    data = (out / "app.log").read_text()
+    path = out / "stats"
+    if not data.endswith("\n") or not path.exists():
+        return []
+    drafts = [fields[-1] for fields in view_attempts(data)]
+    stats = path.read_text()
+    if not drafts or not stats.endswith("\n") or stats.count("\n") < 2:
+        return []
+    rows = list(parse_frames(stats))
+    if len(rows) != len(drafts):
+        return []
+    return list(zip(drafts, rows))
+
+
+def startup_ready(out):
+    pairs = synced_frames(out)
+    if not pairs or any(draft != "o" for draft, _ in pairs):
+        return False
+    return now() - pairs[-1][1][0] >= 1_000_000_000
+
+
+def key_frame(out, cursor, draft, start):
+    pairs = synced_frames(out)
+    if len(pairs) <= cursor:
+        return None
+    for index, (text, (stamp, row)) in enumerate(pairs[cursor:], cursor):
+        if text != draft:
+            continue
+        slack = 999_999 if row["t_ns"] is None else 0
+        require(stamp + slack >= start and stamp <= now(), "invalid key frame time")
+        if row["t_ns"] is not None:
+            require(row["vk_record_us"] is not None and row["vk_present_us"] is not None,
+                    "missing Vulkan timings in vkInstanced run")
+        return index + 1, row
+    return None
 
 
 def cpu_ticks(pid):
@@ -185,29 +260,48 @@ def summarize(samples):
     latencies = sorted(s["latency_ms"] for s in samples)
     require(len(samples) == KEYS, "incomplete run")
     cpu_ms = sum(s["cpu_ms"] for s in samples)
+    # Older archived runs used the visual interval as an approximation.
+    elapsed = sum(s.get("cpu_wall_ms", s["latency_ms"]) for s in samples)
+    require(elapsed > 0, "empty CPU interval")
     return dict(work_units=len(samples), error_count=0, p50_ms=latencies[ceil(.50*KEYS)-1],
                 p95_ms=latencies[ceil(.95*KEYS)-1], cpu_ms=cpu_ms,
-                cpu_pct=100 * cpu_ms / sum(latencies))
+                cpu_pct=100 * cpu_ms / elapsed)
 
 
 def capture(run, scale, box):
     x, y, w, h = box
     # Align to five logical pixels so fractional crops have integral device edges.
-    top = y - y % 5
-    width = w - w % 5
+    left, top = x - x % 5, y - y % 5
+    width = ((x + w - left + 4)//5)*5
     height = ((y + h - top + 4)//5)*5
-    raw = run("grim", "-s", str(scale/120), "-g", f"{x},{top} {width}x{height}", "-t", "ppm", "-")
+    raw = run("grim", "-s", str(scale/120), "-g", f"{left},{top} {width}x{height}", "-t", "ppm", "-")
     stamp = now()
     image = Image.open(io.BytesIO(raw)).convert("L")
     require(image.size == (round(width*scale/120), round(height*scale/120)), "wrong capture size")
-    start = round((y-top)*scale/120)
-    return stamp, image.crop((0, start, image.width, round((y+h-top)*scale/120)))
+    return stamp, image.crop(tuple(round(v*scale/120) for v in
+                                   (x-left, y-top, x+w-left, y+h-top)))
 
 
 def rings(image, scale):
     """Segment bright ink in the single-line draft. Omit a narrow trailing caret."""
     mask = image.point(lambda v: 255 if v >= 145 else 0)
     columns = mask.getprojection()[0]
+    # A full-height caret can touch the final ring. Remove only a solid,
+    # narrow terminal bar taller than the largest accepted glyph.
+    bounds = mask.getbbox()
+    if bounds:
+        right = bounds[2]
+        start = right
+        while start > 0:
+            stripe = mask.crop((start-1, 0, start, mask.height))
+            extent = stripe.getbbox()
+            if not extent or extent[3]-extent[1] <= 14*scale/120:
+                break
+            if stripe.crop(extent).getextrema()[0] != 255:
+                break
+            start -= 1
+        if 0 < right-start <= ceil(1.5*scale/120):
+            columns[start:right] = [0] * (right-start)
     boxes = []
     left = None
     for x, ink in enumerate(columns + [0]):
@@ -216,7 +310,7 @@ def rings(image, scale):
         if not ink and left is not None:
             part = mask.crop((left, 0, x, mask.height))
             _, top, width, bottom = part.getbbox()
-            if width <= 3 and not any(columns[x:]):
+            if width <= ceil(1.5*scale/120) and not any(columns[x:]):
                 break
             if not (4 <= width <= 16*scale/120 and 5 <= bottom-top <= 14*scale/120):
                 return []
@@ -244,7 +338,7 @@ def matches(image, scale, seed, count):
     return True
 
 
-def driver_info(summary, device):
+def driver_info(summary, device, *, hardware=False):
     # Use the device selected by LeanUI, even if it is not the first ICD.
     matches = set()
     for block in re.split(r"^GPU[0-9]+:", summary, flags=re.MULTILINE)[1:]:
@@ -252,12 +346,16 @@ def driver_info(summary, device):
         props = {k.strip(): v.strip() for k, v in props.items()}
         if props.get("deviceName") == device:
             matches.add((props.get("driverName"), props.get("driverVersion"),
-                         props.get("apiVersion"), props.get("driverInfo")))
+                         props.get("apiVersion"), props.get("driverInfo"), props.get("deviceType")))
     require(len(matches) == 1, "missing or ambiguous Vulkan driver")
-    name, version, api, info = matches.pop()
+    name, version, api, info, kind = matches.pop()
     require(name and version and api, "incomplete Vulkan driver information")
+    if hardware:
+        require(kind in ("PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU", "PHYSICAL_DEVICE_TYPE_DISCRETE_GPU",
+                         "VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU", "VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU"),
+                "hardware run requires an identified physical GPU")
     return dict(driver=f"{name} {version}", driver_version=version, driver_info=info,
-                vulkan_api_version=api)
+                vulkan_api_version=api, device_type=kind)
 
 
 def memory(pid):
@@ -278,9 +376,8 @@ def update_memory(result, usage):
 
 
 def view(out, result):
-    rows = (out / "app.log").read_text().splitlines()
-    line = next(r for r in reversed(rows) if r.startswith("view "))
-    _, x, y, w, h, turns, scale, text = line.split()
+    fields = view_attempts((out / "app.log").read_text())[-1]
+    _, x, y, w, h, turns, scale, *_, text = fields
     result.update(turns=int(turns), app_scale120=int(scale))
     require(result["turns"] == 1000 and result["app_scale120"] == result["scale120"],
             "incomplete history or wrong app scale")
@@ -289,7 +386,7 @@ def view(out, result):
 
 def measure(out, binary, scale, gpu, warmup, result):
     samples = []
-    with session(out, binary, scale, gpu, result) as (run, app, focus, inject):
+    with session(out, binary, scale, gpu, result) as (run, app, focus, inject, processes, observer):
         device = next(r[7:] for r in (out / "app.log").read_text().splitlines()
                       if r.startswith("device "))
         require(bool(device) and ("llvmpipe" in device.lower()) == (gpu == "lavapipe"),
@@ -300,26 +397,30 @@ def measure(out, binary, scale, gpu, warmup, result):
         (out / "vulkaninfo.txt").write_text(summary)
         # Typing.lean emits the device only after verifying the active backend.
         result.update(renderer="vkInstanced", compositor=run("sway", "--version").decode().strip(),
-                      **driver_info(summary, device))
+                      **driver_info(summary, device, hardware=gpu == "hardware"))
         box, draft = view(out, result)
         require(draft == "o" and box[1] > MODES[scale][1]*120/scale*.8, "wrong initial draft")
-        wait(lambda: len(rings(capture(run, scale, box)[1], scale)) == 1, app)
+        observe = observer(box)
+        wait(lambda: len(rings(observe()[1], scale)) == 1, *processes)
         run("grim", "-s", str(scale/120), out / "initial.png")
-        _, initial = capture(run, scale, box)
+        _, initial = observe()
         initial.save(out / "seed.png")
         seed, = rings(initial, scale)
         require(seed[0] < 8*scale/120, "unexpected seed position")
+        wait(lambda: startup_ready(out), *processes)
+        cursor = len(synced_frames(out))
         hz = os.sysconf("SC_CLK_TCK")
         with (out / "keys.jsonl").open("x") as raw:
             for index in range(1, warmup + KEYS + 1):
                 require(focus(), "lost focus")
+                cpu_start = now()
                 before = cpu_ticks(app.pid)
                 start = inject()
                 draft += "o"
                 attempts = 0
                 while True:
-                    live(app)
-                    end, image = capture(run, scale, box)
+                    live(*processes)
+                    end, image = observe()
                     attempts += 1
                     if end-start > 5_000_000_000:
                         image.save(out / "timeout.png")
@@ -327,6 +428,8 @@ def measure(out, binary, scale, gpu, warmup, result):
                     if matches(image, scale, seed, len(draft)):
                         break
                 after = cpu_ticks(app.pid)
+                cpu_end = now()
+                cursor, row = wait(lambda: key_frame(out, cursor, draft, start), *processes)
                 require(end > start and view(out, result) == (box, draft) and focus(), "draft/focus mismatch")
                 usage = memory(app.pid)
                 update_memory(result, usage)
@@ -334,7 +437,8 @@ def measure(out, binary, scale, gpu, warmup, result):
                 sample = dict(index=index, warmup=index <= warmup, key="o", attempts=attempts,
                               injected_ns=start, observed_ns=end, latency_ms=(end-start)/1e6,
                               cpu_ticks=after-before, cpu_ms=(after-before)*1000/hz,
-                              telemetry=associate(out / "stats", start, end), **usage)
+                              cpu_wall_ms=(cpu_end-cpu_start)/1e6, frame_number=cursor,
+                              telemetry=[row], **usage)
                 print(json.dumps(sample), file=raw, flush=True)
                 if index > warmup:
                     samples.append(sample)
@@ -351,6 +455,7 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--scale120", type=int, choices=MODES)
     parser.add_argument("--gpu", choices=["lavapipe", "hardware"], default="lavapipe")
+    parser.add_argument("--observer", choices=["grim", "screencopy"], default="grim")
     parser.add_argument("--warmup", type=int, default=3)
     parser.add_argument("--repetitions", type=int, default=2)
     args = parser.parse_args()
@@ -365,7 +470,7 @@ def main():
             for scale in ([args.scale120] if args.scale120 else MODES):
                 folder = out / f"{scale}-{rep}"
                 folder.mkdir()
-                result = dict(repetition=rep, workload="orb-native", warmup=args.warmup,
+                result = dict(repetition=rep, workload="orb-native", warmup=args.warmup, observer=args.observer,
                               scale120=scale, mode=MODES[scale], gpu=args.gpu, work_units=0,
                               error_count=0, device=None, driver=None, effective_scale=None,
                               renderer=None, compositor=None, driver_version=None, driver_info=None,

@@ -31,7 +31,8 @@ def main (args : List String) : IO Unit := do
         r.app.liveTurns.length == 1000 && r.wayland.scale120 == cfg.scale120 do
       throw (IO.userError "wrong transcript or scale")
     let b := region.bounds
-    IO.eprintln s!"view {b.x} {b.y} {b.w} {b.h} {r.app.liveTurns.length} {r.wayland.scale120} {r.app.composer.text}"
+    -- An aborted swapchain presentation retries the same one-based slot.
+    IO.eprintln s!"view {b.x} {b.y} {b.w} {b.h} {r.app.liveTurns.length} {r.wayland.scale120} {r.framesRendered + 1} {r.app.composer.text}"
     return frame)
     (fun r => do check r; return (r.app, none))
   Runtime.shutdownRuntime finished
