@@ -1,0 +1,97 @@
+# Typing in a 1,000-turn Orb conversation
+
+The lab opens the native Orb desktop on a private headless Sway output. It uses
+Orb's own long-transcript generator, `DesktopState.liveTurns`, `desktopReducer`
+and `renderDesktopView`, with turn 1,000 visible. A benchmark entry point
+replaces the production launcher. There is no Core service, network traffic
+from live producers, streaming, or WPE transcript. This measures the native
+desktop with a synthetic conversation. It does not reproduce the backend or
+workload of the December 17 comparison.
+
+## Reproduce
+
+Use the repository's [Ubuntu setup](../../AGENTS.md), Sway, grim, Pillow,
+wayland-scanner, Mesa Vulkan drivers and DejaVu Sans. Use an unprivileged user.
+The external build directory keeps Orb's pinned LeanUI dependency out of the
+build. The generated Lake package links this checkout and compiles the new
+entry point in the same module as Orb's private transcript generator.
+
+```bash
+lab=$(mktemp -d)
+git clone https://github.com/Th0rgal/orb.git "$lab/orb"
+git -C "$lab/orb" checkout 01e425e9893fdd230d2bc83d6b951950d0e5ef72
+curl -fsSL https://raw.githubusercontent.com/swaywm/wlroots/0855cdacb2eeeff35849e2e9c4db0aa996d78d10/protocol/virtual-keyboard-unstable-v1.xml -o "$lab/k.xml"
+echo "7ad7870003ecd592cae47dc19d277a609b7f18fd7b7be012623cf3225a7294f5  $lab/k.xml" | sha256sum -c
+vm-lab/build-typing "$lab/orb" "$lab/build" "$lab/k.xml"
+python3 -B vm-lab/test_typing_lab.py
+vm-lab/lean-ui-typing-bench --window "$lab/build/.lake/build/bin/lean-ui-typing-window" \
+  --out "$lab/data" --warmup 3 --repetitions 2 --gpu lavapipe
+```
+
+Each repetition starts a fresh Sway, keyboard and window per scale. Select
+one with `--scale120 120` or `--scale120 192`. Use a new output directory
+outside the checkout. For hardware use `--gpu hardware` with a DRM render
+node accessible to wlroots GLES2 and a hardware Vulkan ICD. The lab checks
+the actual output mode, scale, focused PID and Vulkan instancing. Software
+mode pins Mesa's lvp ICD. Hardware mode rejects CPU Vulkan devices. A missing
+device, failed key or missing telemetry invalidates the run and exits nonzero.
+Check the exit status and expected number of rows before using a batch.
+
+## Measurement
+
+A persistent virtual keyboard timestamps each US O press immediately before
+sending press and release via Wayland. The endpoint is receipt of the first
+grim PPM crop that contains the full expected draft. Both clocks are Linux
+CLOCK_MONOTONIC. This includes compositor sampling and readback overhead.
+It is an upper bound on the time until a compositor screenshot shows the glyph.
+It excludes physical keyboard and monitor latency.
+
+The initial draft has one calibration `o`. After each key the detector checks
+the exact count of separate rings in Orb's composer viewport, their dark
+centres, strokes, spacing, baseline and similarity to the calibration glyph.
+A narrow trailing caret is optional. The rendered draft must independently
+match the expected text. A different font, wrapped text or unexpected layout
+can reject a run. Keep the 1–10 warmup keys and 50 measured keys on one line.
+
+- `runs.jsonl` contains nearest-rank p50 and p95 in ms per repetition.
+  CPU sums Linux process user and system ticks around each measured key,
+  including lavapipe worker threads and excluding Sway and the observer.
+  Percent is relative to one core, divided by summed observation intervals.
+  Tick resolution on this host was 10 ms. CPU sampling brackets the visual
+  check, so the intervals are slightly longer than the latency intervals.
+- Each subdirectory contains `keys.jsonl`, screenshots, per-key crops,
+  output metadata, logs, config and the original `stats` file.
+  `LEANUI_STATS` is set to that absolute path. Main writes the whitespace
+  header `t_ms poll_us render_us since_prev_us damage_px` and integer rows.
+  Additional named integer columns are retained. The optional JSONL adapter
+  expects flushed objects with integer `monotonic_ns` and string `event`,
+  for example `{"monotonic_ns":3540723575000000,"event":"frame","render_us":324724}`.
+  Every key requires a record in its interval, accounting for millisecond
+  truncation. Association is temporal and can include multiple frames.
+  No telemetry event can substitute for visible ink.
+
+## Local software baseline, 2026-12-19
+
+LeanUI `41a11eb8546a02a1927a494a317f23b23d3c9e6a`, Orb as pinned above,
+Lean 4.36.0, Intel Core i7-7700, Ubuntu 24.04, Sway 1.9 with pixman,
+Mesa 25.2.8 lavapipe (llvmpipe LLVM 20.1.2, 256 bits). Shared host with
+no CPU pinning. Both batches used the command above. The second repeated
+the measurement after tightening harness validation. All eight runs returned
+50 work units and zero errors. Hardware was unavailable.
+
+| Batch | Output | Rep | p50 ms | p95 ms | App CPU % |
+|---|---|---:|---:|---:|---:|
+| baseline | 1920×1200 @1 | 1 | 331.9 | 410.8 | 187 |
+| baseline | 2560×1600 @1.6 | 1 | 450.9 | 682.8 | 264 |
+| baseline | 1920×1200 @1 | 2 | 444.8 | 638.7 | 153 |
+| baseline | 2560×1600 @1.6 | 2 | 538.0 | 780.1 | 234 |
+| baseline-final | 1920×1200 @1 | 1 | 332.4 | 390.4 | 189 |
+| baseline-final | 2560×1600 @1.6 | 1 | 474.2 | 625.0 | 261 |
+| baseline-final | 1920×1200 @1 | 2 | 351.3 | 403.1 | 186 |
+| baseline-final | 2560×1600 @1.6 | 2 | 532.3 | 735.3 | 242 |
+
+[Raw JSONL](typing-orb.jsonl.gz) contains one object per run with the
+summary, all 53 key records, original stats text and Sway output metadata.
+In the final batch the median last-frame `render_us` per measured key was
+316–334 ms at 1× and 450–506 ms at 1.6×. Rendering accounts for much of the
+observed interval. The telemetry does not isolate a particular rendering stage.

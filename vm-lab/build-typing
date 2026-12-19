@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Build the real Orb desktop against this checkout without changing either package.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+orb=$(realpath "${1:?expected Orb checkout and external build directory}")
+out=$(realpath -m "${2:?expected external build directory}")
+case "$out/" in "$(dirname "$here")/"*|"$orb/"*) echo "build outside both checkouts" >&2; exit 2;; esac
+mkdir -p "$out/.lake/build/bin"
+xml=$(realpath "${3:?expected virtual-keyboard-unstable-v1.xml}")
+wayland-scanner client-header "$xml" "$out/keyboard.h"
+wayland-scanner private-code "$xml" "$out/keyboard.c"
+cc -std=gnu11 -O2 -Wall -Wextra -Werror -I"$out" "$here/typing_keyboard.c" "$out/keyboard.c" \
+    $(pkg-config --cflags --libs wayland-client xkbcommon) -o "$out/.lake/build/bin/typing-keyboard"
+cd "$out"
+ln -sfn "$orb/lean/Orb" Orb
+ln -sfn "$orb/lean/OrbDesktop/OrbDesktop" OrbDesktop
+ln -sfn "$here/../lean" ui
+ln -sfn ui/lean-toolchain lean-toolchain
+cat >lakefile.lean <<'LAKE'
+import Lake
+open Lake DSL
+package typing where
+  moreLinkArgs := #["-Wl,-L/usr/lib/x86_64-linux-gnu", "-Wl,-L/usr/lib/aarch64-linux-gnu",
+    "-Wl,--allow-shlib-undefined", "-lwayland-client", "-lxkbcommon", "-lfreetype",
+    "-lharfbuzz", "-lfontconfig", "-ldl"]
+require «lean-ui» from "ui"
+lean_lib Orb
+lean_lib OrbDesktop
+lean_exe «lean-ui-typing-window» where
+  root := `Typing
+  leanOptions := #[⟨`warningAsError, true⟩]
+LAKE
+# Keep Orb's private transcript generator in the same module. Replace only the C entry point.
+grep -q '^/-- Top-level C `main`' OrbDesktop/Main.lean
+sed '/^\/-- Top-level C `main`/,$d' OrbDesktop/Main.lean >Typing.lean
+cat "$here/Typing.lean" >>Typing.lean
+LEAN_NUM_THREADS=${LEAN_NUM_THREADS:-1} lake build lean-ui-typing-window
