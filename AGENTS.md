@@ -1,6 +1,6 @@
 # lean-ui: instructions for coding agents and contributors
 
-`lean-ui` is a GPU-accelerated desktop UI framework written in Lean 4 (`v4.36.0`): Wayland, Vulkan 1.3,
+`lean-ui` is a GPU-accelerated desktop UI framework written in Lean 4 (`v4.37.1`): Wayland, Vulkan 1.3,
 HarfBuzz/FreeType, small C11 shims for the system libraries. A screen is a pure function from state to
 a `WidgetNode` tree; layout, scene lowering, hit-testing, focus, scrolling and damage are pure Lean
 code over exact integers. `CLAUDE.md` is a symlink to this file.
@@ -80,7 +80,7 @@ Sizes are `SubPx` (1/64 px): write `pxToSub 12`. See [docs/API.md](docs/API.md).
 
 ```text
 lean/lakefile.lean        Lake targets: LeanUI (default), LeanUISpec, LeanUIRuntime, LeanUIDemo, LeanUIExamples
-lean/lean-toolchain       leanprover/lean4:v4.36.0
+lean/lean-toolchain       leanprover/lean4:v4.37.1
 lean/turbo-lean.toml      [ffi] allow-list, [project] excludes, copy of the root [verify] (generated; see CONTRIBUTING.md)
 lean/LeanUI/Defs.lean     frozen core geometry, style, event and entity types
 lean/LeanUI/Kernel.lean   proven kernels: flex, rounding, damage, hit-test, focus, atlas, scroll

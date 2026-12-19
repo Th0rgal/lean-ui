@@ -23,7 +23,7 @@ No Lean source in `lean/` uses `sorry`, `admit`, `axiom`, `unsafe`, `implemented
 
 ## Trusted by every Lean program
 
-The Lean 4 (`v4.36.0`) kernel, elaborator, compiler and runtime (`lean.h`, `libleanshared`), the
+The Lean 4 (`v4.37.1`) kernel, elaborator, compiler and runtime (`lean.h`, `libleanshared`), the
 `clang`/`lld` that Lean bundles, the C compiler that builds the shims, the operating system and the
 CPU.
 
