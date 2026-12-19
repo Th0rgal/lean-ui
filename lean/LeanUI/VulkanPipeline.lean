@@ -1448,7 +1448,8 @@ def recordInstancedScene (dev : VkDeviceCtx) (p : VkInstancedPipeline) (slotIdx 
 passes directly into the swapchain image, submit, and present. -/
 def presentInstancedScene (wsi : VkWsiState) (pipe : VkInstancedPipeline)
     (vw vh : Nat) (clearColor : Color) (atlas : Text.GlyphAtlasCache) (scene : Scene)
-    (dirtyOpt : Option Rect) (prePresent onPresentAborted : IO Unit) (images : ImageStore := #[]) :
+    (dirtyOpt : Option Rect) (prePresent onPresentAborted : IO Unit) (images : ImageStore := #[])
+    (probe : FrameStats.Probe := none) :
     IO (VkWsiState × VkInstancedPipeline × PresentOutcome × Nat × Nat × Nat) := do
   if vw == 0 || vh == 0 then
     let (st0, r) ← recreateSwapchain wsi 0 0
@@ -1497,9 +1498,10 @@ def presentInstancedScene (wsi : VkWsiState) (pipe : VkInstancedPipeline)
       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
     let _ ← callRes dev.fns.endCommandBuffer cb
     let tr1 ← IO.monoNanosNow
+    if let some ref := probe then ref.modify fun s => { s with record := some (tr1 - tr0) }
 
     let presentDirty := if recreated then none else dirtyOpt
-    let (st3, subNs, presNs, res) ← submitAndPresentSwapchain st2 slot imgIdx bundle presentDirty prePresent
+    let (st3, subNs, presNs, res) ← submitAndPresentSwapchain st2 slot imgIdx bundle presentDirty prePresent probe
     match res with
     | .error e =>
       onPresentAborted

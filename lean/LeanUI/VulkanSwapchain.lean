@@ -1,3 +1,4 @@
+import LeanUI.FrameStats
 import LeanUI.Defs
 import LeanUI.Swapchain
 import LeanUI.VulkanDevice
@@ -460,7 +461,8 @@ def acquireSwapchainImage (wsi : VkWsiState) (reqW reqH : Nat) :
 /-- Submit the recorded `cb` and call `vkQueuePresentKHR` (calling `prePresent` right before
 present so `wp_viewport.set_destination` + `wl_surface.frame` commit atomically). -/
 def submitAndPresentSwapchain (wsi : VkWsiState) (slot : Fin 2) (imgIdx : Nat)
-    (bundle : SwapchainBundle) (dirtyOpt : Option Rect) (prePresent : IO Unit) :
+    (bundle : SwapchainBundle) (dirtyOpt : Option Rect) (prePresent : IO Unit)
+    (probe : FrameStats.Probe := none) :
     IO (VkWsiState × UInt64 × UInt64 × Except String Bool) := do
   let dev := wsi.dev
   let slotIdx := SwapchainState.imageAvailableSemIndex slot
@@ -521,13 +523,16 @@ def submitAndPresentSwapchain (wsi : VkWsiState) (slot : Fin 2) (imgIdx : Nat)
   if wsiRes == .deviceLost then
     return ({ wsi with sm := sm' }, (ts1 - ts0).toUInt64, (tp1 - tp0).toUInt64, .error s!"vkQueuePresentKHR failed ({pr})")
   let committed := wsiRes == .success || wsiRes == .suboptimal
+  if let some ref := probe then
+    if committed then ref.modify fun s => { s with present := some (tp1 - tp0), endNs := tp1 }
   return ({ wsi with sm := sm' }, (ts1 - ts0).toUInt64, (tp1 - tp0).toUInt64, .ok committed)
 
 /-- Phase 1 (`vkPresent`): upload ONLY `dirtyOpt` (or full viewport after backing init) via
 bounded `4 MiB` chunked row strips into the persistent `R8G8B8A8_UNORM` backing image, then
 GPU-blit/copy to the acquired swapchain image and present. -/
 def presentCpuDirty (wsi : VkWsiState) (fb : ByteArray) (fbW fbH : Nat)
-    (dirtyOpt : Option Rect) (prePresent : IO Unit) (onPresentAborted : IO Unit) :
+    (dirtyOpt : Option Rect) (prePresent : IO Unit) (onPresentAborted : IO Unit)
+    (probe : FrameStats.Probe := none) :
     IO (VkWsiState × PresentOutcome) := do
   if fbW == 0 || fbH == 0 then
     let (st0, r) ← recreateSwapchain wsi 0 0
@@ -664,10 +669,13 @@ where
         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
       let _ ← callRes dev.fns.endCommandBuffer cb
 
+    if let some ref := probe then
+      let recordEnd ← IO.monoNanosNow
+      ref.modify fun s => { s with record := some (recordEnd - tu1) }
     let bundle' := { bundle with backingNeedsFullUpload := false, backingInitialized := true }
     let stB := { st with bundle := some bundle' }
     let presentDirty := if recreated || bundle.backingNeedsFullUpload then none else uploadRect
-    let (st2, subNs, presNs, res) ← submitAndPresentSwapchain stB slot imgIdx bundle' presentDirty prePresent
+    let (st2, subNs, presNs, res) ← submitAndPresentSwapchain stB slot imgIdx bundle' presentDirty prePresent probe
     match res with
     | .error e =>
       onPresentAborted
