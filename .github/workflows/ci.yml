@@ -75,7 +75,7 @@ jobs:
     name: Tier-0 LeanUI + selftest
     needs: changes
     if: needs.changes.outputs.code_changed == 'true'
-    runs-on: ${{ vars.LEAN_UI_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/lean-ui' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && github.event_name == 'push' || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-auto-max4c-max8g-ubuntu-2604' || 'ubuntu-latest' }}
+    runs-on: ${{ vars.LEAN_UI_LEAN_RUNNERS == 'true' && github.repository == 'lfglabs-dev/lean-ui' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && github.event_name == 'push' || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-auto-max4c-max8g-ubuntu-2604' || 'ubuntu-latest' }}
     timeout-minutes: 15
     env:
       TURBO_LEAN_COMMIT: 9842c3dfbb928cc4b5343d94ea490bbf1bf558a3
@@ -233,7 +233,7 @@ jobs:
             SRC_DIR="${RUNNER_TEMP}/turbo-lean-src"
             rm -rf "$SRC_DIR"
             git init -q "$SRC_DIR"
-            git -C "$SRC_DIR" fetch --depth 1 https://github.com/Th0rgal/turbo-lean.git "$TURBO_LEAN_COMMIT"
+            git -C "$SRC_DIR" fetch --depth 1 https://github.com/lfglabs-dev/turbo-lean.git "$TURBO_LEAN_COMMIT"
             git -C "$SRC_DIR" checkout -q FETCH_HEAD
             cargo build --release --manifest-path "$SRC_DIR/Cargo.toml"
             cp "$SRC_DIR/target/release/turbo-lean" "$BIN_DIR/turbo-lean"
@@ -244,7 +244,7 @@ jobs:
 
       - name: Install pinned cache transport
         id: cas-client
-        uses: Th0rgal/turbo-lean/.github/actions/install-cache-client@8b9ba3006cd2c6ebc7571bc4274d254ee0d52362
+        uses: lfglabs-dev/turbo-lean/.github/actions/install-cache-client@8b9ba3006cd2c6ebc7571bc4274d254ee0d52362
 
       - name: Pull Lean module cache (read-only)
         env:
@@ -399,7 +399,7 @@ jobs:
 
       - name: Export verified Lean UI build targets
         if: ${{ success() && steps.cache-trust.outputs.trusted_cache_write == 'true' }}
-        uses: Th0rgal/turbo-lean/.github/actions/stage-cache-cones@b5db2bf2d3f0855ab23ec9a8fecb1ab4fd7a4c98
+        uses: lfglabs-dev/turbo-lean/.github/actions/stage-cache-cones@b5db2bf2d3f0855ab23ec9a8fecb1ab4fd7a4c98
         with:
           producer: ${{ steps.producer.outputs.binary }}
           project-dir: lean
@@ -486,7 +486,7 @@ jobs:
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
       (github.event_name == 'pull_request' && needs.changes.outputs.sweep == 'true')
-    runs-on: ${{ vars.LEAN_UI_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/lean-ui' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && github.event_name == 'push' || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-auto-max4c-max8g-ubuntu-2604' || 'ubuntu-latest' }}
+    runs-on: ${{ vars.LEAN_UI_LEAN_RUNNERS == 'true' && github.repository == 'lfglabs-dev/lean-ui' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && github.event_name == 'push' || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-auto-max4c-max8g-ubuntu-2604' || 'ubuntu-latest' }}
     timeout-minutes: 30
     env:
       TURBO_LEAN_COMMIT: 9842c3dfbb928cc4b5343d94ea490bbf1bf558a3
@@ -600,7 +600,7 @@ jobs:
             SRC_DIR="${RUNNER_TEMP}/turbo-lean-src"
             rm -rf "$SRC_DIR"
             git init -q "$SRC_DIR"
-            git -C "$SRC_DIR" fetch --depth 1 https://github.com/Th0rgal/turbo-lean.git "$TURBO_LEAN_COMMIT"
+            git -C "$SRC_DIR" fetch --depth 1 https://github.com/lfglabs-dev/turbo-lean.git "$TURBO_LEAN_COMMIT"
             git -C "$SRC_DIR" checkout -q FETCH_HEAD
             cargo build --release --manifest-path "$SRC_DIR/Cargo.toml"
             cp "$SRC_DIR/target/release/turbo-lean" "$BIN_DIR/turbo-lean"
@@ -611,7 +611,7 @@ jobs:
 
       - name: Install pinned cache transport
         id: cas-client
-        uses: Th0rgal/turbo-lean/.github/actions/install-cache-client@8b9ba3006cd2c6ebc7571bc4274d254ee0d52362
+        uses: lfglabs-dev/turbo-lean/.github/actions/install-cache-client@8b9ba3006cd2c6ebc7571bc4274d254ee0d52362
 
       - name: Pull Lean module cache (read-only)
         env:
@@ -626,7 +626,7 @@ jobs:
         run: |
           set -euo pipefail
           TRUST_DOMAIN="untrusted"
-          if [ "$IS_FORK" = "false" ] && [ "$GITHUB_REPO" = "Th0rgal/lean-ui" ] && [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF_FULL" = "refs/heads/${DEFAULT_BRANCH}" ]; then
+          if [ "$IS_FORK" = "false" ] && [ "$GITHUB_REPO" = "lfglabs-dev/lean-ui" ] && [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF_FULL" = "refs/heads/${DEFAULT_BRANCH}" ]; then
             TRUST_DOMAIN="trusted"
           fi
           "${{ steps.cas-client.outputs.binary }}" --no-daemon --no-telemetry --json cache pull --project-dir lean --tag turbo-lean-cache --trust-domain "$TRUST_DOMAIN" \
@@ -697,7 +697,7 @@ jobs:
   publish-cache:
     name: Publish Lean module cache and rolling release (main push only)
     needs: [changes, tier0-code]
-    if: github.repository == 'Th0rgal/lean-ui' && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.code_changed == 'true'
+    if: github.repository == 'lfglabs-dev/lean-ui' && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.code_changed == 'true'
     permissions:
       contents: write
       id-token: write
@@ -717,7 +717,7 @@ jobs:
 
       - name: Install publisher from pinned source
         id: publisher
-        uses: Th0rgal/turbo-lean/.github/actions/install-cache-client@8b9ba3006cd2c6ebc7571bc4274d254ee0d52362
+        uses: lfglabs-dev/turbo-lean/.github/actions/install-cache-client@8b9ba3006cd2c6ebc7571bc4274d254ee0d52362
 
       - name: Verify bundle and publish both caches
         env:
