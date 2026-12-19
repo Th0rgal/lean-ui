@@ -477,15 +477,42 @@ def packClipNodes (clips : Array RoundedClipNode) : ByteArray := Id.run do
   if clips.isEmpty then buf := zeroBuf 48
   return buf
 
+/-- The ordered scene whose pixels are in the backing image. Never trust application
+    damage to describe GPU changes. A structural edit can change the entire suffix. -/
+private def replayArea (vp : Rect) (old new : Scene) : Rect := Id.run do
+  let common := min old.size new.size
+  let mut start := 0
+  for i in [:common] do
+    if old[i]? != new[i]? then break
+    start := i + 1
+  let mut tail := 0
+  for i in [:common - start] do
+    if old[old.size - 1 - i]? != new[new.size - 1 - i]? then break
+    tail := i + 1
+  let mut damage : Damage := none
+  for draws in [old, new] do
+    for i in [start:draws.size - tail] do
+      let some r := draws[i]?.bind Prim.bounds | return vp
+      -- Reject degenerate or out-of-range vertices before Int32 packing.
+      if r.isEmpty || r.x < -65536 || r.y < -65536 || r.right > 65536 || r.bottom > 65536 then
+        return vp
+      damage := Damage.add damage (intersectRectLocal vp r)
+  return damage.getD vp
+
+private def localScene (scene : Scene) : Bool :=
+  scene.all fun p => match p with
+    | .backdropBlur _ | .image .. | .layerPush _ | .layerPop => false
+    | _ => true
+
 /-- Phase 2 instanced GPU pipeline, descriptor sets, dynamic SSBOs, 8-layer atlas,
 4-layer offscreen pool, and ping-pong compute blur targets. -/
 structure VkInstancedPipeline where
+  previous : Option (UInt64 × UInt64 × Nat × Nat × Color × Scene) := none
   targetFormat : UInt32 := VK_FORMAT_B8G8R8A8_UNORM
   sampler : UInt64 := 0
   pipelineCache : UInt64 := 0
   gfxSetLayout : UInt64 := 0
   gfxPipeLayout : UInt64 := 0
-  gfxPipeTarget : UInt64 := 0
   gfxPipeRgba : UInt64 := 0
   blurSetLayout : UInt64 := 0
   blurPipeLayout : UInt64 := 0
@@ -594,9 +621,8 @@ def destroyInstancedPipeline (dev : VkDeviceCtx) (p : VkInstancedPipeline) : IO 
   for b in p.clipBufs do destroyGpuBuffer dev b
   if p.descPool != 0 then callVoid dev.fns.destroyDescriptorPool dev.device p.descPool 0
   if p.blurPipe != 0 then callVoid dev.fns.destroyPipeline dev.device p.blurPipe 0
-  if p.gfxPipeRgba != 0 && p.gfxPipeRgba != p.gfxPipeTarget then
+  if p.gfxPipeRgba != 0 then
     callVoid dev.fns.destroyPipeline dev.device p.gfxPipeRgba 0
-  if p.gfxPipeTarget != 0 then callVoid dev.fns.destroyPipeline dev.device p.gfxPipeTarget 0
   if p.blurPipeLayout != 0 then callVoid dev.fns.destroyPipelineLayout dev.device p.blurPipeLayout 0
   if p.gfxPipeLayout != 0 then callVoid dev.fns.destroyPipelineLayout dev.device p.gfxPipeLayout 0
   if p.blurSetLayout != 0 then callVoid dev.fns.destroyDescriptorSetLayout dev.device p.blurSetLayout 0
@@ -637,7 +663,7 @@ private def updateBlurDescriptorSets (dev : VkDeviceCtx) (p : VkInstancedPipelin
     let wPtr ← a.write writes
     callVoid dev.fns.updateDescriptorSets dev.device 4 wPtr.toUInt64 0 0
 
-/-- Create Phase 2 instanced GPU pipeline targeting `targetFormat`. -/
+/-- Create an RGBA instanced GPU pipeline for a surface with format `targetFormat`. -/
 def createInstancedPipeline (dev : VkDeviceCtx) (targetFormat : UInt32) :
     IO (Except String VkInstancedPipeline) := do
   if !dev.hasDynamicRendering then
@@ -743,10 +769,9 @@ def createInstancedPipeline (dev : VkDeviceCtx) (targetFormat : UInt32) :
       return ← fail e pipe
     | .ok m => pure m
 
-  let gpTargetRes ← createGfxPipelineForFormat dev pipe.pipelineCache pipe.gfxPipeLayout vertMod fragMod targetFormat
-  let gpRgbaRes ←
-    if targetFormat == VK_FORMAT_R8G8B8A8_UNORM then pure gpTargetRes
-    else createGfxPipelineForFormat dev pipe.pipelineCache pipe.gfxPipeLayout vertMod fragMod VK_FORMAT_R8G8B8A8_UNORM
+  -- Window and offscreen rendering share an RGBA target. Only resolveBacking
+  -- converts into the actual surface format.
+  let gpRgbaRes ← createGfxPipelineForFormat dev pipe.pipelineCache pipe.gfxPipeLayout vertMod fragMod VK_FORMAT_R8G8B8A8_UNORM
 
   let bpRes ← withArena fun a => do
     let entryName ← a.cstr "main"
@@ -761,11 +786,12 @@ def createInstancedPipeline (dev : VkDeviceCtx) (targetFormat : UInt32) :
   callVoid dev.fns.destroyShaderModule dev.device fragMod 0
   callVoid dev.fns.destroyShaderModule dev.device vertMod 0
 
-  match gpTargetRes, gpRgbaRes, bpRes with
-  | .ok gpt, .ok gpr, .ok bp =>
-    pipe := { pipe with gfxPipeTarget := gpt, gfxPipeRgba := gpr, blurPipe := bp }
-  | .error e, _, _ | _, .error e, _ | _, _, .error e =>
-    return ← fail e pipe
+  match gpRgbaRes, bpRes with
+  | .ok gpr, .ok bp =>
+    pipe := { pipe with gfxPipeRgba := gpr, blurPipe := bp }
+  | .error e, .ok bp => return ← fail e { pipe with blurPipe := bp }
+  | .ok gpr, .error e => return ← fail e { pipe with gfxPipeRgba := gpr }
+  | .error e, .error _ => return ← fail e pipe
 
   -- Descriptor pool & sets (2 graphics sets + 2 compute blur sets)
   let dpRes ← withArena fun a => do
@@ -1215,14 +1241,14 @@ private def unpackClearFloats (c : Color) : Float × Float × Float × Float :=
   -- Clear color is stored premultiplied in RGBA8 target
   (r * a, g * a, b * a, a)
 
-/-- Record full Phase 2 instanced rendering commands targeting `(targetImg, targetView)`:
-syncs atlas (chunking via `fence` if > 4 MiB), transitions `targetImg` from `UNDEFINED` to
-`COLOR_ATTACHMENT_OPTIMAL`, renders all passes, and leaves `targetImg` in `COLOR_ATTACHMENT_OPTIMAL`. -/
+/-- Target views must use VK_FORMAT_R8G8B8A8_UNORM, including on BGRA displays.
+    Reuse requires the last successful frame in TRANSFER_SRC_OPTIMAL. Invalidate previous
+    on external writes, target destruction (handles may be recycled), or failed submission. -/
 def recordInstancedScene (dev : VkDeviceCtx) (p : VkInstancedPipeline) (slotIdx : Nat)
     (cb fence : UInt64) (stag : VkGpuBuffer) (targetImg targetView : UInt64)
     (targetSrcStage : UInt64) (vw vh : Nat) (clearColor : Color)
     (atlas : Text.GlyphAtlasCache) (scene : Scene) (forceAtlasReset : Bool := false)
-    (images : ImageStore := #[]) :
+    (images : ImageStore := #[]) (reuse : Bool := false) :
     IO (VkInstancedPipeline × Except String (Nat × Nat × Nat)) := do
   -- Every fallible step below comes before rendering starts, and leaves `cb` recording (the upload
   -- flushes re-begin it even when their submit fails). On failure, the commands recorded so far
@@ -1238,7 +1264,7 @@ def recordInstancedScene (dev : VkDeviceCtx) (p : VkInstancedPipeline) (slotIdx 
     withArena fun a => do
       let bi ← a.write encCommandBufferBeginInfo
       let _ ← callRes dev.fns.beginCommandBuffer cb bi.toUInt64
-    return (q, .error (if sr == VK_SUCCESS then e else s!"{e} (and its recorded work failed: {sr})"))
+    return ({ q with previous := none }, .error (if sr == VK_SUCCESS then e else s!"{e} (and its recorded work failed: {sr})"))
   -- Glyph atlas, then image slot 0 (whose upload first submits the atlas copies still reading
   -- `stag`), both before lowering: it samples slot 0 only when it holds this frame's image.
   let (pAtlas, glyphBytes) ← match ← recordAtlasSync dev p cb fence stag atlas forceAtlasReset with
@@ -1274,10 +1300,24 @@ def recordInstancedScene (dev : VkDeviceCtx) (p : VkInstancedPipeline) (slotIdx 
   let p3 := p2
   let atlasBytes := glyphBytes + imageBytes
 
+  let vp : Rect := ⟨0, 0, vw, vh⟩
+  let snapshot := if localScene scene && atlas.pendingUploads.isNone then
+      some (targetImg, targetView, vw, vh, clearColor, scene) else none
+  let area := match p.previous with
+    | some (img, view, width, height, bg, old) =>
+      if reuse && snapshot.isSome && img == targetImg && view == targetView &&
+          width == vw && height == vh && bg == clearColor && p.atlasInitialized &&
+          !forceAtlasReset && p.lastAtlasGen == atlas.generation && atlas.gpuDirtyRects.isEmpty then
+        replayArea vp old scene
+      else vp
+    | none => vp
+  let preserve := area != vp
   cmdTransitionImage dev cb targetImg
-    targetSrcStage VK_ACCESS_2_NONE
-    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
-    VK_IMAGE_LAYOUT_UNDEFINED VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+    (if preserve then VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT else targetSrcStage) VK_ACCESS_2_NONE
+    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT
+    (VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT ||| VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT)
+    (if preserve then VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL else VK_IMAGE_LAYOUT_UNDEFINED)
+    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
 
   let ds := p3.gfxDescSets[slotIdx]!
   let bindGfxState (pipeHandle : UInt64) (curW curH : Nat) : IO Unit :=
@@ -1312,21 +1352,23 @@ def recordInstancedScene (dev : VkDeviceCtx) (p : VkInstancedPipeline) (slotIdx 
 
   -- Track stack of active render targets: (image, view, isBaseTarget, layerSlotOpt, clip)
   let (cr, cg, cbC, ca) := unpackClearFloats clearColor
-  beginPass targetView 0 0 vw vh VK_ATTACHMENT_LOAD_OP_CLEAR cr cg cbC ca
-  bindGfxState p3.gfxPipeTarget vw vh
+  beginPass targetView area.x area.y area.w.toNat area.h.toNat VK_ATTACHMENT_LOAD_OP_CLEAR cr cg cbC ca
+  bindGfxState p3.gfxPipeRgba vw vh
 
   let mut targetStack : List (UInt64 × UInt64 × Bool × Option UInt32 × Rect) :=
-    [(targetImg, targetView, true, none, ⟨0, 0, vw, vh⟩)]
+    [(targetImg, targetView, true, none, area)]
 
   let resumeTopTarget (stk : List (UInt64 × UInt64 × Bool × Option UInt32 × Rect)) : IO Unit := do
-    if let (_, v, isBase, _, cl) :: _ := stk then
+    if let (_, v, _, _, cl) :: _ := stk then
       beginPass v cl.x cl.y cl.w.toNat cl.h.toNat VK_ATTACHMENT_LOAD_OP_LOAD 0.0 0.0 0.0 0.0
-      bindGfxState (if isBase then p3.gfxPipeTarget else p3.gfxPipeRgba) vw vh
+      bindGfxState p3.gfxPipeRgba vw vh
 
   for op in lowered.ops do
     match op with
     | .drawBatch first cnt sc =>
-      setScissor sc
+      let clipped := intersectRectLocal sc area
+      if clipped.isEmpty then continue
+      setScissor clipped
       callVoid dev.fns.cmdDraw cb 4 cnt.toUInt64 0 first.toUInt64
     | .layerPush slot clip =>
       callVoid dev.fns.cmdEndRendering cb
@@ -1401,6 +1443,10 @@ def recordInstancedScene (dev : VkDeviceCtx) (p : VkInstancedPipeline) (slotIdx 
             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL baseL 1
           resumeTopTarget targetStack
     | .shadow _mx _my mw mh sigma maskIdx compIdx sc =>
+      -- Only the composite touches the target. An intersecting shadow still needs
+      -- its complete mask and all six blur passes, including the halo.
+      let clipped := intersectRectLocal sc area
+      if preserve && (intersectRectLocal clipped lowered.instances[compIdx]!.dst).isEmpty then continue
       callVoid dev.fns.cmdEndRendering cb
       -- Render white rounded-rect mask into blurP0 (0..mw, 0..mh); cover all prior stages (BLIT/COMPUTE/FRAGMENT)
       cmdTransitionImage dev cb p3.blurP0.image
@@ -1432,7 +1478,7 @@ def recordInstancedScene (dev : VkDeviceCtx) (p : VkInstancedPipeline) (slotIdx 
           VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT VK_ACCESS_2_SHADER_READ_BIT
           VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
       resumeTopTarget targetStack
-      setScissor sc
+      setScissor clipped
       callVoid dev.fns.cmdDraw cb 4 1 0 compIdx.toUInt64
 
   callVoid dev.fns.cmdEndRendering cb
@@ -1442,10 +1488,10 @@ def recordInstancedScene (dev : VkDeviceCtx) (p : VkInstancedPipeline) (slotIdx 
   -- first frame that may free it; `frameNo` already counts the frame being recorded, hence `n + 3`.
   let (old, keep) := p3.retired.partition (fun (_, n) => n + 3 ≤ p3.frameNo)
   for (im, _) in old do destroyGpuImage dev im
-  return ({ p3 with retired := keep }, .ok (lowered.instances.size, instRaw.size, atlasBytes))
+  return ({ p3 with retired := keep, previous := snapshot }, .ok (lowered.instances.size, instRaw.size, atlasBytes))
 
 /-- Execute a Phase 2 (`vkInstanced`) swapchain frame: acquire, record instanced SDF/glyph
-passes directly into the swapchain image, submit, and present. -/
+passes into the persistent RGBA backing image, submit, and present. -/
 def presentInstancedScene (wsi : VkWsiState) (pipe : VkInstancedPipeline)
     (vw vh : Nat) (clearColor : Color) (atlas : Text.GlyphAtlasCache) (scene : Scene)
     (dirtyOpt : Option Rect) (prePresent onPresentAborted : IO Unit) (images : ImageStore := #[])
@@ -1475,8 +1521,7 @@ def presentInstancedScene (wsi : VkWsiState) (pipe : VkInstancedPipeline)
   let cb := st2.sync.cmdBufs[slotIdx]!
   let fence := st2.sync.inFlightFences[slotIdx]!
   let stag := st2.sync.stagingBufs[slotIdx]!
-  let scImg := bundle.images[imgIdx]!
-  let scView := bundle.imageViews[imgIdx]!
+  let target := bundle.backingImage
 
   let tr0 ← IO.monoNanosNow
   let _ ← callRes dev.fns.resetCommandBuffer cb 0
@@ -1484,33 +1529,35 @@ def presentInstancedScene (wsi : VkWsiState) (pipe : VkInstancedPipeline)
     let bi ← a.write encCommandBufferBeginInfo
     let _ ← callRes dev.fns.beginCommandBuffer cb bi.toUInt64
 
-  let recRes ← recordInstancedScene dev pipe slotIdx cb fence stag scImg scView
-    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT bundle.extentW bundle.extentH clearColor atlas scene
-    (images := images)
+  let recRes ← recordInstancedScene dev pipe slotIdx cb fence stag target.image target.view
+    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT bundle.extentW bundle.extentH clearColor atlas scene
+    (images := images) (reuse := !recreated && bundle.backingInitialized && dirtyOpt.isSome)
   match recRes with
   | (pipeE, .error e) =>
     let _ ← callRes dev.fns.endCommandBuffer cb
     return (st2, pipeE, .deviceLost e, 0, 0, 0)
   | (pipe', .ok (primCount, ssboBytes, atlasBytes)) =>
-    cmdTransitionImage dev cb scImg
+    cmdTransitionImage dev cb target.image
       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
-      VK_PIPELINE_STAGE_2_NONE VK_ACCESS_2_NONE
-      VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
+      VK_PIPELINE_STAGE_2_TRANSFER_BIT VK_ACCESS_2_TRANSFER_READ_BIT
+      VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+    resolveBacking dev cb bundle imgIdx
     let _ ← callRes dev.fns.endCommandBuffer cb
     let tr1 ← IO.monoNanosNow
     if let some ref := probe then ref.modify fun s => { s with record := some (tr1 - tr0) }
 
-    let presentDirty := if recreated then none else dirtyOpt
-    let (st3, subNs, presNs, res) ← submitAndPresentSwapchain st2 slot imgIdx bundle presentDirty prePresent probe
+    -- Incremental present must not inherit a possibly incomplete app hint.
+    let (st3, subNs, presNs, res) ← submitAndPresentSwapchain st2 slot imgIdx bundle none prePresent probe
     match res with
     | .error e =>
       onPresentAborted
-      return (st3, pipe', .deviceLost e, primCount, ssboBytes, atlasBytes)
+      return (st3, { pipe' with previous := none }, .deviceLost e, primCount, ssboBytes, atlasBytes)
     | .ok committed =>
       if !committed then
         onPresentAborted
-        return (st3, pipe', .needsRecreate, primCount, ssboBytes, atlasBytes)
-      return (st3, pipe', .presented ssboBytes acqNs (tr1 - tr0).toUInt64 subNs presNs, primCount, ssboBytes, atlasBytes)
+        return (st3, { pipe' with previous := none }, .needsRecreate, primCount, ssboBytes, atlasBytes)
+      let ready := { bundle with backingInitialized := true, backingNeedsFullUpload := true }
+      return ({ st3 with bundle := some ready }, pipe', .presented ssboBytes acqNs (tr1 - tr0).toUInt64 subNs presNs, primCount, ssboBytes, atlasBytes)
 
 /-- Offscreen headless Vulkan 1.3 readback context (no Wayland display required — runs in CI
 on Lavapipe / Honeykrisp / NVIDIA for differential parity verification). -/
@@ -1565,14 +1612,14 @@ private def ensureOffscreenTarget (ctx : VkOffscreenReadback) (w h : Nat) :
       waitDeviceIdle ctx.dev
       destroyGpuBuffer ctx.dev ctx.readbackBuf
       destroyGpuImage ctx.dev ctx.targetImg
-      return .ok { ctx with targetImg := im, readbackBuf := rb, width := w, height := h }
+      return .ok { ctx with pipe := { ctx.pipe with previous := none }, targetImg := im, readbackBuf := rb, width := w, height := h }
 
 /-- Render a scene offscreen through Phase 2 (`vkInstanced`) and read back RGBA8 pixels. The
     readback comes back on errors too: it owns what the recording allocated or freed (image
     imports, retired textures), so the caller must keep it either way. -/
 def renderOffscreenInstanced (ctx : VkOffscreenReadback) (w h : Nat) (clearColor : Color)
     (atlas : Text.GlyphAtlasCache) (scene : Scene) (forceAtlasReset : Bool := false)
-    (images : ImageStore := #[]) :
+    (images : ImageStore := #[]) (reuse : Bool := false) :
     IO (VkOffscreenReadback × Except String ByteArray) := do
   let c1 ← match ← ensureOffscreenTarget ctx w h with
     | .error e => return (ctx, .error e)
@@ -1586,7 +1633,7 @@ def renderOffscreenInstanced (ctx : VkOffscreenReadback) (w h : Nat) (clearColor
     let bi ← a.write encCommandBufferBeginInfo
     let _ ← callRes dev.fns.beginCommandBuffer cb bi.toUInt64
   match ← recordInstancedScene dev c1.pipe 0 cb fence stag c1.targetImg.image c1.targetImg.view
-      VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT w h clearColor atlas scene forceAtlasReset images with
+      VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT w h clearColor atlas scene forceAtlasReset images reuse with
   | (pipe', .error e) =>
     -- `recordInstancedScene` already submitted the work it recorded; `cb` is begun and empty.
     let _ ← callRes dev.fns.endCommandBuffer cb
@@ -1602,20 +1649,15 @@ def renderOffscreenInstanced (ctx : VkOffscreenReadback) (w h : Nat) (clearColor
       callVoid dev.fns.cmdCopyImageToBuffer2 cb info.toUInt64
     let _ ← callRes dev.fns.endCommandBuffer cb
     let sr ← submitAndWaitSync dev cb fence
-    if sr != VK_SUCCESS then return ({ c1 with pipe := pipe' }, .error s!"offscreen instanced submit failed ({sr})")
+    if sr != VK_SUCCESS then return ({ c1 with pipe := { pipe' with previous := none } }, .error s!"offscreen instanced submit failed ({sr})")
     withArena fun a => do
       let mr ← a.write (encMappedMemoryRange c1.readbackBuf.memory 0 VK_WHOLE_SIZE)
       let _ ← callRes dev.fns.invalidateMappedMemoryRanges dev.device 1 mr.toUInt64
     let pixels ← LeanUI.FFI.vkReadRect c1.readbackBuf.mappedPtr (w * 4).toUSize (w * 4).toUSize h.toUSize
     return ({ c1 with pipe := pipe' }, .ok pixels)
 
-/-- Render a CPU RGBA8 framebuffer through Phase 1 (`vkPresent`) chunked upload + blit/copy
-and read back RGBA8 pixels (verifies `max Δ = 0` bit-exact parity). -/
-def renderOffscreenPresent (ctx : VkOffscreenReadback) (w h : Nat) (cpuRgba : ByteArray) :
-    IO (Except String (VkOffscreenReadback × ByteArray)) := do
-  let c1 ← match ← ensureOffscreenTarget ctx w h with
-    | .error e => return .error e
-    | .ok x => pure x
+private def uploadOffscreenPixels (c1 : VkOffscreenReadback) (w h : Nat) (cpuRgba : ByteArray) :
+    IO (Except String ByteArray) := do
   let dev := c1.dev
   let cb := c1.sync.cmdBufs[0]!
   let fence := c1.sync.inFlightFences[0]!
@@ -1663,6 +1705,29 @@ def renderOffscreenPresent (ctx : VkOffscreenReadback) (w h : Nat) (cpuRgba : By
     let mr ← a.write (encMappedMemoryRange c1.readbackBuf.memory 0 VK_WHOLE_SIZE)
     let _ ← callRes dev.fns.invalidateMappedMemoryRanges dev.device 1 mr.toUInt64
   let pixels ← LeanUI.FFI.vkReadRect c1.readbackBuf.mappedPtr rowBytes.toUSize rowBytes.toUSize h.toUSize
-  return .ok (c1, pixels)
+  return .ok pixels
+
+/-- Upload a CPU framebuffer and read it back. The caller owns the input context on
+    error and the returned context on success. A submit failure permits teardown only.
+    Keep the old target alive until the replacement has completed its readback. -/
+def renderOffscreenPresent (ctx : VkOffscreenReadback) (w h : Nat) (cpuRgba : ByteArray) :
+    IO (Except String (VkOffscreenReadback × ByteArray)) := do
+  if w == 0 || h == 0 || cpuRgba.size < w * h * 4 || w * 4 > ctx.sync.stagingBufs[0]!.size then
+    return .error "invalid offscreen framebuffer extent or data size"
+  -- A failed upload must never overwrite pixels described by a retained scene.
+  let replace := ctx.pipe.previous.isSome || ctx.targetImg.image == 0 || ctx.width != w || ctx.height != h
+  let next ← if replace then do
+      let empty := { ctx with targetImg := {}, readbackBuf := {}, width := 0, height := 0 }
+      match ← ensureOffscreenTarget empty w h with
+      | .error e => return .error e
+      | .ok allocated => pure allocated
+    else pure ctx
+  let result ← uploadOffscreenPixels next w h cpuRgba
+  if replace then
+    let retired := if result.isOk then ctx else next
+    waitDeviceIdle retired.dev
+    destroyGpuBuffer retired.dev retired.readbackBuf
+    destroyGpuImage retired.dev retired.targetImg
+  return result.map (next, ·)
 
 end LeanUI.Vk

@@ -1,4 +1,5 @@
 import LeanUI.EditorInputTests
+import LeanUI.RetainedTests
 import LeanUI.Defs
 import LeanUI.FFI
 import LeanUI.Json
@@ -596,6 +597,7 @@ def imageTextureSelfTest : IO Unit := do
         IO.println "lean-ui self-test: image texture: DMA-BUF import unavailable on this Vulkan device, skipped"
     finally
       Vk.destroyOffscreenReadback (← rbRef.get)
+    LeanUI.RetainedTests.run
   else if (← IO.getEnv "LEANUI_REQUIRE_GPU") == some "1" then
     throw (IO.userError "image texture: no Vulkan device for the GPU readback")
   else

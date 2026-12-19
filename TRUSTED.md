@@ -128,6 +128,21 @@ syscall wrapper, needed because Lean's bundled link sysroot has an older libc wi
 - **Trusted:** That it is right. It is ordinary Lean code with no theorems about its output.
 - **Not tested:** Pixel-exact agreement with any GPU (only SSIM at least `0.985` is required).
 
+## Vulkan retained redraw
+
+`lean/LeanUI/VulkanPipeline.lean` (1733 lines) and
+`lean/LeanUI/VulkanSwapchain.lean` (695 lines)
+
+- **Does:** Compares ordered draw lists, clears and replays a bounded area in a
+  device image, then copies the whole image to the acquired swapchain image.
+- **Trusted:** The changed spans cover every changed output pixel. This relies
+  on conservative primitive bounds, stable clip state, reported atlas uploads,
+  independent shadow masks, correct scissor and render area encoding, and the
+  previous successful frame surviving in the same backing image. Image draws,
+  layers and backdrop filters disable reuse. The pixel model does not verify
+  the detector, resource lifetime, synchronization or compiled shader behavior.
+- **Not tested:** Every driver, device-loss timing and possible surface format.
+
 ## `partial def`
 
 Six definitions are `partial` (no termination proof, so Lean assumes totality for them):

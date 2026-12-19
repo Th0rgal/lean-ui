@@ -527,6 +527,31 @@ def submitAndPresentSwapchain (wsi : VkWsiState) (slot : Fin 2) (imgIdx : Nat)
     if committed then ref.modify fun s => { s with present := some (tp1 - tp0), endNs := tp1 }
   return ({ wsi with sm := sm' }, (ts1 - ts0).toUInt64, (tp1 - tp0).toUInt64, .ok committed)
 
+/-- Copy the entire resolved backing image to an acquired image of unknown age. -/
+def resolveBacking (dev : VkDeviceCtx) (cb : UInt64) (bundle : SwapchainBundle) (imgIdx : Nat) :
+    IO Unit := withArena fun a => do
+  let scImg := bundle.images[imgIdx]!
+  cmdTransitionImage dev cb scImg
+    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT VK_ACCESS_2_NONE
+    VK_PIPELINE_STAGE_2_TRANSFER_BIT VK_ACCESS_2_TRANSFER_WRITE_BIT
+    VK_IMAGE_LAYOUT_UNDEFINED VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+
+  if bundle.format == VK_FORMAT_R8G8B8A8_UNORM then
+    let reg ← a.write (encImageCopy2 0 0 0 0 bundle.extentW.toUInt32 bundle.extentH.toUInt32)
+    let info ← a.write (encCopyImageInfo2 bundle.backingImage.image VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+      scImg VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL 1 reg)
+    callVoid dev.fns.cmdCopyImage2 cb info.toUInt64
+  else
+    let reg ← a.write (encImageBlit2 0 0 bundle.extentW bundle.extentH 0 0 bundle.extentW bundle.extentH)
+    let info ← a.write (encBlitImageInfo2 bundle.backingImage.image VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+      scImg VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL 1 reg VK_FILTER_NEAREST)
+    callVoid dev.fns.cmdBlitImage2 cb info.toUInt64
+
+  cmdTransitionImage dev cb scImg
+    VK_PIPELINE_STAGE_2_TRANSFER_BIT VK_ACCESS_2_TRANSFER_WRITE_BIT
+    VK_PIPELINE_STAGE_2_NONE VK_ACCESS_2_NONE
+    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
+
 /-- Phase 1 (`vkPresent`): upload ONLY `dirtyOpt` (or full viewport after backing init) via
 bounded `4 MiB` chunked row strips into the persistent `R8G8B8A8_UNORM` backing image, then
 GPU-blit/copy to the acquired swapchain image and present. -/
@@ -646,27 +671,7 @@ where
         VK_PIPELINE_STAGE_2_TRANSFER_BIT VK_ACCESS_2_TRANSFER_READ_BIT
         curBL VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
 
-      let scImg := bundle.images[imgIdx]!
-      cmdTransitionImage dev cb scImg
-        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT VK_ACCESS_2_NONE
-        VK_PIPELINE_STAGE_2_TRANSFER_BIT VK_ACCESS_2_TRANSFER_WRITE_BIT
-        VK_IMAGE_LAYOUT_UNDEFINED VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
-
-      if bundle.format == VK_FORMAT_R8G8B8A8_UNORM then
-        let reg ← a.write (encImageCopy2 0 0 0 0 bundle.extentW.toUInt32 bundle.extentH.toUInt32)
-        let info ← a.write (encCopyImageInfo2 bundle.backingImage.image VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
-          scImg VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL 1 reg)
-        callVoid dev.fns.cmdCopyImage2 cb info.toUInt64
-      else
-        let reg ← a.write (encImageBlit2 0 0 bundle.extentW bundle.extentH 0 0 bundle.extentW bundle.extentH)
-        let info ← a.write (encBlitImageInfo2 bundle.backingImage.image VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
-          scImg VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL 1 reg VK_FILTER_NEAREST)
-        callVoid dev.fns.cmdBlitImage2 cb info.toUInt64
-
-      cmdTransitionImage dev cb scImg
-        VK_PIPELINE_STAGE_2_TRANSFER_BIT VK_ACCESS_2_TRANSFER_WRITE_BIT
-        VK_PIPELINE_STAGE_2_NONE VK_ACCESS_2_NONE
-        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
+      resolveBacking dev cb bundle imgIdx
       let _ ← callRes dev.fns.endCommandBuffer cb
 
     if let some ref := probe then
