@@ -11,7 +11,7 @@ workload of the December 17 comparison.
 ## Reproduce
 
 Use the repository's [Ubuntu setup](../../AGENTS.md), Sway, grim, Pillow,
-wayland-scanner, Mesa Vulkan drivers and DejaVu Sans. Use an unprivileged user.
+wayland-scanner, vulkan-tools, Mesa Vulkan drivers and DejaVu Sans. Use an unprivileged user.
 The external build directory keeps Orb's pinned LeanUI dependency out of the
 build. The generated Lake package links this checkout and compiles the new
 entry point in the same module as Orb's private transcript generator.
@@ -62,6 +62,27 @@ can reject a run. Keep the 1–10 warmup keys and 50 measured keys on one line.
 - Each subdirectory contains `keys.jsonl`, screenshots, per-key crops,
   output metadata, logs, config and the original `stats` file.
 
+## Run evidence
+
+Each `runs.jsonl` row records completed measured keys (`work_units`) and
+`error_count`. A failure retains the partial count, sets one error and leaves
+unavailable metadata null. Only accept 50 work units and zero errors.
+
+- `turns` comes from Orb's `liveTurns.length` after rendering. Every frame
+  must show the expected mission with 1,000 loaded turns, no pending history,
+  load error, older page or continuation cursor. This counts loaded turns,
+  including those outside the viewport. The offline native fixture bypasses
+  the web cache and staged history transfer in [Orb #2913](https://github.com/Th0rgal/orb/pull/2913).
+  It cannot test that web recovery path.
+- `effective_scale` is Sway's floating-point scale. `app_scale120` is the
+  Wayland client's scale in 120ths. Both must match the requested mode.
+- `device` comes from the active Vulkan session. `driver` matches its name to
+  the driver name and version in `vulkaninfo --summary` under the same ICD
+  environment. Missing or conflicting driver identities fail the run.
+- `rss_kib` and `peak_rss_kib` are the window process's Linux `VmRSS` and
+  `VmHWM` at the final check, in KiB. Peak covers the process lifetime,
+  including startup. Sway and observer processes are excluded.
+
 ## Frame telemetry
 
 The window receives `LEANUI_STATS` as an absolute file path. Write this
@@ -88,9 +109,25 @@ whitespace stats and normalizes each key's telemetry to the full field set.
 LeanUI `41a11eb8546a02a1927a494a317f23b23d3c9e6a`, Orb as pinned above,
 Lean 4.36.0, Intel Core i7-7700, Ubuntu 24.04, Sway 1.9 with pixman,
 Mesa 25.2.8 lavapipe (llvmpipe LLVM 20.1.2, 256 bits). Shared host with
-no CPU pinning. Both batches used the command above. The second repeated
+no CPU pinning. Hardware was unavailable.
+
+[Per-run evidence and raw keys](typing-orb-metadata.jsonl.gz) includes the
+native view logs, Sway output metadata and frame stats. All four fresh runs
+reported 1,000 turns, 50 measured keys, zero errors and driver llvmpipe 25.2.8.
+The table rounds the effective scale to one decimal place.
+
+| Output | Rep | p50 ms | p95 ms | App CPU % | RSS KiB | Peak KiB |
+|---|---:|---:|---:|---:|---:|---:|
+| 1920×1200 @1 | 1 | 325.3 | 385.6 | 192 | 231064 | 263596 |
+| 2560×1600 @1.6 | 1 | 415.4 | 454.8 | 301 | 263456 | 281844 |
+| 1920×1200 @1 | 2 | 300.9 | 374.3 | 202 | 231292 | 263996 |
+| 2560×1600 @1.6 | 2 | 436.0 | 543.8 | 284 | 263776 | 281116 |
+
+### Earlier measurements
+
+These batches predate per-run RSS and driver capture. The second repeated
 the measurement after tightening harness validation. All eight runs returned
-50 work units and zero errors. Hardware was unavailable.
+50 work units and zero errors.
 
 | Batch | Output | Rep | p50 ms | p95 ms | App CPU % |
 |---|---|---:|---:|---:|---:|

@@ -27,10 +27,11 @@ def main (args : List String) : IO Unit := do
     let some region := frame.2.find? (·.id == Widgets.composerViewportId)
       | throw (IO.userError "missing composer")
     unless r.app.openMission == some "typing" && r.app.screen == .missionTranscript &&
+        !r.app.showsHistoryBanner && r.app.historyNextCursor.isNone &&
         r.app.liveTurns.length == 1000 && r.wayland.scale120 == cfg.scale120 do
       throw (IO.userError "wrong transcript or scale")
     let b := region.bounds
-    IO.eprintln s!"view {b.x} {b.y} {b.w} {b.h} {r.app.composer.text}"
+    IO.eprintln s!"view {b.x} {b.y} {b.w} {b.h} {r.app.liveTurns.length} {r.wayland.scale120} {r.app.composer.text}"
     return frame)
     (fun r => do check r; return (r.app, none))
   Runtime.shutdownRuntime finished

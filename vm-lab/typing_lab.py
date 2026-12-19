@@ -4,6 +4,7 @@ import io
 import json
 from math import ceil, isfinite
 import os
+import re
 import select
 import subprocess as sp
 import tempfile
@@ -56,7 +57,7 @@ def focused(tree, pid):
 
 
 @contextmanager
-def session(out, binary, scale, gpu):
+def session(out, binary, scale, gpu, result):
     width, height = MODES[scale]
     w, h = width * 120 // scale, height * 120 // scale
     with ExitStack() as stack:
@@ -96,6 +97,7 @@ def session(out, binary, scale, gpu):
                 (mode["current_mode"]["width"], mode["current_mode"]["height"]) == (width, height)
                 and abs(mode["scale"] - scale/120) < .001 and
                 (mode["rect"]["width"], mode["rect"]["height"]) == (w, h), "wrong output")
+        result["effective_scale"] = mode["scale"]
         keyboard = sp.Popen([binary.parent / "typing-keyboard"], env=env,
                             stdin=sp.PIPE, stdout=sp.PIPE)
         stack.callback(keyboard.stdin.close)
@@ -228,21 +230,52 @@ def matches(image, scale, seed, count):
     return True
 
 
-def view(out):
+def driver_info(summary, device):
+    # Use the device selected by LeanUI, even if it is not the first ICD.
+    matches = set()
+    for block in re.split(r"^GPU[0-9]+:", summary, flags=re.MULTILINE)[1:]:
+        props = dict(line.strip().split("=", 1) for line in block.splitlines() if "=" in line)
+        props = {k.strip(): v.strip() for k, v in props.items()}
+        if props.get("deviceName") == device:
+            matches.add((props.get("driverName"), props.get("driverVersion")))
+    require(len(matches) == 1, "missing or ambiguous Vulkan driver")
+    name, version = matches.pop()
+    require(name and version, "incomplete Vulkan driver information")
+    return f"{name} {version}"
+
+
+def memory(pid):
+    fields = {}
+    for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+        if line.startswith(("VmRSS:", "VmHWM:")):
+            key, value, unit = line.split()
+            require(unit == "kB" and int(value) > 0, "invalid memory counter")
+            fields[key] = int(value)
+    return dict(rss_kib=fields["VmRSS:"], peak_rss_kib=fields["VmHWM:"])
+
+
+def view(out, result):
     rows = (out / "app.log").read_text().splitlines()
     line = next(r for r in reversed(rows) if r.startswith("view "))
-    _, x, y, w, h, text = line.split()
+    _, x, y, w, h, turns, scale, text = line.split()
+    result.update(turns=int(turns), app_scale120=int(scale))
+    require(result["turns"] == 1000 and result["app_scale120"] == result["scale120"],
+            "incomplete history or wrong app scale")
     return tuple(int(i)//64 for i in [x, y, w, h]), text
 
 
-def measure(out, binary, scale, gpu, warmup):
+def measure(out, binary, scale, gpu, warmup, result):
     samples = []
-    with session(out, binary, scale, gpu) as (run, app, focus, inject):
+    with session(out, binary, scale, gpu, result) as (run, app, focus, inject):
         device = next(r[7:] for r in (out / "app.log").read_text().splitlines()
                       if r.startswith("device "))
         require(bool(device) and ("llvmpipe" in device.lower()) == (gpu == "lavapipe"),
                 "unexpected Vulkan device")
-        box, draft = view(out)
+        result.update(device=device, **memory(app.pid))
+        summary = run("vulkaninfo", "--summary").decode()
+        (out / "vulkaninfo.txt").write_text(summary)
+        result["driver"] = driver_info(summary, device)
+        box, draft = view(out, result)
         require(draft == "o" and box[1] > MODES[scale][1]*120/scale*.8, "wrong initial draft")
         wait(lambda: len(rings(capture(run, scale, box)[1], scale)) == 1, app)
         run("grim", "-s", str(scale/120), out / "initial.png")
@@ -268,7 +301,7 @@ def measure(out, binary, scale, gpu, warmup):
                     if matches(image, scale, seed, len(draft)):
                         break
                 after = cpu_ticks(app.pid)
-                require(end > start and view(out) == (box, draft) and focus(), "draft/focus mismatch")
+                require(end > start and view(out, result) == (box, draft) and focus(), "draft/focus mismatch")
                 image.save(out / f"key-{index}.png")
                 sample = dict(index=index, warmup=index <= warmup, key="o", attempts=attempts,
                               injected_ns=start, observed_ns=end, latency_ms=(end-start)/1e6,
@@ -277,10 +310,10 @@ def measure(out, binary, scale, gpu, warmup):
                 print(json.dumps(sample), file=raw, flush=True)
                 if index > warmup:
                     samples.append(sample)
+                    result["work_units"] = len(samples)
         run("grim", "-s", str(scale/120), out / "final.png")
-        require(focus() and view(out) == (box, draft), "final draft mismatch")
-        return dict(summarize(samples), scale120=scale, mode=MODES[scale], gpu=gpu,
-                    device=device, turns=1000, warmup=warmup, clock_ticks=hz, workload="orb-native")
+        require(focus() and view(out, result) == (box, draft), "final draft mismatch")
+        result.update(summarize(samples), clock_ticks=hz, **memory(app.pid))
 
 
 def main():
@@ -303,12 +336,16 @@ def main():
             for scale in ([args.scale120] if args.scale120 else MODES):
                 folder = out / f"{scale}-{rep}"
                 folder.mkdir()
+                result = dict(repetition=rep, workload="orb-native", warmup=args.warmup,
+                              scale120=scale, mode=MODES[scale], gpu=args.gpu, work_units=0,
+                              error_count=0, device=None, driver=None, effective_scale=None,
+                              app_scale120=None, turns=None, rss_kib=None, peak_rss_kib=None)
                 try:
-                    result = measure(folder, args.window.resolve(), scale, args.gpu, args.warmup)
+                    measure(folder, args.window.resolve(), scale, args.gpu, args.warmup, result)
                 except Exception as exc:
-                    print(json.dumps(dict(scale120=scale, repetition=rep, error=str(exc),
-                                          work_units=0, error_count=1)), file=runs, flush=True)
+                    result.update(error=str(exc), error_count=1)
+                    print(json.dumps(result), file=runs, flush=True)
                     raise
-                row = json.dumps(dict(result, repetition=rep))
+                row = json.dumps(result)
                 print(row, file=runs, flush=True)
                 print(row, flush=True)

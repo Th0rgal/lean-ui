@@ -1,10 +1,11 @@
+import os
 import tempfile
 import unittest
 from pathlib import Path
 
 from PIL import Image, ImageDraw
 
-from typing_lab import associate, focused, matches, rings, summarize
+from typing_lab import associate, driver_info, focused, matches, memory, rings, summarize, view
 
 
 class TypingLab(unittest.TestCase):
@@ -59,6 +60,33 @@ class TypingLab(unittest.TestCase):
                     self.base + "\n15 1 4 200 3\n14 1 4 200 3\n"]:
             with self.subTest(data=bad), self.assertRaises((RuntimeError, ValueError)):
                 self.read_stats(bad)
+
+    def test_driver_for_selected_device(self):
+        first = "GPU0:\n deviceName = A\n driverName = iris\n driverVersion = 2\n"
+        second = "GPU1:\n deviceName = B\n driverName = llvmpipe\n driverVersion = 25.2.8\n"
+        self.assertEqual(driver_info(first + second, "B"), "llvmpipe 25.2.8")
+        with self.assertRaises(RuntimeError):
+            driver_info(first, "B")
+        with self.assertRaises(RuntimeError):
+            driver_info(first + second.replace("= B", "= A"), "A")
+
+    def test_loaded_history_and_scale(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            result = dict(scale120=192)
+            for turns, scale in [(4, 192), (1000, 120), (1000, 192)]:
+                (out / "app.log").write_text(f"view 64 128 192 256 {turns} {scale} o\n")
+                if (turns, scale) == (1000, 192):
+                    self.assertEqual(view(out, result), ((1, 2, 3, 4), "o"))
+                else:
+                    with self.assertRaises(RuntimeError):
+                        view(out, result)
+                self.assertEqual((result["turns"], result["app_scale120"]), (turns, scale))
+
+    def test_rss(self):
+        counters = memory(os.getpid())
+        self.assertGreater(counters["rss_kib"], 0)
+        self.assertGreaterEqual(counters["peak_rss_kib"], counters["rss_kib"])
 
     def test_percentiles(self):
         rows = [dict(cpu_ms=1, latency_ms=i) for i in range(50, 0, -1)]
