@@ -1104,7 +1104,7 @@ private theorem charHasNoNonAsciiJoin_of_below :
 
 private theorem char_ofNat_toNat_ascii (c : Char) (h : c.toNat < 0x80) :
     Char.ofNat c.toNat = c := by
-  have hv : Nat.isValidChar c.toNat := c.valid
+  have hv : Nat.IsValidChar c.toNat := c.isValidChar_val
   unfold Char.ofNat Char.ofNatAux
   simp only [hv, ↓reduceDIte]
   cases c
