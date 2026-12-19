@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+here=$(dirname "$(realpath "$0")")
+bin=$(dirname "$(realpath -e "${1:?window executable}")")
+xml=${2:?wlr-screencopy-unstable-v1.xml}
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+wayland-scanner client-header "$xml" "$tmp/capture.h"
+wayland-scanner private-code "$xml" "$tmp/capture.c"
+cc -std=gnu11 -O2 -Wall -Wextra -Werror -I"$tmp" "$here/typing_capture.c" "$tmp/capture.c" \
+    $(pkg-config --cflags --libs wayland-client) -o "$bin/typing-capture"

@@ -45,3 +45,5 @@ headless WPE IPC rather than faking clicks on the probe window.
 Normal repro mode exits 0 only when all checks pass, 1 for regressions, and 2
 for incomplete evidence. `repro_live_bugs.py --expect-red` is reserved for
 the original Wave 0 binaries on the pinned base.
+
+For the live Orb typing benchmark, see [Typing lab](../docs/benchmarks/typing-orb.md).
