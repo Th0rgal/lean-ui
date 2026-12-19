@@ -399,7 +399,7 @@ jobs:
 
       - name: Export verified Lean UI build targets
         if: ${{ success() && steps.cache-trust.outputs.trusted_cache_write == 'true' }}
-        uses: lfglabs-dev/turbo-lean/.github/actions/stage-cache-cones@b5db2bf2d3f0855ab23ec9a8fecb1ab4fd7a4c98
+        uses: lfglabs-dev/turbo-lean/.github/actions/stage-cache-cones@50ef81e87f6ea5fdbc4a2ec3c6d682a04d9e4dad
         with:
           producer: ${{ steps.producer.outputs.binary }}
           project-dir: lean
