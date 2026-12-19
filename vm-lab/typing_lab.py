@@ -2,7 +2,7 @@
 import argparse
 import io
 import json
-from math import ceil
+from math import ceil, isfinite
 import os
 import select
 import subprocess as sp
@@ -125,30 +125,37 @@ def session(out, binary, scale, gpu):
         yield run, app, focus, inject
 
 
+BASE_FIELDS = "t_ms poll_us render_us since_prev_us damage_px".split()
+FRAME_FIELDS = BASE_FIELDS + (
+    "pump_us view_us shape_us layout_us scene_us vk_record_us vk_present_us cpu_pct t_ns"
+).split()
+
+
 def frames(path):
     data = path.read_text()
     require(data.endswith("\n"), "incomplete LEANUI_STATS")
-    lines = data.splitlines()
-    if lines[0].startswith("{"):
-        for line in lines:
-            record = json.loads(line)
-            stamp = record["monotonic_ns"]
-            require(type(stamp) is int and stamp > 0 and isinstance(record["event"], str)
-                    and record["event"], "invalid telemetry")
-            yield stamp, record
-    else:
-        fields = lines[0].split()
-        require(fields[:5] == "t_ms poll_us render_us since_prev_us damage_px".split()
-                and len(set(fields)) == len(fields), "unknown stats schema")
-        for line in lines[1:]:
-            record = dict(zip(fields, map(int, line.split()), strict=True))
-            require(min(record.values()) >= 0, "negative telemetry")
-            yield record["t_ms"] * 1_000_000, record
+    header, *rows = data.splitlines()
+    fields = header.split()
+    require(fields in (BASE_FIELDS, FRAME_FIELDS), "unknown LEANUI_STATS header")
+    previous = -1
+    for line in rows:
+        record = dict.fromkeys(FRAME_FIELDS)
+        for field, value in zip(fields, line.split(), strict=True):
+            number = float(value) if field == "cpu_pct" else int(value)
+            require(isfinite(number) and number >= 0, f"invalid {field}")
+            record[field] = number
+        stamp = record["t_ns"]
+        if stamp is None:
+            stamp = record["t_ms"] * 1_000_000
+        require(stamp >= previous, "out-of-order LEANUI_STATS")
+        previous = stamp
+        yield stamp, record
 
 
 def associate(path, start, end):
+    # Only the legacy timestamp represents a truncated millisecond interval.
     matched = [r for t, r in frames(path)
-               if start - (0 if "monotonic_ns" in r else 999999) <= t <= end]
+               if start - (999_999 if r["t_ns"] is None else 0) <= t <= end]
     require(matched, "no LEANUI_STATS in key interval")
     return matched
 

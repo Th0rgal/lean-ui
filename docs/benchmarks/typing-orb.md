@@ -61,14 +61,27 @@ can reject a run. Keep the 1–10 warmup keys and 50 measured keys on one line.
   check, so the intervals are slightly longer than the latency intervals.
 - Each subdirectory contains `keys.jsonl`, screenshots, per-key crops,
   output metadata, logs, config and the original `stats` file.
-  `LEANUI_STATS` is set to that absolute path. Main writes the whitespace
-  header `t_ms poll_us render_us since_prev_us damage_px` and integer rows.
-  Additional named integer columns are retained. The optional JSONL adapter
-  expects flushed objects with integer `monotonic_ns` and string `event`,
-  for example `{"monotonic_ns":3540723575000000,"event":"frame","render_us":324724}`.
-  Every key requires a record in its interval, accounting for millisecond
-  truncation. Association is temporal and can include multiple frames.
-  No telemetry event can substitute for visible ink.
+
+## Frame telemetry
+
+The window receives `LEANUI_STATS` as an absolute file path. Write this
+whitespace-separated header and flush one newline-terminated row per present.
+
+```text
+t_ms poll_us render_us since_prev_us damage_px pump_us view_us shape_us layout_us scene_us vk_record_us vk_present_us cpu_pct t_ns
+```
+
+All fields are nonnegative integers except `cpu_pct`, which also accepts
+fractional percentages. The observer matches `t_ns` (CLOCK_MONOTONIC at the
+end of present) to the inclusive injection-to-observation interval. Each key
+requires at least one frame. Multiple frames may match. Visible ink remains
+mandatory.
+
+The baseline writer emits only the first five columns. For these rows the
+observer accounts for millisecond truncation in `t_ms` and emits JSON `null`
+for all nine absent fields, including `cpu_pct` and `t_ns`. The process CPU
+summary still comes from Linux ticks. The archive retains the original
+whitespace stats and normalizes each key's telemetry to the full field set.
 
 ## Local software baseline, 2026-12-19
 

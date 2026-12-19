@@ -1,4 +1,3 @@
-import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -25,19 +24,41 @@ class TypingLab(unittest.TestCase):
             self.assertEqual(matches(frame, 120, seed, 2), (x, y, filled) == (12, 6, False))
         self.assertFalse(matches(frame, 120, seed, 3))
 
-    def test_stats(self):
+    base = "t_ms poll_us render_us since_prev_us damage_px"
+    stages = "pump_us view_us shape_us layout_us scene_us vk_record_us vk_present_us cpu_pct t_ns"
+
+    def read_stats(self, data):
         with tempfile.TemporaryDirectory() as tmp:
             stats = Path(tmp) / "stats"
-            header = "t_ms poll_us render_us since_prev_us damage_px extra\n"
-            stats.write_text(header + "15 1 4 200 3 6\n")
-            self.assertEqual(associate(stats, 15500000, 17000000)[0]["extra"], 6)
-            event = dict(event="frame", monotonic_ns=20, render_us=3)
-            stats.write_text(json.dumps(event) + "\n")
-            self.assertEqual(associate(stats, 19, 21), [event])
-            for bad in ["", header, header+"15 1\n", json.dumps(event), "garbage"]:
-                stats.write_text(bad)
-                with self.assertRaises((RuntimeError, ValueError)):
-                    associate(stats, 30, 40)
+            stats.write_text(data)
+            return associate(stats, 15_500_000, 15_600_000)
+
+    def test_legacy_stats(self):
+        row, = self.read_stats(self.base + "\n15 1 4 200 3\n")
+        self.assertEqual(row["damage_px"], 3)
+        for field in self.stages.split():
+            self.assertIsNone(row[field])
+
+    def test_present_ns_boundaries(self):
+        header = self.base + " " + self.stages + "\n"
+        values = "15 1 4 200 3 6 7 8 9 10 11 12 183.5 "
+        stamps = [15499999, 15500000, 15600000, 15600001]
+        rows = self.read_stats(header + "".join(values + str(t) + "\n" for t in stamps))
+        self.assertEqual([r["t_ns"] for r in rows], stamps[1:3])
+        self.assertEqual([rows[0][f] for f in self.stages.split()[:-1]],
+                         [6, 7, 8, 9, 10, 11, 12, 183.5])
+        with self.assertRaises(RuntimeError):
+            self.read_stats(header + values + "15499999\n")
+
+    def test_bad_stats(self):
+        header = self.base + " " + self.stages + "\n"
+        values = "15 1 4 200 3 6 7 8 9 10 11 12 "
+        for bad in ["", header, self.base + " extra\n15 1 4 200 3 6\n", "garbage\n",
+                    header + "15 1 4 200 3\n", header + values + "nan 15500000\n",
+                    header + values + "2 15500000", self.base + "\n15 -1 4 200 3\n",
+                    self.base + "\n15 1 4 200 3\n14 1 4 200 3\n"]:
+            with self.subTest(data=bad), self.assertRaises((RuntimeError, ValueError)):
+                self.read_stats(bad)
 
     def test_percentiles(self):
         rows = [dict(cpu_ms=1, latency_ms=i) for i in range(50, 0, -1)]
