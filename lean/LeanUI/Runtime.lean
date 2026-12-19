@@ -202,6 +202,8 @@ structure RuntimeState (σ : Type) where
   presentCount : Nat := 0
   frameCallbackSkips : Nat := 0
   lastFrameTotalNs : UInt64 := 0
+  /-- Passed to instrumented view builders only while logging live frames. -/
+  frameStats : FrameStats.Probe := none
   running : Bool := true
 
 namespace RuntimeState
@@ -763,6 +765,7 @@ def stepFrameWithRegions {σ : Type} (rt : RuntimeState σ)
     (clearPreedit : σ → σ × Bool := fun s => (s, false))
     (images : Option (σ → ImageStore) := none) :
     IO (RuntimeState σ) := do
+  let pumpStart ← FrameStats.start rt.frameStats
   let (wl1, runs) ← Wayland.pumpEventRuns rt.wayland
   let mut st := applyEventRuns { rt with wayland := wl1 } (coalesceEventRuns runs)
     onEvent focusChange focusTraps imeSessionKey clearPreedit
@@ -783,7 +786,12 @@ def stepFrameWithRegions {σ : Type} (rt : RuntimeState σ)
         height := bh
         framebuffer := ByteArray.empty }
     else vkBase
+  let viewStart ← FrameStats.start st.frameStats
   let ((atlas', clearColor, scene, regions, focusOrder), scrollRegions) ← view { st with vulkan := vk0 }
+  if let some ref := st.frameStats then
+    let viewEnd ← IO.monoNanosNow
+    let area := st.damage.elim 0 fun r => (r.w * r.h).toNat
+    ref.modify fun s => { s with pump := frameT0 - pumpStart, damage := area, view := viewEnd - viewStart }
   let activeScrollbarDrag := reconcileScrollbarDrag st.activeScrollbarDrag scrollRegions st.focus.admits
   let prevHitRegions := st.hitRegions
   let prevFocusOwner := st.focus.owner
@@ -837,7 +845,7 @@ def stepFrameWithRegions {σ : Type} (rt : RuntimeState σ)
       let wlC ← Wayland.cancelFrameCallback (← wlRef.get)
       wlRef.set wlC
     let (vkGpu, atlasGpu, handledByVk, didPresent) ←
-      Vulkan.renderAndPresentGpu vk0 clearColor atlas' scene st.damage prePresent onAborted st.forceFullRepaint
+      Vulkan.renderAndPresentGpu vk0 clearColor atlas' scene st.damage prePresent onAborted st.forceFullRepaint st.frameStats
     let wlAfter ← wlRef.get
     if handledByVk then
       let frameT1 ← IO.monoNanosNow
@@ -1120,6 +1128,16 @@ private def withWindowWait {α σ : Type} (rt : RuntimeState σ) (wakeFd : Optio
         discard <| FFI.call drain (callArgs wake.toUInt64 (p + 24).toUInt64 0))
   finally FFI.memFree p
 
+-- POSIX clock() measures process CPU across all threads in microseconds on Linux.
+-- Resolve once per enabled window. The existing native call bridge takes six slots.
+private def initCpuClock : IO (IO (Option Nat)) := do
+  let fn ← FFI.dlSym "" "clock"
+  if fn == 0 then return pure none
+  let args := callArgs 0 0 0
+  return do
+    let us ← FFI.call fn args
+    return if us.toInt64 < 0 then none else some us.toNat
+
 /-- Run the window until it is closed: render and present when there is damage, otherwise
 block on the compositor. Nothing is drawn before the first `xdg_surface.configure`. -/
 def runWindow {σ : Type} (rt0 : RuntimeState σ)
@@ -1139,21 +1157,9 @@ def runWindow {σ : Type} (rt0 : RuntimeState σ)
     (takeWindowMove : σ → Option σ := fun _ => none)
     (animationPeriodMs : RuntimeState σ → Nat := fun _ => 16) :
     IO (RuntimeState σ) := withWindowWait rt0 wakeFd (extraFd := extraFd) fun timedWait => do
-  let mut rt := rt0
-  -- `LEANUI_STATS=<path>` (or `1` for `$XDG_RUNTIME_DIR/leanui-stats.log`): one line per presented
-  -- frame with the app poll time, the render time and the time since the previous frame.
-  let statsOut : Option IO.FS.Handle ← do
-    match (← IO.getEnv "LEANUI_STATS") with
-    | none | some "" | some "0" => pure none
-    | some v =>
-      let dir := (← IO.getEnv "XDG_RUNTIME_DIR").getD "/tmp"
-      let path := if v == "1" then s!"{dir}/leanui-stats.log" else v
-      try
-        let h ← IO.FS.Handle.mk path .write
-        h.putStrLn "t_ms poll_us render_us since_prev_us damage_px"
-        pure (some h)
-      catch _ => pure none
-  let mut statsPrevNs : Nat := 0
+  let log ← FrameStats.openLog initCpuClock
+  let probe := log.map (·.sample)
+  let mut rt := { rt0 with frameStats := probe }
   while rt.running do
     if !rt.wayland.configured then
       Wayland.waitEvents rt.wayland
@@ -1166,9 +1172,10 @@ def runWindow {σ : Type} (rt0 : RuntimeState σ)
       rt := { rt with wayland := { rt.wayland with axisSource := wl.axisSource } }
     else
       let before := rt.app
-      let pollT0 ← IO.monoNanosNow
+      if let some ref := probe then ref.set {}
+      let pollT0 ← FrameStats.start probe
       let (app, damage) ← pollFrame rt
-      let pollNs := (← IO.monoNanosNow) - pollT0
+      let pollEnd ← FrameStats.start probe
       -- The app asked to move the window (a drag on its own title area): the compositor takes over.
       let app ← match takeWindowMove app with
         | some app' => Wayland.beginMove rt.wayland; pure app'
@@ -1184,15 +1191,10 @@ def runWindow {σ : Type} (rt0 : RuntimeState σ)
         rt := { rt with lastImeOwner := some externalTextOwner, lastImeContext := imeSessionKey rt.app }
       -- Textures for `Prim.image` (a web view's latest frame), read by every render path.
       rt := { rt with vulkan := { rt.vulkan with images := images rt.app } }
-      let damageArea := match rt.damage with | some r => (r.w * r.h).toNat | none => 0
       rt ← stepFrameWithRegions rt onEvent view focusChange focusTraps imeSessionKey clearPreedit (some images)
-      if let some h := statsOut then
-        if rt.framesRendered != rendered then
-          let now ← IO.monoNanosNow
-          let since := if statsPrevNs == 0 then 0 else now - statsPrevNs
-          statsPrevNs := now
-          h.putStrLn s!"{now / 1000000} {pollNs / 1000} {rt.lastFrameTotalNs.toNat / 1000} {since / 1000} {damageArea}"
-          h.flush
+      if let some out := log then
+        if rt.framesRendered != rendered && rt.vulkan.backend != .cpuShm then
+          out.write (pollEnd - pollT0) rt.lastFrameTotalNs.toNat
       -- `cursor-shape-v1` shape: the app's choice when it has one (a web view's CSS cursor).
       let shape : UInt32 := if let some s := cursorShape rt then s else
         if rt.activeScrollbarDrag.isSome then 1
@@ -1234,6 +1236,10 @@ def runWindow {σ : Type} (rt0 : RuntimeState σ)
           if rt.vulkan.lastDamagePixels == 0 then some ⟨0, 0, 0, 0⟩
           else rt.vulkan.lastUploadedDirtyRect
         let wl ← Wayland.present rt.wayland rt.vulkan.framebuffer presentDirty
+        if let some out := log then
+          let endNs ← IO.monoNanosNow
+          out.sample.modify fun s => { s with endNs, record := none, present := none }
+          out.write (pollEnd - pollT0) rt.lastFrameTotalNs.toNat
         rt := { rt with wayland := wl, presentCount := rt.presentCount + 1 }
       else if rt.running then
         -- Anti-busy-spin rule: when redraw is deferred awaiting `wl_callback.done`, block on
@@ -1263,7 +1269,7 @@ def runWindow {σ : Type} (rt0 : RuntimeState σ)
         else if deferredByFrameCb then waitCapped 0xffffffff
         else if animationVisible rt then waitCapped (← animWaitMs)
         else if hasProducer rt.app || repeatWaitMs.isSome then waitCapped 0xffffffff else Wayland.waitEvents rt.wayland
-  return rt
+  return { rt with frameStats := none }
 
 /-- Cleanly release font and Vulkan scratch resources owned by `RuntimeState`. -/
 def shutdownRuntime {σ : Type} (rt : RuntimeState σ) : IO Unit := do

@@ -138,6 +138,15 @@ parser used by the web view bridge), and `shapeKitWidgetTree` in `lean/LeanUI/Ki
 - **Trusted:** That they terminate on the inputs the program gives them. The JSON parser reads
   messages from the web view host, so it is exposed to that host's output.
 
+## Live frame diagnostics
+
+`lean/LeanUI/FrameStats.lean` (77 lines) and probes in Runtime, Kit and Vulkan.
+
+- **Does** — emits opt-in host timings and reads current and legacy samples.
+- **Trusted** — Lean's monotonic clock, Linux LP64 POSIX `clock()` via the existing
+  native call bridge, and placement of timing boundaries in the single-owner loop.
+- **Not tested** — clock failure and wraparound, or correspondence to physical scanout.
+
 ## System libraries and drivers
 
 `libwayland-client`, `libxkbcommon`, `libfreetype`, `libharfbuzz`, `libfontconfig`,
