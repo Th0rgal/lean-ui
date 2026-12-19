@@ -32,7 +32,7 @@ class CaptureTest(unittest.TestCase):
                 exe.write_text("#!/bin/sh\n" + action + "\n")
                 exe.chmod(0o700)
                 with self.assertRaises(error):
-                    with client.capture_client({"WAYLAND_DISPLAY": "test"}, exe, 120,
+                    with client.capture_client({"WAYLAND_DISPLAY": "test", "PATH": os.environ["PATH"]}, exe, 120,
                                                (0, 0, 5, 5)) as observe:
                         observe()
 
