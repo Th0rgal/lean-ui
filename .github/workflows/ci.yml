@@ -328,11 +328,8 @@ jobs:
           TURBO_LEAN_TRUST_DOMAIN: ${{ steps.cache-trust.outputs.trusted_cache_write == 'true' && 'trusted' || 'untrusted' }}
         run: |
           set -euo pipefail
-          export PATH="$HOME/.elan/bin:$PATH"
-          # Runner images can put a compiler with a private sysroot ahead of
-          # Ubuntu's compiler. Lake's native shims use the apt headers above.
-          export LEAN_CC=/usr/bin/cc
-          export LIBRARY_PATH="$(cd lean && lean --print-prefix)/lib:${LIBRARY_PATH:-}"
+          # Use Ubuntu's cc for Lake's shims and Lean's bundled linker for executables.
+          export PATH="$HOME/.elan/bin:/usr/bin:$PATH"
           JOBS=2
           export TURBO_LEAN_JOBS="$JOBS"
           export LEAN_NUM_THREADS=1
@@ -640,11 +637,8 @@ jobs:
       - name: Build orb-desktop-demo
         run: |
           set -euo pipefail
-          export PATH="$HOME/.elan/bin:$PATH"
-          # Runner images can put a compiler with a private sysroot ahead of
-          # Ubuntu's compiler. Lake's native shims use the apt headers above.
-          export LEAN_CC=/usr/bin/cc
-          export LIBRARY_PATH="$(cd lean && lean --print-prefix)/lib:${LIBRARY_PATH:-}"
+          # Use Ubuntu's cc for Lake's shims and Lean's bundled linker for executables.
+          export PATH="$HOME/.elan/bin:/usr/bin:$PATH"
           JOBS=2
           export TURBO_LEAN_JOBS="$JOBS"
           export LEAN_NUM_THREADS=1
