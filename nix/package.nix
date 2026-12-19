@@ -23,11 +23,11 @@ let
   leanArchiveSpec = {
     x86_64-linux = {
       artifact = "lean-${leanVersion}-linux.tar.zst";
-      sha256 = "dd354d8f12414de3ca9c53290c70c38f4272bd6d6c9b659da24fd3438873bea1";
+      sha256 = "b812fbdacc61221f732a61f451e5a67a334e271a634272d4fca2f537a2e4f84a";
     };
     aarch64-linux = {
       artifact = "lean-${leanVersion}-linux_aarch64.tar.zst";
-      sha256 = "58a922df91f3ffb084639f0cacc2cf370716c520a41d26c2a4da7e22fc31078f";
+      sha256 = "eac0ac7ab8a17f19835ab8d893e2e0230323fb22c98cc87f4ed33b93f80e9a28";
     };
   }.${stdenv.hostPlatform.system}
     or (throw "Unsupported system for Lean ${leanVersion}: ${stdenv.hostPlatform.system}");
