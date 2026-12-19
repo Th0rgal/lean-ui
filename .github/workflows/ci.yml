@@ -457,7 +457,7 @@ jobs:
           key: turbo-lean-home-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean/lean-toolchain') }}-${{ hashFiles('lean/lakefile.lean', 'lean/turbo-lean.toml', 'lean/**/*.lean', 'c/*.h', 'c/*.c') }}
 
   lean-ui:
-    name: Lean 4.36.0 + Specs + C11 Shims
+    name: Lean 4.37.1 + Specs + C11 Shims
     needs: [changes, tier0-code]
     if: always()
     runs-on: ubuntu-latest
